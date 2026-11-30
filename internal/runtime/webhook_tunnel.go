@@ -680,10 +680,19 @@ func webhookTunnelListenerURL(cfg config.Config) string {
 }
 
 func webhookTunnelManagedURL(cfg config.Config, repo string) string {
-	if project, ok := config.WebhookProject(cfg, repo); ok && config.ResolvedProjectProviderKind(cfg, project) == config.ProviderKindForgejo {
-		return strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/") + "/webhook/forgejo/project/" + url.PathEscape(project.ID)
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/")
+	if project, ok := config.WebhookProject(cfg, repo); ok {
+		if callbackBase := project.Webhook.CallbackBaseURL; callbackBase != "" {
+			// Include the origin's path after the relay's own mount path.
+			if origin, err := url.Parse(baseURL); err == nil {
+				baseURL = strings.TrimRight(callbackBase, "/") + origin.EscapedPath()
+			}
+		}
+		if config.ResolvedProjectProviderKind(cfg, project) == config.ProviderKindForgejo {
+			return baseURL + "/webhook/forgejo/project/" + url.PathEscape(project.ID)
+		}
 	}
-	return strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/") + "/webhook/" + strings.Trim(strings.TrimSpace(repo), "/")
+	return baseURL + "/webhook/" + strings.Trim(strings.TrimSpace(repo), "/")
 }
 
 func webhookTunnelRequestPath(cfg config.Config, requestPath string) (string, bool) {
