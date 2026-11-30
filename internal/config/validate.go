@@ -409,6 +409,17 @@ func ValidateWithOptions(config Config, options ValidateOptions) error {
 		if !isValidWebhookModeOrEmpty(project.Webhook.Mode) {
 			issues = append(issues, ValidationIssue{Path: prefix + ".webhook.mode", Message: fmt.Sprintf("must be one of: %s, %s", WebhookModeGHForward, WebhookModeTunnel)})
 		}
+		if baseURL := project.Webhook.CallbackBaseURL; baseURL != "" {
+			path := prefix + ".webhook.callbackBaseUrl"
+			if ProjectWebhookMode(config, project) != WebhookModeTunnel {
+				issues = append(issues, ValidationIssue{Path: path, Message: "requires tunnel mode"})
+			}
+			parsed, err := url.Parse(baseURL)
+			if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+				parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(baseURL, "#") {
+				issues = append(issues, ValidationIssue{Path: path, Message: "must be an HTTPS URL without credentials, a query, or a fragment"})
+			}
+		}
 		if !isValidNetworkMode(project.Network.Mode) {
 			issues = append(issues, ValidationIssue{Path: prefix + ".network.mode", Message: fmt.Sprintf("must be one of: %s, %s", NetworkModeOff, NetworkModeRouted)})
 		}

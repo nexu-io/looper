@@ -1895,8 +1895,11 @@ func cloneProjects(projects []PartialProjectRefConfig) []ProjectRefConfig {
 		if project.Network != nil && project.Network.Mode != nil {
 			cloned[index].Network.Mode = *project.Network.Mode
 		}
-		if project.Webhook != nil && project.Webhook.Mode != nil {
-			cloned[index].Webhook.Mode = *project.Webhook.Mode
+		if project.Webhook != nil {
+			if project.Webhook.Mode != nil {
+				cloned[index].Webhook.Mode = *project.Webhook.Mode
+			}
+			cloned[index].Webhook.CallbackBaseURL = strings.TrimSpace(project.Webhook.CallbackBaseURL)
 		}
 
 		if project.BaseBranch != nil {

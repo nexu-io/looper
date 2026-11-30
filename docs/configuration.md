@@ -79,6 +79,19 @@ Rules:
 - Looper stores the remote hook ID in SQLite and the HMAC secret under the database directory’s `secrets/` with mode `0600`. Forgejo records use the full repository URL to separate identical repo names on different instances; their secret filenames are derived from that URL.
 - Removing a project or switching it away from `tunnel` marks the local hook record orphaned; it does not delete the remote hook automatically.
 
+### Project callback URLs
+
+A tunnel project can advertise a different HTTPS base URL to its forge.
+
+```toml
+[projects.webhook]
+callbackBaseUrl = "https://relay.example.com/gateway"
+```
+
+With `webhook.publicBaseUrl = "https://origin.example.com/base"`, a Forgejo project named `app` registers `https://relay.example.com/gateway/base/webhook/forgejo/project/app`. Configure the relay to remove its `/gateway` mount path and forward the request with its original body and signature headers. Looper receives `/base/webhook/forgejo/project/app` and validates the signature as usual.
+
+The effective project webhook mode must be `tunnel`. Keep `webhook.publicBaseUrl` configured for the origin. The callback base accepts HTTPS URLs with an optional path and rejects credentials, query strings, and fragments. After a daemon restart, Looper reconciles the existing hook to the new callback. Removing the override restores the default callback on the next restart.
+
 ### Forgejo webhook setup
 
 Merge the following into the configuration already used by `looperd`:

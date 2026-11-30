@@ -683,7 +683,8 @@ type ProjectRefConfig struct {
 }
 
 type ProjectWebhookConfig struct {
-	Mode WebhookMode `json:"mode,omitempty"`
+	Mode            WebhookMode `json:"mode,omitempty"`
+	CallbackBaseURL string      `json:"callbackBaseUrl,omitempty"`
 }
 
 type PartialProjectRefConfig struct {
@@ -707,7 +708,8 @@ type PartialProjectNetworkConfig struct {
 }
 
 type PartialProjectWebhookConfig struct {
-	Mode *WebhookMode `json:"mode,omitempty"`
+	Mode            *WebhookMode `json:"mode,omitempty"`
+	CallbackBaseURL string       `json:"callbackBaseUrl,omitempty"`
 }
 
 type PartialProviderConfig struct {

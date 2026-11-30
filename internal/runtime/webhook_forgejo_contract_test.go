@@ -340,6 +340,69 @@ func waitForgejoRuntimeForwarder(t *testing.T, f WebhookForwarder, want int64) {
 	t.Fatalf("webhook discovery timed out: %#v", f.Stats())
 }
 
+func TestForgejoWebhookCallbackBaseUpdatesExistingHook(t *testing.T) {
+	fixture := newForgejoWebhookFixture(t)
+	cfg, _, repos := forgejoWebhookTestConfig(t, fixture)
+	rt := newWebhookRuntime(cfg, &testLogger{}, time.Now)
+	t.Cleanup(rt.Stop)
+	forwarder := &testTunnelForwarder{result: webhookforward.ForwardResult{Status: "accepted", WorkItems: 1}}
+	rt.forwarder = func() WebhookForwarder { return forwarder }
+	ctx := context.Background()
+	key := config.WebhookRepositoryKey(cfg, cfg.Projects[0])
+	reconcile := func() storage.WebhookTunnelHookRecord {
+		t.Helper()
+		if err := rt.Reconcile(repos); err != nil {
+			t.Fatal(err)
+		}
+		record, found, err := repos.WebhookTunnelHooks.Get(ctx, key)
+		if !found || err != nil || record.Orphaned {
+			t.Fatalf("managed hook missing or orphaned: found=%t orphaned=%t err=%v", found, record.Orphaned, err)
+		}
+		return record
+	}
+	direct := reconcile()
+	secret := fixture.secrets[direct.HookID]
+
+	routed := config.CloneConfig(cfg)
+	routed.Projects[0].Webhook.CallbackBaseURL = "https://relay.example/gateway/"
+	rt.updateConfig(routed)
+	routedRecord := reconcile()
+	const callback = "https://relay.example/gateway/base/webhook/forgejo/project/forgejo-project"
+	if routedRecord.HookID != direct.HookID || routedRecord.ManagedURL != callback ||
+		fixture.hooks[direct.HookID].Config.URL != callback || fixture.secrets[direct.HookID] != secret || fixture.patches != 1 {
+		t.Fatal("callback override did not update the managed URL in place with its existing signing secret")
+	}
+	reconcile()
+	if fixture.patches != 1 {
+		t.Fatal("an unchanged callback was patched")
+	}
+
+	// The relay removes its mount path. A signed delivery still uses the
+	// origin path from the shared public base URL.
+	body := `{"action":"synchronize","pull_request":{"number":42},"repository":{"full_name":"acme/app"}}`
+	for _, tc := range []struct {
+		secret string
+		status int
+	}{
+		{secret, http.StatusAccepted},
+		{"bad-signature", http.StatusUnauthorized},
+	} {
+		response := sendForgejoWebhook(t, rt, cfg, key, "pull_request_sync", "pull_request", "relay", body, tc.secret)
+		if response.Code != tc.status {
+			t.Fatalf("forwarded delivery status=%d, want %d", response.Code, tc.status)
+		}
+	}
+	if forwarder.calls != 1 {
+		t.Fatalf("signed deliveries accepted=%d, want 1", forwarder.calls)
+	}
+
+	rt.updateConfig(cfg)
+	if record := reconcile(); record.HookID != direct.HookID || record.ManagedURL != direct.ManagedURL ||
+		fixture.hooks[direct.HookID].Config.URL != direct.ManagedURL || fixture.patches != 2 {
+		t.Fatal("removing the override did not restore the direct callback")
+	}
+}
+
 func TestForgejoWebhookLifecycleAndSignedIngress(t *testing.T) {
 	fixture := newForgejoWebhookFixture(t)
 	cfg, _, repos := forgejoWebhookTestConfig(t, fixture)

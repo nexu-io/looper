@@ -161,14 +161,66 @@ func TestNormalizeMergesPartialWebhookTunnelFields(t *testing.T) {
 	port := 8443
 	baseURL := "https://hooks.example.test"
 	projectMode := WebhookModeTunnel
-	cfg, err := Normalize(t.TempDir(), PartialConfig{Webhook: &PartialWebhookConfig{Mode: &mode, ListenPort: &port, PublicBaseURL: &baseURL}, Projects: &[]PartialProjectRefConfig{{ID: "p1", Name: "P1", RepoPath: "/tmp/repo", Webhook: &PartialProjectWebhookConfig{Mode: &projectMode}}}})
+	callbackBase := "https://relay.example.test/proxy"
+	partial := PartialConfig{
+		Webhook: &PartialWebhookConfig{Mode: &mode, ListenPort: &port, PublicBaseURL: &baseURL},
+		Projects: &[]PartialProjectRefConfig{
+			{ID: "p1", Name: "P1", RepoPath: "/tmp/repo", Webhook: &PartialProjectWebhookConfig{Mode: &projectMode, CallbackBaseURL: callbackBase}},
+		},
+	}
+	raw, err := MarshalConfigFile("config.toml", partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodePartialConfigFile("config.toml", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Normalize(t.TempDir(), decoded)
 	if err != nil {
 		t.Fatalf("Normalize() error = %v", err)
 	}
 	if cfg.Webhook.Mode != WebhookModeTunnel || cfg.Webhook.ListenPort != 8443 || cfg.Webhook.PublicBaseURL != baseURL {
 		t.Fatalf("Normalize() webhook = %#v", cfg.Webhook)
 	}
-	if len(cfg.Projects) != 1 || cfg.Projects[0].Webhook.Mode != WebhookModeTunnel {
+	if len(cfg.Projects) != 1 || cfg.Projects[0].Webhook.Mode != WebhookModeTunnel || cfg.Projects[0].Webhook.CallbackBaseURL != callbackBase {
 		t.Fatalf("Normalize() projects = %#v", cfg.Projects)
+	}
+}
+
+func TestValidateProjectWebhookCallbackBaseURL(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	cfg, err := DefaultConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Webhook.Enabled = true
+	cfg.Webhook.Mode = WebhookModeTunnel
+	cfg.Webhook.ListenPort = 8443
+	cfg.Webhook.PublicBaseURL = "https://hooks.example.test/base"
+	const path = "projects[0].webhook.callbackBaseUrl"
+	for _, tc := range []struct {
+		name string
+		url  string
+		mode WebhookMode
+	}{
+		{"http", "http://relay.example.test", WebhookModeTunnel},
+		{"credentials", "https://user@relay.example.test", WebhookModeTunnel},
+		{"query", "https://relay.example.test?example=1", WebhookModeTunnel},
+		{"fragment", "https://relay.example.test#", WebhookModeTunnel},
+		{"forwarder", "https://relay.example.test", WebhookModeGHForward},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := cfg
+			candidate.Projects = []ProjectRefConfig{{
+				ID: "p1", Name: "P1", RepoPath: root, Repo: "owner/repo",
+				Webhook: ProjectWebhookConfig{Mode: tc.mode, CallbackBaseURL: tc.url},
+			}}
+			validationErr, ok := Validate(candidate).(*ConfigValidationError)
+			if !ok || len(validationErr.Issues) != 1 || validationErr.Issues[0].Path != path {
+				t.Fatalf("Validate() error = %v, want a validation issue at %s", validationErr, path)
+			}
+		})
 	}
 }
