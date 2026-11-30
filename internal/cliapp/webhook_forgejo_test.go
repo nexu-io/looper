@@ -21,8 +21,15 @@ import (
 )
 
 func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
-	for _, conflict := range []bool{false, true} {
-		t.Run(fmt.Sprintf("concurrent_rotation_%t", conflict), func(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		warp, concurrent bool
+	}{
+		{name: "direct"},
+		{name: "concurrent_rotation", concurrent: true},
+		{name: "warp", warp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CLI_FORGEJO_WEBHOOK_TOKEN", "cli-provider-token")
 			ctx := context.Background()
 			dir := t.TempDir()
@@ -35,6 +42,7 @@ func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
 			secrets := map[int64]string{11: "original-secret"}
 			methods := []string{}
 			var record storage.WebhookTunnelHookRecord
+			var deliveryURL string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -67,12 +75,16 @@ func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
 					if body.Type != "forgejo" || body.Config["secret"] == "" || body.Config["secret"] == "original-secret" {
 						t.Error("replacement must use a new native signing secret")
 					}
+					if body.Config["url"] != deliveryURL {
+						t.Error("replacement must preserve the remote delivery URL")
+					}
 					hook := hooks[11]
 					hook.ID = 12
+					hook.Config.URL = body.Config["url"]
 					hook.Events = body.Events
 					hooks[12] = hook
 					secrets[12] = body.Config["secret"]
-					if conflict {
+					if tc.concurrent {
 						rotated := record
 						rotated.HookID = 999
 						rotated.SecretRef = "other-rotation.key"
@@ -95,7 +107,15 @@ func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
 			key := server.URL + "/forge/acme/app"
 			record = storage.WebhookTunnelHookRecord{Repo: key, HookID: 11, ManagedURL: "https://hooks.example/webhook/forgejo/project/fj", SecretRef: "original.key", CreatedAt: 1, UpdatedAt: 1}
 			hook := forge.RepositoryHook{ID: 11, Type: "forgejo", Active: true, Events: forge.ForgejoWebhookEvents()}
-			hook.Config.URL = record.ManagedURL
+			if tc.warp {
+				record.ManagedURL = "https://warp.example/w/pilot/webhook/forgejo/project/fj"
+			}
+			deliveryURL = record.ManagedURL
+			warpToken := "wrp_" + strings.Repeat("w", 43)
+			if tc.warp {
+				deliveryURL += "?warp_token=" + warpToken
+			}
+			hook.Config.URL = deliveryURL
 			hook.Config.ContentType = "json"
 			hooks[11] = hook
 			if err := repos.WebhookTunnelHooks.Upsert(ctx, record); err != nil {
@@ -125,7 +145,7 @@ func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
 			}})
 			exitCode := app.Run(ctx, []string{"webhook", "rotate", key, "--config", configPath})
 			current, _, _ := repos.WebhookTunnelHooks.Get(ctx, key)
-			if conflict {
+			if tc.concurrent {
 				if exitCode == 0 || current.HookID != 999 || current.SecretRef != "other-rotation.key" {
 					t.Fatalf("conflict rotation exit=%d record=%#v stderr=%s", exitCode, current, stderr)
 				}
@@ -152,6 +172,9 @@ func TestForgejoWebhookCommandsRotateAndDeleteByRecordedID(t *testing.T) {
 			}
 			if exitCode := app.Run(ctx, []string{"webhook", "delete", key, "--confirm", "--config", configPath}); exitCode != 0 {
 				t.Fatalf("delete exit=%d stderr=%s", exitCode, stderr)
+			}
+			if strings.Contains(stdout.String(), warpToken) || strings.Contains(stderr.String(), warpToken) {
+				t.Fatal("webhook CLI output leaked the Warp token")
 			}
 			if _, found, _ := repos.WebhookTunnelHooks.Get(ctx, key); found {
 				t.Fatal("delete retained managed record")

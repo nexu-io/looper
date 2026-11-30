@@ -409,6 +409,7 @@ func ValidateWithOptions(config Config, options ValidateOptions) error {
 		if !isValidWebhookModeOrEmpty(project.Webhook.Mode) {
 			issues = append(issues, ValidationIssue{Path: prefix + ".webhook.mode", Message: fmt.Sprintf("must be one of: %s, %s", WebhookModeGHForward, WebhookModeTunnel)})
 		}
+		validateProjectWarpWebhook(config, project, providerKind, prefix+".webhook", &issues)
 		if !isValidNetworkMode(project.Network.Mode) {
 			issues = append(issues, ValidationIssue{Path: prefix + ".network.mode", Message: fmt.Sprintf("must be one of: %s, %s", NetworkModeOff, NetworkModeRouted)})
 		}
@@ -608,6 +609,34 @@ func validateWebhookTunnelConfig(config WebhookConfig, path string, issues *[]Va
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		*issues = append(*issues, ValidationIssue{Path: path + ".publicBaseUrl", Message: "must be a valid https URL with a host when webhook mode is tunnel"})
 	}
+}
+
+var warpRuleIDPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$`)
+
+func validateProjectWarpWebhook(cfg Config, project ProjectRefConfig, kind ProviderKind, path string, issues *[]ValidationIssue) {
+	webhook := project.Webhook
+	if webhook.WarpRuleURL == "" && webhook.WarpTokenFile == "" {
+		return
+	}
+	if kind != ProviderKindForgejo || ProjectWebhookMode(cfg, project) != WebhookModeTunnel {
+		*issues = append(*issues, ValidationIssue{Path: path, Message: "Warp delivery requires a Forgejo project in tunnel mode"})
+	}
+	if !validWarpRuleURL(webhook.WarpRuleURL) {
+		*issues = append(*issues, ValidationIssue{Path: path + ".warpRuleUrl", Message: "must be an HTTPS Warp rule URL ending in /w/<rule-id>, without credentials, query, or fragment"})
+	}
+	if !filepath.IsAbs(webhook.WarpTokenFile) {
+		*issues = append(*issues, ValidationIssue{Path: path + ".warpTokenFile", Message: "must be the absolute path to a Warp forwarding token file"})
+	}
+}
+
+func validWarpRuleURL(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(value, "#") {
+		return false
+	}
+	id, ok := strings.CutPrefix(strings.TrimSuffix(parsed.EscapedPath(), "/"), "/w/")
+	return ok && warpRuleIDPattern.MatchString(id)
 }
 
 func validateWorktreeCleanupConfig(config WorktreeCleanupConfig, path string, issues *[]ValidationIssue) {

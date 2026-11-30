@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -338,6 +340,94 @@ func waitForgejoRuntimeForwarder(t *testing.T, f WebhookForwarder, want int64) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("webhook discovery timed out: %#v", f.Stats())
+}
+
+func TestForgejoWarpWebhookMigrationAndSignedIngress(t *testing.T) {
+	fixture := newForgejoWebhookFixture(t)
+	cfg, _, repos := forgejoWebhookTestConfig(t, fixture)
+	rt := newWebhookRuntime(cfg, &testLogger{}, time.Now)
+	t.Cleanup(rt.Stop)
+	forwarder := &testTunnelForwarder{result: webhookforward.ForwardResult{Status: "accepted", WorkItems: 1}}
+	rt.forwarder = func() WebhookForwarder { return forwarder }
+	ctx := context.Background()
+	key := config.WebhookRepositoryKey(cfg, cfg.Projects[0])
+	reconcile := func() storage.WebhookTunnelHookRecord {
+		t.Helper()
+		if err := rt.Reconcile(repos); err != nil {
+			t.Fatal(err)
+		}
+		record, found, err := repos.WebhookTunnelHooks.Get(ctx, key)
+		if !found || err != nil || record.Orphaned {
+			t.Fatalf("managed hook missing or orphaned: found=%t orphaned=%t err=%v", found, record.Orphaned, err)
+		}
+		return record
+	}
+	direct := reconcile()
+	secret := fixture.secrets[direct.HookID]
+
+	const ruleURL = "https://warp.example/w/looper-pilot"
+	const ingressPath = "/base/webhook/forgejo/project/forgejo-project"
+	tokenFile := filepath.Join(t.TempDir(), "warp-token")
+	routed := config.CloneConfig(cfg)
+	routed.Projects[0].Webhook = config.ProjectWebhookConfig{WarpRuleURL: ruleURL, WarpTokenFile: tokenFile}
+	rt.updateConfig(routed)
+
+	// An unavailable credential leaves the previous hook intact.
+	missing := reconcile()
+	if missing.ManagedURL != direct.ManagedURL || fixture.patches != 0 {
+		t.Fatal("missing Warp token changed the existing hook")
+	}
+	token := "wrp_" + strings.Repeat("a", 43)
+	if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	routedRecord := reconcile()
+	if routedRecord.HookID != direct.HookID || routedRecord.ManagedURL != ruleURL+ingressPath || fixture.patches != 1 ||
+		fixture.hooks[direct.HookID].Config.URL != routedRecord.ManagedURL+"?warp_token="+token || fixture.secrets[direct.HookID] != secret {
+		t.Fatal("migration did not update the managed hook in place with its original signing secret")
+	}
+	reconcile()
+	if fixture.patches != 1 {
+		t.Fatal("an unchanged Warp hook was patched")
+	}
+
+	// Model Warp's path and query handling. The signed body reaches the
+	// original tunnel listener path with the same headers and bytes.
+	callback, err := url.Parse(fixture.hooks[direct.HookID].Config.URL)
+	if err != nil {
+		t.Fatal("Forgejo callback could not be parsed")
+	}
+	path := strings.TrimPrefix(callback.EscapedPath(), "/w/looper-pilot")
+	body := `{"action":"synchronize","pull_request":{"number":42},"repository":{"full_name":"acme/app"}}`
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("X-Forgejo-Event-Type", "pull_request_sync")
+	req.Header.Set("X-Forgejo-Delivery", "warp-delivery")
+	req.Header.Set("X-Forgejo-Signature", strings.TrimPrefix(testGitHubSignature(secret, []byte(body)), "sha256="))
+	rec := httptest.NewRecorder()
+	(&webhookTunnelServer{runtime: rt}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted || forwarder.calls != 1 {
+		t.Fatalf("signed Warp delivery status=%d calls=%d", rec.Code, forwarder.calls)
+	}
+	req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	rec = httptest.NewRecorder()
+	(&webhookTunnelServer{runtime: rt}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || forwarder.calls != 1 {
+		t.Fatalf("unsigned Warp delivery status=%d calls=%d", rec.Code, forwarder.calls)
+	}
+
+	rotated := "wrp_" + strings.Repeat("b", 43)
+	if err := os.WriteFile(tokenFile, []byte(rotated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if record := reconcile(); record.ManagedURL != routedRecord.ManagedURL || fixture.patches != 2 ||
+		fixture.hooks[direct.HookID].Config.URL != routedRecord.ManagedURL+"?warp_token="+rotated {
+		t.Fatal("changing the Warp token did not update the remote URL while preserving the stored identity")
+	}
+	rt.updateConfig(cfg)
+	if record := reconcile(); record.ManagedURL != direct.ManagedURL || record.HookID != direct.HookID ||
+		fixture.hooks[direct.HookID].Config.URL != direct.ManagedURL || fixture.patches != 3 {
+		t.Fatal("removing the Warp settings did not restore the original callback in place")
+	}
 }
 
 func TestForgejoWebhookLifecycleAndSignedIngress(t *testing.T) {

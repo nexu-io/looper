@@ -683,7 +683,9 @@ type ProjectRefConfig struct {
 }
 
 type ProjectWebhookConfig struct {
-	Mode WebhookMode `json:"mode,omitempty"`
+	Mode          WebhookMode `json:"mode,omitempty"`
+	WarpRuleURL   string      `json:"warpRuleUrl,omitempty"`
+	WarpTokenFile string      `json:"warpTokenFile,omitempty"`
 }
 
 type PartialProjectRefConfig struct {
@@ -707,7 +709,9 @@ type PartialProjectNetworkConfig struct {
 }
 
 type PartialProjectWebhookConfig struct {
-	Mode *WebhookMode `json:"mode,omitempty"`
+	Mode          *WebhookMode `json:"mode,omitempty"`
+	WarpRuleURL   string       `json:"warpRuleUrl,omitempty"`
+	WarpTokenFile string       `json:"warpTokenFile,omitempty"`
 }
 
 type PartialProviderConfig struct {

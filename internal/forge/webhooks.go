@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/nexu-io/looper/internal/config"
@@ -93,7 +95,7 @@ func (c *ForgejoClient) GetWebhook(ctx context.Context, id int64) (RepositoryHoo
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return RepositoryHook{}, false, nil
 	}
-	return hook, err == nil, err
+	return hook, err == nil, redactForgejoWebhookError(err, "")
 }
 
 func (c *ForgejoClient) CreateWebhook(ctx context.Context, targetURL, secret string) (RepositoryHook, error) {
@@ -103,15 +105,7 @@ func (c *ForgejoClient) CreateWebhook(ctx context.Context, targetURL, secret str
 		"config": map[string]string{"url": targetURL, "content_type": "json", "secret": secret},
 	}
 	err := c.do(ctx, http.MethodPost, "repos/"+c.repo.Repo+"/hooks", nil, body, &hook)
-	if err != nil && secret != "" && strings.Contains(err.Error(), secret) {
-		var apiErr *ForgejoHTTPError
-		if errors.As(err, &apiErr) {
-			redacted := *apiErr
-			redacted.Message = strings.ReplaceAll(redacted.Message, secret, "[REDACTED]")
-			return hook, &redacted
-		}
-		return hook, errors.New(strings.ReplaceAll(err.Error(), secret, "[REDACTED]"))
-	}
+	err = redactForgejoWebhookError(err, secret)
 	if err == nil && hook.ID <= 0 {
 		return hook, errors.New("Forgejo create webhook returned no hook ID")
 	}
@@ -124,7 +118,7 @@ func (c *ForgejoClient) UpdateWebhook(ctx context.Context, id int64, targetURL s
 	var hook RepositoryHook
 	body := map[string]any{"active": active, "events": ForgejoWebhookEvents(), "config": map[string]string{"url": targetURL, "content_type": "json"}}
 	err := c.do(ctx, http.MethodPatch, fmt.Sprintf("repos/%s/hooks/%d", c.repo.Repo, id), nil, body, &hook)
-	return hook, err
+	return hook, redactForgejoWebhookError(err, "")
 }
 
 func (c *ForgejoClient) DeleteWebhook(ctx context.Context, id int64) error {
@@ -132,6 +126,49 @@ func (c *ForgejoClient) DeleteWebhook(ctx context.Context, id int64) error {
 	var apiErr *ForgejoHTTPError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return nil
+	}
+	return redactForgejoWebhookError(err, "")
+}
+
+const WarpWebhookTokenParameter = "warp_token"
+
+var warpWebhookCredential = regexp.MustCompile(`wrp_[A-Za-z0-9_-]*`)
+
+// ForgejoWebhookManagedURL returns the URL used to identify a managed hook.
+// The Warp credential is delivery data. Keep it out of SQLite and status output.
+func ForgejoWebhookManagedURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || !query.Has(WarpWebhookTokenParameter) {
+		return raw
+	}
+	query.Del(WarpWebhookTokenParameter)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func redactForgejoWebhookError(err error, signingSecret string) error {
+	if err == nil {
+		return nil
+	}
+	redact := func(value string) string {
+		if signingSecret != "" {
+			value = strings.ReplaceAll(value, signingSecret, "[REDACTED]")
+		}
+		return warpWebhookCredential.ReplaceAllString(value, "[REDACTED]")
+	}
+	var apiErr *ForgejoHTTPError
+	if errors.As(err, &apiErr) {
+		redacted := *apiErr
+		redacted.Message, redacted.body = redact(apiErr.Message), redact(apiErr.body)
+		return &redacted
+	}
+	if message := redact(err.Error()); message != err.Error() {
+		return errors.New(message)
 	}
 	return err
 }

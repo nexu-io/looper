@@ -124,6 +124,23 @@ Use the full Forgejo repo URL shown in status, including the installation subpat
 
 The contract tests cover Forgejo 14.0.2, 15.0.8 and 16.0.4 payload/API shapes. See [implementation and verification notes](DESIGN-forgejo-webhooks.md).
 
+### Forgejo webhook delivery through Warp
+
+To route one Forgejo project through a Warp rule, keep `webhook.publicBaseUrl` set to the tunnel's target base URL. Add the following to that project's configuration and restart `looperd`.
+
+```toml
+[projects.webhook]
+mode = "tunnel"
+warpRuleUrl = "https://warp.example.com/w/looper-pilot"
+warpTokenFile = "/run/credentials/looper-warp-token"
+```
+
+Configure the Warp rule for query-token authentication and allow `POST` to `/webhook/forgejo/project/{escapedProjectId}` on the existing tunnel host. Include any path prefix from `webhook.publicBaseUrl` in the rule's allowed endpoint. Make the forwarding token available to `looperd` in a private file with no group or other permissions. Looper adds the token only to the URL registered in Forgejo. Looper's database and status output retain the URL without the token. Repository administrators with access to the Forgejo hook configuration can see the registration URL.
+
+Warp strips its rule prefix and token from forwarded requests. Preserve the original request body and Forgejo signature headers so Looper can authenticate the delivery. Verify that a signed PR event returns HTTP 202 and appears in Looper's webhook counters. Polling remains available if delivery fails.
+
+To rotate the Warp credential, keep the previous token active while replacing the credential file and restarting `looperd` to reconcile the hook. Verify delivery before revoking the previous token. To restore direct delivery, remove the two Warp settings and restart `looperd`. Looper updates the managed hook through the same reconciliation path.
+
 ## How config loading works
 
 `looperd` loads configuration in this order:

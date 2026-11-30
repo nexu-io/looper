@@ -70,10 +70,11 @@ func TestForgejoWebhookClientRejectsRedirectAndRedactsSecret(t *testing.T) {
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			const secret = "new-signing-secret"
+			warpToken := "wrp_" + strings.Repeat("x", 43)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Location", destination.URL)
 				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"message":"rejected ` + secret + `"}`))
+				_, _ = w.Write([]byte(`{"message":"rejected ` + secret + ` for https://hooks.example/w/pilot?warp_token=` + warpToken + `"}`))
 			}))
 			defer server.Close()
 			cfg := config.Config{Providers: []config.ProviderConfig{{ID: "fj", Kind: config.ProviderKindForgejo, BaseURL: server.URL, TokenEnv: stringPtr("WEBHOOK_TRANSPORT_TOKEN")}}}
@@ -83,8 +84,13 @@ func TestForgejoWebhookClientRejectsRedirectAndRedactsSecret(t *testing.T) {
 			}
 			_, err = client.CreateWebhook(context.Background(), "https://hooks.example/app", secret)
 			var apiErr *ForgejoHTTPError
-			if !errors.As(err, &apiErr) || apiErr.StatusCode != status || strings.Contains(err.Error(), secret) || leaked.Load() {
-				t.Fatalf("unsafe mutation: err=%v redirected=%t", err, leaked.Load())
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != status || leaked.Load() {
+				t.Fatalf("wrong status or redirect: typed=%t redirected=%t", apiErr != nil, leaked.Load())
+			}
+			for _, credential := range []string{secret, warpToken} {
+				if strings.Contains(err.Error(), credential) || strings.Contains(apiErr.body, credential) {
+					t.Fatal("unsafe mutation: error leaked a webhook credential")
+				}
 			}
 		})
 	}

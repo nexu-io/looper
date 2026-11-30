@@ -330,8 +330,10 @@ func TestConfiguredProjectMetadataRoundTripsRuntimePolicy(t *testing.T) {
 		RepoPath: "/repos/odcrew",
 		Path:     "nested/path",
 		Network:  config.ProjectNetworkConfig{Mode: config.NetworkModeRouted},
-		Webhook:  config.ProjectWebhookConfig{Mode: config.WebhookModeTunnel},
-		Roles:    &config.PartialRoleConfigs{},
+		Webhook: config.ProjectWebhookConfig{
+			WarpRuleURL: "https://warp.example/w/odcrew", WarpTokenFile: "/run/credentials/odcrew-warp",
+		},
+		Roles: &config.PartialRoleConfigs{},
 	}
 	repo := project.Repo
 	metadata, err := buildProjectMetadataJSON(nil, project, &repo)
@@ -352,7 +354,7 @@ func TestConfiguredProjectMetadataRoundTripsRuntimePolicy(t *testing.T) {
 	if materialized.Provider != project.Provider || materialized.Repo != project.Repo || materialized.Path != project.Path {
 		t.Fatalf("materialized binding = %#v, want %#v", materialized, project)
 	}
-	if materialized.Network.Mode != project.Network.Mode || materialized.Webhook.Mode != project.Webhook.Mode || materialized.Roles == nil {
+	if materialized.Network.Mode != project.Network.Mode || materialized.Webhook != project.Webhook || materialized.Roles == nil {
 		t.Fatalf("materialized policy = %#v, want persisted project policy", materialized)
 	}
 }

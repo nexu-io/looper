@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -234,7 +235,14 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 	if forgejoRepo {
 		events = forge.ForgejoWebhookEvents()
 	}
-	url := webhookTunnelManagedURL(cfg, repo)
+	managedURL := webhookTunnelManagedURL(cfg, repo)
+	deliveryURL, err := webhookTunnelDeliveryURL(cfg, repo, managedURL)
+	if err != nil {
+		if ok {
+			return tunnelStateFromRecord(record, err.Error())
+		}
+		return WebhookTunnelState{Repo: repo, ManagedURL: managedURL, LastError: err.Error()}
+	}
 	secretRef := webhookTunnelSecretRef(repo)
 	if ok && record.SecretRef != "" {
 		secretRef = record.SecretRef
@@ -242,20 +250,20 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 	if !ok || record.HookID == 0 {
 		secret, err := ensureWebhookTunnelSecret(cfg.Storage.DBPath, secretRef)
 		if err != nil {
-			return WebhookTunnelState{Repo: repo, ManagedURL: url, LastError: err.Error()}
+			return WebhookTunnelState{Repo: repo, ManagedURL: managedURL, LastError: err.Error()}
 		}
-		hook, err := client.CreateHook(ctx, repo, url, secret, events)
+		hook, err := client.CreateHook(ctx, repo, deliveryURL, secret, events)
 		if err != nil {
-			return WebhookTunnelState{Repo: repo, ManagedURL: url, LastError: err.Error()}
+			return WebhookTunnelState{Repo: repo, ManagedURL: managedURL, LastError: err.Error()}
 		}
-		record = storage.WebhookTunnelHookRecord{Repo: repo, HookID: hook.ID, ManagedURL: url, SecretRef: secretRef, ConsecutiveDisables: 0, CreatedAt: now, UpdatedAt: now}
+		record = storage.WebhookTunnelHookRecord{Repo: repo, HookID: hook.ID, ManagedURL: managedURL, SecretRef: secretRef, ConsecutiveDisables: 0, CreatedAt: now, UpdatedAt: now}
 		if err := store.SaveIfCurrentHookID(ctx, record, expectedHookID); err != nil {
 			// Rollback must not inherit a stop-cancelled reconcile ctx: CreateHook
 			// already succeeded, so a dead parent would leave an unrecorded remote hook.
 			if deleteErr := w.deleteTunnelHookForRollback(client, repo, hook.ID); deleteErr != nil {
-				return WebhookTunnelState{Repo: repo, HookID: &record.HookID, ManagedURL: url, LastError: fmt.Sprintf("persist tunnel hook: %v; rollback delete of remote hook %d failed: %v", err, hook.ID, deleteErr)}
+				return WebhookTunnelState{Repo: repo, HookID: &record.HookID, ManagedURL: managedURL, LastError: fmt.Sprintf("persist tunnel hook: %v; rollback delete of remote hook %d failed: %v", err, hook.ID, deleteErr)}
 			}
-			return WebhookTunnelState{Repo: repo, HookID: &record.HookID, ManagedURL: url, LastError: fmt.Sprintf("persist tunnel hook: %v", err)}
+			return WebhookTunnelState{Repo: repo, HookID: &record.HookID, ManagedURL: managedURL, LastError: fmt.Sprintf("persist tunnel hook: %v", err)}
 		}
 		return tunnelStateFromRecord(record, "")
 	}
@@ -268,12 +276,12 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 		return tunnelStateFromRecord(record, fmt.Sprintf("get hook by id: %v", err))
 	}
 	if !found {
-		hook, err := client.CreateHook(ctx, repo, url, secret, events)
+		hook, err := client.CreateHook(ctx, repo, deliveryURL, secret, events)
 		if err != nil {
 			return tunnelStateFromRecord(record, fmt.Sprintf("recreate missing hook: %v", err))
 		}
 		record.HookID = hook.ID
-		record.ManagedURL = url
+		record.ManagedURL = managedURL
 		record.SecretRef = secretRef
 		record.ConsecutiveDisables = 0
 		record.LastDisableAt = nil
@@ -288,7 +296,11 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 		}
 		return tunnelStateFromRecord(record, "")
 	}
-	if strings.TrimSpace(hook.Config.URL) != "" && strings.TrimSpace(hook.Config.URL) != strings.TrimSpace(record.ManagedURL) && strings.TrimSpace(hook.Config.URL) != url {
+	remoteURL := strings.TrimSpace(hook.Config.URL)
+	if forgejoRepo {
+		remoteURL = forge.ForgejoWebhookManagedURL(remoteURL)
+	}
+	if remoteURL != "" && remoteURL != strings.TrimSpace(record.ManagedURL) && remoteURL != managedURL {
 		orphan := record
 		orphan.Orphaned, orphan.UpdatedAt = true, now
 		if err := store.SaveIfCurrentHookID(ctx, orphan, expectedHookID); err != nil {
@@ -300,7 +312,7 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 	if reactivateOrphan {
 		record.Orphaned = false
 	}
-	refreshManagedRecord := strings.TrimSpace(record.ManagedURL) != url || record.SecretRef != secretRef
+	refreshManagedRecord := strings.TrimSpace(record.ManagedURL) != managedURL || record.SecretRef != secretRef
 	if record.LastDisableAt != nil && w.currentTime().Sub(time.Unix(0, *record.LastDisableAt)) > webhookTunnelDisableLatchWindow {
 		record.ConsecutiveDisables = 0
 		record.LastDisableAt = nil
@@ -325,12 +337,12 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 	// so delivery keeps working throughout replacement of our recorded hook.
 	if forgejoRepo && (!sameWebhookEvents(hook.Events, events) || (hook.Type != "forgejo" && hook.Type != "gitea")) {
 		oldID := record.HookID
-		replacement, err := client.CreateHook(ctx, repo, url, secret, events)
+		replacement, err := client.CreateHook(ctx, repo, deliveryURL, secret, events)
 		if err != nil {
 			return tunnelStateFromRecord(record, fmt.Sprintf("replace webhook subscription: %v", err))
 		}
 		updated := record
-		updated.HookID, updated.ManagedURL, updated.Orphaned, updated.UpdatedAt = replacement.ID, url, false, now
+		updated.HookID, updated.ManagedURL, updated.Orphaned, updated.UpdatedAt = replacement.ID, managedURL, false, now
 		if err := store.SaveIfCurrentHookID(ctx, updated, expectedHookID); err != nil {
 			if cleanupErr := w.deleteTunnelHookForRollback(client, repo, replacement.ID); cleanupErr != nil {
 				return tunnelStateFromRecord(record, fmt.Sprintf("persist replacement: %v; delete replacement hook %d: %v", err, replacement.ID, cleanupErr))
@@ -342,7 +354,7 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 		}
 		return tunnelStateFromRecord(updated, "")
 	}
-	needPatch := !hook.Active || strings.TrimSpace(hook.Config.URL) != url || !sameWebhookEvents(hook.Events, events) || !strings.EqualFold(strings.TrimSpace(hook.Config.ContentType), "json")
+	needPatch := !hook.Active || strings.TrimSpace(hook.Config.URL) != deliveryURL || !sameWebhookEvents(hook.Events, events) || !strings.EqualFold(strings.TrimSpace(hook.Config.ContentType), "json")
 	if forgejoRepo {
 		needPatch = needPatch || hook.BranchFilter != ""
 	}
@@ -350,11 +362,11 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 		needPatch = needPatch || strings.TrimSpace(hook.Config.InsecureSSL) != "0" || strings.TrimSpace(hook.Config.Secret) == ""
 	}
 	if needPatch {
-		_, err := client.UpdateHook(ctx, repo, record.HookID, url, secret, events, true)
+		_, err := client.UpdateHook(ctx, repo, record.HookID, deliveryURL, secret, events, true)
 		if err != nil {
 			return tunnelStateFromRecord(record, fmt.Sprintf("update hook by id: %v", err))
 		}
-		record.ManagedURL = url
+		record.ManagedURL = managedURL
 		record.SecretRef = secretRef
 		record.Orphaned = false
 		record.UpdatedAt = now
@@ -362,7 +374,7 @@ func (w *webhookRuntime) reconcileTunnelHook(ctx context.Context, store *storage
 			return tunnelStateFromRecord(record, fmt.Sprintf("persist hook update: %v", err))
 		}
 	} else if reactivateOrphan || refreshManagedRecord {
-		record.ManagedURL = url
+		record.ManagedURL = managedURL
 		record.SecretRef = secretRef
 		record.UpdatedAt = now
 		if err := store.SaveIfCurrentHookID(ctx, record, expectedHookID); err != nil {
@@ -680,10 +692,38 @@ func webhookTunnelListenerURL(cfg config.Config) string {
 }
 
 func webhookTunnelManagedURL(cfg config.Config, repo string) string {
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/")
 	if project, ok := config.WebhookProject(cfg, repo); ok && config.ResolvedProjectProviderKind(cfg, project) == config.ProviderKindForgejo {
-		return strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/") + "/webhook/forgejo/project/" + url.PathEscape(project.ID)
+		projectPath := "/webhook/forgejo/project/" + url.PathEscape(project.ID)
+		if project.Webhook.WarpRuleURL != "" {
+			// Warp strips its rule prefix. Preserve the listener's existing
+			// path, including any prefix from the shared public base URL.
+			if parsed, err := url.Parse(baseURL); err == nil {
+				return strings.TrimRight(project.Webhook.WarpRuleURL, "/") + parsed.EscapedPath() + projectPath
+			}
+		}
+		return baseURL + projectPath
 	}
-	return strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/") + "/webhook/" + strings.Trim(strings.TrimSpace(repo), "/")
+	return baseURL + "/webhook/" + strings.Trim(strings.TrimSpace(repo), "/")
+}
+
+var warpWebhookTokenPattern = regexp.MustCompile(`^wrp_[A-Za-z0-9_-]{32,128}$`)
+
+func webhookTunnelDeliveryURL(cfg config.Config, repo string, managedURL string) (string, error) {
+	project, ok := config.WebhookProject(cfg, repo)
+	if !ok || project.Webhook.WarpRuleURL == "" {
+		return managedURL, nil
+	}
+	token, err := readWebhookSecretFile(project.Webhook.WarpTokenFile)
+	if err != nil {
+		return "", fmt.Errorf("read Warp token for project %q: %w", project.ID, err)
+	}
+	if !warpWebhookTokenPattern.MatchString(token) {
+		return "", fmt.Errorf("Warp token file for project %q does not contain a valid forwarding token", project.ID)
+	}
+	// The validated rule URL has no query or fragment, and Warp tokens use
+	// only URL-safe characters.
+	return managedURL + "?" + forge.WarpWebhookTokenParameter + "=" + token, nil
 }
 
 func webhookTunnelRequestPath(cfg config.Config, requestPath string) (string, bool) {
@@ -785,10 +825,16 @@ func ensureWebhookTunnelSecret(dbPath, ref string) (string, error) {
 }
 
 func readWebhookTunnelSecret(dbPath, ref string) (string, error) {
-	path := webhookTunnelSecretPath(dbPath, ref)
+	return readWebhookSecretFile(webhookTunnelSecretPath(dbPath, ref))
+}
+
+func readWebhookSecretFile(path string) (string, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("webhook secret %s must be a regular file", path)
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("webhook secret %s mode must not be wider than 0600", path)

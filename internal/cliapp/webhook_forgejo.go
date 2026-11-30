@@ -47,7 +47,7 @@ func (r *commandRuntime) getManagedWebhookHook(ctx context.Context, cfg config.C
 		}
 		hook, found, err := client.GetWebhook(ctx, id)
 		result := webhookHook{ID: hook.ID, Type: hook.Type, Active: hook.Active, Events: hook.Events}
-		result.Config.URL = hook.Config.URL
+		result.Config.URL = forge.ForgejoWebhookManagedURL(hook.Config.URL)
 		return result, found, err
 	}
 	ghPath, err := r.resolveGHPath(cfg)
@@ -82,7 +82,7 @@ func (r *commandRuntime) rotateForgejoWebhook(cmd *cobra.Command, cfg config.Con
 	if err != nil {
 		return err
 	}
-	if !found || strings.TrimSpace(old.Config.URL) != strings.TrimSpace(record.ManagedURL) {
+	if !found || forge.ForgejoWebhookManagedURL(old.Config.URL) != strings.TrimSpace(record.ManagedURL) {
 		return fmt.Errorf("refusing to rotate hook %d for %s: remote hook is missing or URL differs from managed URL", record.HookID, record.Repo)
 	}
 	secret, err := generateWebhookTunnelSecret()
@@ -110,7 +110,7 @@ func (r *commandRuntime) rotateForgejoWebhook(cmd *cobra.Command, cfg config.Con
 	if err := file.Close(); err != nil {
 		return err
 	}
-	hook, err := client.CreateWebhook(ctx, record.ManagedURL, secret)
+	hook, err := client.CreateWebhook(ctx, old.Config.URL, secret)
 	if err != nil {
 		return err
 	}

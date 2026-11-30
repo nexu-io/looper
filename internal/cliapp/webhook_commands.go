@@ -379,7 +379,7 @@ func (r *commandRuntime) webhookDelete(cmd *cobra.Command, args []string) error 
 			return err
 		}
 		if found && strings.TrimSpace(hook.Config.URL) != strings.TrimSpace(record.ManagedURL) {
-			return fmt.Errorf("refusing to delete hook %d for %s: remote URL %q does not match managed URL %q", record.HookID, repo, hook.Config.URL, record.ManagedURL)
+			return fmt.Errorf("refusing to delete hook %d for %s: remote URL differs from managed URL", record.HookID, repo)
 		}
 		if found {
 			if err := r.deleteManagedWebhookHook(cmd.Context(), cfg, repo, record.HookID); err != nil {
