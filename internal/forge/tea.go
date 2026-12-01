@@ -41,6 +41,17 @@ func (err *TeaAuthError) Error() string {
 	return fmt.Sprintf("%s: %s", err.Code, err.Message)
 }
 
+type teaTransportError struct {
+	method  string
+	message string
+}
+
+func (err *teaTransportError) Error() string { return "tea transport: " + err.message }
+func (err *teaTransportError) Temporary() bool {
+	// The server may have completed a write before the connection broke.
+	return err.method == http.MethodGet || err.method == http.MethodHead
+}
+
 const (
 	TeaErrorMissing           = "tea_missing"
 	TeaErrorLoginMissing      = "tea_login_missing"
@@ -407,29 +418,36 @@ func parseTeaIncludeHeaders(stderr string) (int, http.Header, error) {
 }
 
 func classifyTeaAPIFailure(method, path string, result shell.Result) error {
-	combined := strings.TrimSpace(result.Stderr + "\n" + result.Stdout)
-	lower := strings.ToLower(combined)
-	switch {
-	case strings.Contains(lower, "does not exist") && strings.Contains(lower, "login"):
-		return &TeaAuthError{Code: TeaErrorLoginMissing, Message: sanitizeTeaCLIError(result.Stderr, result.Stdout)}
-	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "401") || strings.Contains(lower, "bad credentials") || strings.Contains(lower, "authentication failed"):
-		return &TeaAuthError{Code: TeaErrorAuthFailed, Message: "tea authentication failed for the selected login"}
-	case strings.Contains(lower, "forbidden") || strings.Contains(lower, "403"):
-		body := sanitizeForgejoErrorBody([]byte(result.Stdout), "")
-		return &ForgejoHTTPError{Method: method, Path: path, StatusCode: http.StatusForbidden, Message: sanitizeTeaCLIError(result.Stderr, result.Stdout), body: body}
-	default:
-		// Try parse -i headers even on non-zero exit.
-		if statusCode, _, err := parseTeaIncludeHeaders(result.Stderr); err == nil && statusCode >= 400 {
-			sanitized := sanitizeForgejoErrorBody([]byte(result.Stdout), "")
-			return &ForgejoHTTPError{
-				Method:     method,
-				Path:       path,
-				StatusCode: statusCode,
-				Message:    sanitized,
-				body:       sanitized,
-			}
+	// A response status takes precedence over message text, which may include
+	// a PR number or an error from a downstream service.
+	if status, _, err := parseTeaIncludeHeaders(result.Stderr); err == nil && status >= 400 {
+		if status == http.StatusUnauthorized {
+			return &TeaAuthError{Code: TeaErrorAuthFailed, Message: "tea authentication failed for the selected login"}
 		}
-		return &TeaAuthError{Code: TeaErrorAuthFailed, Message: sanitizeTeaCLIError(result.Stderr, result.Stdout)}
+		body := sanitizeForgejoErrorBody([]byte(result.Stdout), "")
+		return &ForgejoHTTPError{Method: method, Path: path, StatusCode: status, Message: body, body: body}
+	}
+
+	message := sanitizeTeaCLIError(result.Stderr, result.Stdout)
+	lower := strings.ToLower(strings.TrimSpace(result.Stderr))
+	if lower == "" {
+		lower = strings.ToLower(strings.TrimSpace(result.Stdout))
+	}
+	switch {
+	case lower == "eof" || strings.HasSuffix(lower, ": eof") || strings.Contains(lower, "unexpected eof") ||
+		strings.Contains(lower, "connection reset by peer") || strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "broken pipe") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "tls handshake timeout"):
+		return &teaTransportError{method: method, message: message}
+	case strings.Contains(lower, "does not exist") && strings.Contains(lower, "login"):
+		return &TeaAuthError{Code: TeaErrorLoginMissing, Message: message}
+	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "http 401") ||
+		strings.Contains(lower, "bad credentials") || strings.Contains(lower, "authentication failed"):
+		return &TeaAuthError{Code: TeaErrorAuthFailed, Message: "tea authentication failed for the selected login"}
+	case strings.Contains(lower, "forbidden") || strings.Contains(lower, "http 403"):
+		body := sanitizeForgejoErrorBody([]byte(result.Stdout), "")
+		return &ForgejoHTTPError{Method: method, Path: path, StatusCode: http.StatusForbidden, Message: message, body: body}
+	default:
+		return fmt.Errorf("tea API %s %s: %s", method, path, message)
 	}
 }
 
