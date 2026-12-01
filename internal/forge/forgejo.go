@@ -922,14 +922,18 @@ func (forgejo *ForgejoClient) requireCapability(ctx context.Context, name, metho
 		}
 	}
 	if err != nil {
-		state := ProbeStateUnknown
 		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
-			state = ProbeStateUnsupported
+			forgejo.capabilityState = ProbeStateUnsupported
+			return &UnsupportedCapabilityError{Capability: name, State: ProbeStateUnsupported}
 		}
-		forgejo.capabilityState = state
-		return &UnsupportedCapabilityError{Capability: name, State: state}
+		// A failed request says nothing about what the forge supports. Keep
+		// its cause and permit the next operation to probe again.
+		return fmt.Errorf("probe Forgejo capability %s: %w", name, err)
 	}
 	forgejo.capabilityPaths = decodeForgejoOpenAPIPaths(body)
+	if forgejo.capabilityPaths == nil {
+		return &UnsupportedCapabilityError{Capability: name, State: ProbeStateUnknown}
+	}
 	forgejo.capabilityState = ProbeStateSupported
 	state := forgejoOpenAPISupport(forgejo.capabilityPaths, method, path)
 	if state != ProbeStateSupported {

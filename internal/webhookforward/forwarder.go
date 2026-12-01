@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,9 @@ const (
 	defaultDeliveryTTL       = time.Hour
 	defaultRetryDelay        = 2 * time.Second
 	defaultRecentOutcomeSize = 64
-	maxRetries               = 2
+
+	// Use at most four retries. The default delays are 2, 4, 8 and 16 seconds.
+	maxDiscoveryAttempts = 5
 )
 
 // ErrQueueFull means the sender can retry once pending discovery drains.
@@ -671,14 +674,15 @@ func (f *forwarder) finishWork(key workKey, outcome Outcome) {
 func (f *forwarder) executeWithRetry(ctx context.Context, key workKey, item workItem) Outcome {
 	lanes := sortedLaneStrings(item.lanes)
 	outcome := Outcome{At: f.now().UTC().Format(time.RFC3339Nano), ProjectID: key.ProjectID, Repo: key.Repo, ObjectType: key.ObjectType, Number: key.Number, Lanes: lanes, EventType: item.metadata.EventType, Action: item.metadata.Action, DeliveryID: item.metadata.DeliveryID}
-	for attempt := 1; attempt <= maxRetries; attempt++ {
+	delay := f.retryDelay
+	for attempt := 1; ; attempt++ {
 		outcome.Attempts = attempt
 		err := f.executeOnce(ctx, key, item)
 		if err == nil {
 			outcome.Status = "succeeded"
 			return outcome
 		}
-		if attempt < maxRetries && isTransient(err) {
+		if attempt < maxDiscoveryAttempts && isTransient(err) {
 			f.mu.Lock()
 			f.stats.ExecutionsRetried++
 			f.mu.Unlock()
@@ -687,17 +691,15 @@ func (f *forwarder) executeWithRetry(ctx context.Context, key workKey, item work
 				outcome.Status = "failed"
 				outcome.Error = ctx.Err().Error()
 				return outcome
-			case <-time.After(f.retryDelay):
+			case <-time.After(delay):
 			}
+			delay *= 2
 			continue
 		}
 		outcome.Status = "failed"
 		outcome.Error = err.Error()
 		return outcome
 	}
-	outcome.Status = "failed"
-	outcome.Error = "targeted discovery exhausted retries"
-	return outcome
 }
 
 func (f *forwarder) executeOnce(ctx context.Context, key workKey, item workItem) error {
@@ -970,10 +972,10 @@ func sortedLaneStrings(lanes map[Lane]struct{}) []string {
 }
 
 func isTransient(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	type temporary interface{ Temporary() bool }

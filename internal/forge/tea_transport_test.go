@@ -43,6 +43,69 @@ func TestTeaTransportAuthFailedAndRedaction(t *testing.T) {
 	}
 }
 
+func TestTeaTransportConnectionFailureIsTemporary(t *testing.T) {
+	for _, suffix := range []string{"EOF", "unexpected EOF", "connection reset by peer", "i/o timeout"} {
+		t.Run(suffix, func(t *testing.T) {
+			runner := &recordingTeaRunner{
+				loginsJSON: mustJSON(t, []TeaLogin{{Name: "selected-login", URL: "https://code.example.com"}}),
+				defaultAPI: &teaAPIResponse{
+					Stderr:   `request failed: Get "https://code.example.com/api/v1/repos/acme/looper/pulls/403": ` + suffix,
+					ExitCode: 1,
+				},
+			}
+			provider := config.ProviderConfig{
+				ID: "fj", Kind: config.ProviderKindForgejo, BaseURL: "https://code.example.com",
+				Auth: config.ProviderAuthTea, TeaLogin: stringPtr("selected-login"),
+			}
+			client, err := NewForgejoClientFromConfig(provider, "acme/looper", WithTeaRunner(runner), WithLookPath(fakeTeaLookPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = client.ViewPullRequest(context.Background(), 403)
+			var temporary interface{ Temporary() bool }
+			if !errors.As(err, &temporary) || !temporary.Temporary() || !strings.Contains(err.Error(), suffix) {
+				t.Fatalf("ViewPullRequest() error = %v, want temporary %s", err, suffix)
+			}
+		})
+	}
+}
+
+func TestTeaReviewCapabilityRecoversAfterProbeDisconnect(t *testing.T) {
+	const (
+		swagger = "GET https://code.example.com/swagger.v1.json"
+		reviews = "GET /repos/acme/looper/pulls/7/reviews?limit=50&page=1"
+	)
+	runner := &recordingTeaRunner{
+		loginsJSON: mustJSON(t, []TeaLogin{{Name: "selected-login", URL: "https://code.example.com"}}),
+		apiHandlers: map[string]teaAPIResponse{
+			swagger: {Stderr: `request failed: Get "https://code.example.com/swagger.v1.json": EOF`, ExitCode: 1},
+			reviews: {Stderr: "HTTP/1.1 200 OK\n\n", Stdout: `[{"id":12,"state":"APPROVED"}]`},
+		},
+	}
+	provider := config.ProviderConfig{
+		ID: "fj", Kind: config.ProviderKindForgejo, BaseURL: "https://code.example.com",
+		Auth: config.ProviderAuthTea, TeaLogin: stringPtr("selected-login"),
+	}
+	client, err := NewForgejoClientFromConfig(provider, "acme/looper", WithTeaRunner(runner), WithLookPath(fakeTeaLookPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.ListPullRequestReviewSummaries(context.Background(), 7)
+	var temporary interface{ Temporary() bool }
+	if !errors.As(err, &temporary) || !temporary.Temporary() || !strings.Contains(err.Error(), "EOF") {
+		t.Errorf("first review lookup error = %v, want temporary probe EOF", err)
+	}
+
+	runner.apiHandlers[swagger] = teaAPIResponse{
+		Stderr: "HTTP/1.1 200 OK\n\n",
+		Stdout: `{"paths":{"/repos/{owner}/{repo}/pulls/{index}/reviews":{"get":{}}}}`,
+	}
+	summaries, err := client.ListPullRequestReviewSummaries(context.Background(), 7)
+	if err != nil || len(summaries) != 1 || summaries[0].ID != 12 {
+		t.Fatalf("review lookup after recovery = %v, %v", summaries, err)
+	}
+}
+
 func TestTeaTransportCancellation(t *testing.T) {
 	runner := &recordingTeaRunner{
 		loginsJSON: mustJSON(t, []TeaLogin{{Name: "selected-login", URL: "https://code.example.com"}}),

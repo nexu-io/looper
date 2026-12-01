@@ -756,6 +756,28 @@ func TestForwardRetriesTransientTargetedFailuresWithoutEscalation(t *testing.T) 
 	}
 }
 
+func TestForwardRecoversAfterRepeatedTransientDiscoveryFailures(t *testing.T) {
+	repos := newTestRepositories(t)
+	seedProject(t, repos, "project_1", "acme/looper")
+	runner := newFakeTargetedRunner(nil)
+	runner.failuresRemaining["project_1|acme/looper|77"] = 4
+	forwarder := New(Options{Repos: repos, Config: testConfig(t), Reviewer: runner, MaxConcurrent: 1, RetryDelay: time.Millisecond})
+	defer forwarder.Close()
+
+	result, err := forwarder.Forward(context.Background(), DeliveryRequest{
+		DeliveryID: "recovery-1", EventType: "pull_request",
+		Payload: pullRequestPayload("review_requested", "acme/looper", 77),
+	})
+	if err != nil || result.Status != "accepted" {
+		t.Fatalf("Forward() = %v, %v", result, err)
+	}
+	runner.waitForCalls(t, 5)
+	stats := forwarder.Stats()
+	if stats.ExecutionsRetried != 4 || stats.ExecutionsSucceeded != 1 || stats.ExecutionsFailed != 0 {
+		t.Fatalf("discovery stats after recovery = %+v", stats)
+	}
+}
+
 func TestForwardPreservesCoalescedWorkWhenRequeueHitsCapacity(t *testing.T) {
 	repos := newTestRepositories(t)
 	seedProject(t, repos, "project_1", "acme/looper")
