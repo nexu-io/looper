@@ -70,6 +70,34 @@ func TestTeaTransportConnectionFailureIsTemporary(t *testing.T) {
 	}
 }
 
+func TestTeaTransportWriteDisconnectDoesNotAuthorizeARetry(t *testing.T) {
+	runner := &recordingTeaRunner{
+		loginsJSON: mustJSON(t, []TeaLogin{{Name: "selected-login", URL: "https://code.example.com"}}),
+		apiHandlers: map[string]teaAPIResponse{
+			"POST /repos/acme/looper/issues/7/reactions": {
+				Stderr:   `request failed: Post "https://code.example.com/api/v1/repos/acme/looper/issues/7/reactions": EOF`,
+				ExitCode: 1,
+			},
+		},
+	}
+	provider := config.ProviderConfig{
+		ID: "fj", Kind: config.ProviderKindForgejo, BaseURL: "https://code.example.com",
+		Auth: config.ProviderAuthTea, TeaLogin: stringPtr("selected-login"),
+	}
+	client, err := NewForgejoClientFromConfig(provider, "acme/looper", WithTeaRunner(runner), WithLookPath(fakeTeaLookPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.AddIssueReaction(context.Background(), 7, "+1")
+	if err == nil || !strings.Contains(err.Error(), "EOF") {
+		t.Fatalf("AddIssueReaction() error = %v, want connection EOF", err)
+	}
+	var temporary interface{ Temporary() bool }
+	if errors.As(err, &temporary) && temporary.Temporary() {
+		t.Fatalf("write outcome is unknown but was marked temporary: %v", err)
+	}
+}
+
 func TestTeaReviewCapabilityRecoversAfterProbeDisconnect(t *testing.T) {
 	const (
 		swagger = "GET https://code.example.com/swagger.v1.json"

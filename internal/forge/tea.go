@@ -41,11 +41,16 @@ func (err *TeaAuthError) Error() string {
 	return fmt.Sprintf("%s: %s", err.Code, err.Message)
 }
 
-// teaTransportError indicates a request can be retried by its caller.
-type teaTransportError struct{ message string }
+type teaTransportError struct {
+	method  string
+	message string
+}
 
-func (err *teaTransportError) Error() string   { return "tea transport: " + err.message }
-func (err *teaTransportError) Temporary() bool { return true }
+func (err *teaTransportError) Error() string { return "tea transport: " + err.message }
+func (err *teaTransportError) Temporary() bool {
+	// The server may have completed a write before the connection broke.
+	return err.method == http.MethodGet || err.method == http.MethodHead
+}
 
 const (
 	TeaErrorMissing           = "tea_missing"
@@ -432,7 +437,7 @@ func classifyTeaAPIFailure(method, path string, result shell.Result) error {
 	case lower == "eof" || strings.HasSuffix(lower, ": eof") || strings.Contains(lower, "unexpected eof") ||
 		strings.Contains(lower, "connection reset by peer") || strings.Contains(lower, "connection refused") ||
 		strings.Contains(lower, "broken pipe") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "tls handshake timeout"):
-		return &teaTransportError{message: message}
+		return &teaTransportError{method: method, message: message}
 	case strings.Contains(lower, "does not exist") && strings.Contains(lower, "login"):
 		return &TeaAuthError{Code: TeaErrorLoginMissing, Message: message}
 	case strings.Contains(lower, "unauthorized") || strings.Contains(lower, "http 401") ||
