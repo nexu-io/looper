@@ -771,9 +771,14 @@ func TestForwardRecoversAfterRepeatedTransientDiscoveryFailures(t *testing.T) {
 	if err != nil || result.Status != "accepted" {
 		t.Fatalf("Forward() = %v, %v", result, err)
 	}
-	runner.waitForCalls(t, 5)
+	deadline := time.Now().Add(2 * time.Second)
 	stats := forwarder.Stats()
-	if stats.ExecutionsRetried != 4 || stats.ExecutionsSucceeded != 1 || stats.ExecutionsFailed != 0 {
+	for len(stats.RecentOutcomes) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		stats = forwarder.Stats()
+	}
+	if len(stats.RecentOutcomes) != 1 || stats.RecentOutcomes[0].Attempts != 5 ||
+		stats.ExecutionsRetried != 4 || stats.ExecutionsSucceeded != 1 || stats.ExecutionsFailed != 0 {
 		t.Fatalf("discovery stats after recovery = %+v", stats)
 	}
 }
