@@ -47,3 +47,38 @@ func TestForgejoWebhookModeAndIdentity(t *testing.T) {
 		t.Fatalf("explicit gh-forward error = %v", err)
 	}
 }
+
+func TestForgejoProviderWebhookCallbackBaseURL(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	const relay = "https://relay.example.test/mount"
+	const path = "providers[0].webhookCallbackBaseUrl"
+	for _, tc := range []struct {
+		name  string
+		kind  ProviderKind
+		url   string
+		valid bool
+	}{
+		{"Forgejo", ProviderKindForgejo, " " + relay + " ", true},
+		{"query", ProviderKindForgejo, relay + "?token=value", false},
+		{"GitHub", ProviderKindGitHub, relay, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Normalize(root, PartialConfig{Providers: &[]PartialProviderConfig{{
+				ID: "instance", Kind: &tc.kind, BaseURL: stringPtr("https://code.example.test"),
+				TokenEnv: stringPtr("FORGEJO_TOKEN"), WebhookCallbackBaseURL: tc.url,
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = Validate(cfg)
+			if tc.valid {
+				if got := cfg.Providers[0].WebhookCallbackBaseURL; got != relay || err != nil {
+					t.Fatalf("callback URL = %q, validation = %v", got, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), path) {
+				t.Fatalf("validation = %v, want an issue at %s", err, path)
+			}
+		})
+	}
+}

@@ -188,6 +188,8 @@ func normalizeLayerPartial(partial PartialConfig) PartialConfig {
 				TeaPath:   provider.TeaPath,
 				Workspace: provider.Workspace,
 				ProjectID: provider.ProjectID,
+
+				WebhookCallbackBaseURL: provider.WebhookCallbackBaseURL,
 			}
 		}
 		normalized.Providers = &partials
@@ -547,6 +549,7 @@ func ApplyForgejoProjectProfile(project *ProjectRefConfig) {
 func normalizeProviderConfig(provider *ProviderConfig) {
 	provider.ID = strings.TrimSpace(provider.ID)
 	provider.BaseURL = normalizeBaseURL(provider.BaseURL)
+	provider.WebhookCallbackBaseURL = strings.TrimSpace(provider.WebhookCallbackBaseURL)
 	provider.Auth = ProviderAuthMode(strings.TrimSpace(string(provider.Auth)))
 	if provider.GHPath != nil {
 		provider.GHPath = stringPtr(strings.TrimSpace(*provider.GHPath))
@@ -1941,6 +1944,8 @@ func cloneProviderConfigs(providers []PartialProviderConfig) []ProviderConfig {
 			TeaPath:   cloneStringPtr(provider.TeaPath),
 			Workspace: cloneStringPtr(provider.Workspace),
 			ProjectID: cloneStringPtr(provider.ProjectID),
+
+			WebhookCallbackBaseURL: provider.WebhookCallbackBaseURL,
 		}
 		if provider.Auth != nil {
 			cloned[index].Auth = *provider.Auth
