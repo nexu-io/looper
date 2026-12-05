@@ -341,6 +341,20 @@ func waitForgejoRuntimeForwarder(t *testing.T, f WebhookForwarder, want int64) {
 }
 
 func TestForgejoWebhookCallbackBaseUpdatesExistingHook(t *testing.T) {
+	t.Run("project", func(t *testing.T) {
+		testForgejoWebhookCallbackBaseUpdatesExistingHook(t, func(cfg *config.Config) {
+			cfg.Providers[0].WebhookCallbackBaseURL = "https://other.example"
+			cfg.Projects[0].Webhook.CallbackBaseURL = "https://relay.example/gateway/"
+		})
+	})
+	t.Run("provider default for registered project", func(t *testing.T) {
+		testForgejoWebhookCallbackBaseUpdatesExistingHook(t, func(cfg *config.Config) {
+			cfg.Providers[0].WebhookCallbackBaseURL = "https://relay.example/gateway/"
+		})
+	})
+}
+
+func testForgejoWebhookCallbackBaseUpdatesExistingHook(t *testing.T, setupCallback func(*config.Config)) {
 	fixture := newForgejoWebhookFixture(t)
 	cfg, _, repos := forgejoWebhookTestConfig(t, fixture)
 	rt := newWebhookRuntime(cfg, &testLogger{}, time.Now)
@@ -364,7 +378,7 @@ func TestForgejoWebhookCallbackBaseUpdatesExistingHook(t *testing.T) {
 	secret := fixture.secrets[direct.HookID]
 
 	routed := config.CloneConfig(cfg)
-	routed.Projects[0].Webhook.CallbackBaseURL = "https://relay.example/gateway/"
+	setupCallback(&routed)
 	rt.updateConfig(routed)
 	routedRecord := reconcile()
 	const callback = "https://relay.example/gateway/base/webhook/forgejo/project/forgejo-project"
