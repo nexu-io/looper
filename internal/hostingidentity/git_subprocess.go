@@ -186,7 +186,7 @@ func gitNetworkRemote(session *Session, args []string) (string, error) {
 			allowed := false
 			switch args[0] {
 			case "fetch":
-				allowed = arg == "--no-tags" || arg == "--no-recurse-submodules" || arg == "--no-write-fetch-head" || arg == "--refmap=" || arg == "--prune" || arg == "--force" || arg == "-f" || arg == "--quiet" || arg == "-q"
+				allowed = arg == "--unshallow" || arg == "--no-tags" || arg == "--no-recurse-submodules" || arg == "--no-write-fetch-head" || arg == "--refmap=" || arg == "--prune" || arg == "--force" || arg == "-f" || arg == "--quiet" || arg == "-q"
 				if arg == "--depth" || strings.HasPrefix(arg, "--depth=") {
 					depth := strings.TrimPrefix(arg, "--depth=")
 					if arg == "--depth" && index+1 < len(args) {
