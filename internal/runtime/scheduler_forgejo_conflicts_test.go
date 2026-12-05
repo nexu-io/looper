@@ -80,7 +80,7 @@ func TestForgejoConflictAdapterFailuresKeepOperationBoundary(t *testing.T) {
 	}{
 		{"remote fetch closes", "#!/bin/sh\ncase \"$1\" in\ncat-file) while read object; do echo \"$object missing\"; done;;\nfetch) echo 'Connection closed by 172.16.1.8 port 22' >&2; exit 128;;\n*) exit 129;;\nesac\n", failureclass.BoundaryGitRemote, failureclass.RetryableTransient},
 		{"missing configured Git", "", failureclass.BoundaryGitLocal, failureclass.NonRetryable},
-		{"unsupported merge-tree", "#!/bin/sh\ncase \"$1\" in\ncat-file) while read object; do echo \"$object commit\"; done;;\nmerge-tree) echo 'unknown option write-tree' >&2; exit 129;;\n*) exit 129;;\nesac\n", failureclass.BoundaryGitLocal, failureclass.NonRetryable},
+		{"unsupported merge-tree", "#!/bin/sh\ncase \"$1\" in\ncat-file) while read object; do echo \"$object commit\"; done;;\nrev-parse) echo false;;\nmerge-tree) echo 'unknown option write-tree' >&2; exit 129;;\n*) exit 129;;\nesac\n", failureclass.BoundaryGitLocal, failureclass.NonRetryable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitPath := filepath.Join(t.TempDir(), "missing-git")

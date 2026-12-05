@@ -26,6 +26,9 @@ func forgejoPullRequestHasConflicts(ctx context.Context, cfg *config.Config, rep
 		return false, err
 	}
 	conflicted, err := forgejoHasMergeConflicts(ctx, gitPath, cwd, pr.Base.SHA, pr.Head.SHA)
+	if err != nil {
+		err = fmt.Errorf("inspect merge conflicts for Forgejo PR %s#%d (base %s, head %s): %w", repo, pr.Number, pr.Base.SHA, pr.Head.SHA, err)
+	}
 	// Preserve remote fetch failures and keep transient local launch pressure retryable.
 	return conflicted, withForgejoConflictBoundary(err)
 }
@@ -40,12 +43,31 @@ func withForgejoConflictBoundary(err error) error {
 
 // forgejoHasMergeConflicts checks exact commits without checking out branches or
 // touching the caller's index, worktree, refs, or merge state. Missing commits
-// are fetched into the object database; merge-tree may also write tree objects.
+// and shallow history are fetched into the object database; shallow boundaries
+// may be removed and merge-tree may also write tree objects.
 // It requires Git's merge-tree --write-tree support (Git 2.38 or later).
 func forgejoHasMergeConflicts(ctx context.Context, gitPath, repoPath, baseSHA, headSHA string) (bool, error) {
 	commits := []string{strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA)}
 	if err := ensureForgejoCommits(ctx, gitPath, repoPath, commits); err != nil {
 		return false, err
+	}
+	// Commit presence alone does not establish that their ancestry is available.
+	// Shallow boundaries can hide the merge base even when both tips are cached.
+	shallow, err := forgejoMergeHistoryIsShallow(ctx, gitPath, repoPath)
+	if err != nil {
+		return false, err
+	}
+	if shallow {
+		if err := fetchForgejoCommits(ctx, gitPath, repoPath, commits, true); err != nil {
+			return false, err
+		}
+		shallow, err = forgejoMergeHistoryIsShallow(ctx, gitPath, repoPath)
+		if err != nil {
+			return false, err
+		}
+		if shallow {
+			return false, fmt.Errorf("Forgejo merge conflict check requires complete history; origin is still shallow after fetch")
+		}
 	}
 	result, err := hostingidentity.RunGit(ctx, shell.Options{Command: gitPath, CWD: repoPath, Args: []string{"merge-tree", "--write-tree", commits[0], commits[1]}}, shell.Run)
 	if err == nil {
@@ -75,14 +97,8 @@ func ensureForgejoCommits(ctx context.Context, gitPath, repoPath string, commits
 		return err
 	}
 	if len(missing) > 0 {
-		// Empty refmap and no FETCH_HEAD write keep the caller's refs unchanged.
-		args := append([]string{"fetch", "--no-write-fetch-head", "--no-tags", "--refmap=", "origin"}, missing...)
-		if _, err := hostingidentity.RunGit(ctx, shell.Options{Command: gitPath, CWD: repoPath, Args: args}, shell.Run); err != nil {
-			boundary := failureclass.BoundaryGitRemote
-			if shell.IsStartFailure(err) && !shell.IsTransientStartFailure(err) {
-				boundary = failureclass.BoundaryGitLocal
-			}
-			return failureclass.WithBoundary(fmt.Errorf("fetch commits for Forgejo commit inspection: %w", err), boundary)
+		if err := fetchForgejoCommits(ctx, gitPath, repoPath, missing, false); err != nil {
+			return err
 		}
 		missing, err = missingForgejoCommits(ctx, gitPath, repoPath, commits)
 		if err != nil {
@@ -91,6 +107,38 @@ func ensureForgejoCommits(ctx context.Context, gitPath, repoPath string, commits
 		if len(missing) > 0 {
 			return fmt.Errorf("Forgejo commit inspection commits still unavailable after fetch: %s", strings.Join(missing, ", "))
 		}
+	}
+	return nil
+}
+
+func forgejoMergeHistoryIsShallow(ctx context.Context, gitPath, repoPath string) (bool, error) {
+	result, err := hostingidentity.RunGit(ctx, shell.Options{Command: gitPath, CWD: repoPath, Args: []string{"rev-parse", "--is-shallow-repository"}}, shell.Run)
+	if err != nil {
+		return false, fmt.Errorf("inspect history for Forgejo merge conflict check: %w", err)
+	}
+	switch strings.TrimSpace(result.Stdout) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("inspect history for Forgejo merge conflict check: unexpected shallow repository output")
+	}
+}
+
+func fetchForgejoCommits(ctx context.Context, gitPath, repoPath string, commits []string, unshallow bool) error {
+	// Empty refmap and no FETCH_HEAD write keep the caller's refs unchanged.
+	args := []string{"fetch", "--no-write-fetch-head", "--no-tags", "--refmap="}
+	if unshallow {
+		args = append(args, "--unshallow")
+	}
+	args = append(append(args, "origin"), commits...)
+	if _, err := hostingidentity.RunGit(ctx, shell.Options{Command: gitPath, CWD: repoPath, Args: args}, shell.Run); err != nil {
+		boundary := failureclass.BoundaryGitRemote
+		if shell.IsStartFailure(err) && !shell.IsTransientStartFailure(err) {
+			boundary = failureclass.BoundaryGitLocal
+		}
+		return failureclass.WithBoundary(fmt.Errorf("fetch commits for Forgejo commit inspection: %w", err), boundary)
 	}
 	return nil
 }
