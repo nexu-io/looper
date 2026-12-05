@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,8 +15,37 @@ import (
 )
 
 func TestForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T) {
+	for _, shallow := range []bool{false, true} {
+		name := "full history"
+		if shallow {
+			name = "shallow history"
+		}
+		t.Run(name, func(t *testing.T) { testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t, shallow) })
+	}
+}
+
+func testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T, shallow bool) {
 	t.Setenv("FORGEJO_TOKEN", "secret")
 	cwd, baseSHA, headSHA, cleanSHA := forgejoConflictRepo(t)
+	if shallow {
+		source := cwd
+		cwd = filepath.Join(t.TempDir(), "caller")
+		forgejoMergeTestRunGit(t, source, "clone", "--depth=1", "--no-single-branch", "file://"+source, cwd)
+		for _, sha := range []string{baseSHA, headSHA, cleanSHA} {
+			forgejoMergeTestRunGit(t, cwd, "cat-file", "-e", sha+"^{commit}")
+		}
+	}
+	forgejoMergeTestWriteFile(t, filepath.Join(cwd, "README.md"), "staged local work\n")
+	forgejoMergeTestRunGit(t, cwd, "add", "README.md")
+	forgejoMergeTestWriteFile(t, filepath.Join(cwd, "README.md"), "unstaged local work\n")
+	forgejoMergeTestWriteFile(t, filepath.Join(cwd, "untracked.txt"), "keep me\n")
+	forgejoMergeTestWriteFile(t, filepath.Join(cwd, ".git", "FETCH_HEAD"), "keep fetch marker\n")
+	before := mergeConflictCallerSnapshot(t, cwd)
+	t.Cleanup(func() {
+		if after := mergeConflictCallerSnapshot(t, cwd); after != before {
+			t.Fatalf("adapter conflict inspection changed caller: before=%s, after=%s", before, after)
+		}
+	})
 	inlineReads := 0
 	requested := false
 	dismissed := false

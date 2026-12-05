@@ -82,7 +82,7 @@ func TestForgejoHasMergeConflictsDoesNotTurnGitFailuresIntoConflicts(t *testing.
 	sha := strings.Repeat("a", 40)
 	for _, tc := range []struct{ name, script string }{
 		{"inspect failure", "#!/bin/sh\necho 'cannot read repository' >&2\nexit 128\n"},
-		{"unsupported merge-tree", "#!/bin/sh\nif [ \"$1\" = cat-file ]; then while read object; do echo \"$object commit\"; done; exit 0; fi\necho 'unknown option write-tree' >&2\nexit 129\n"},
+		{"unsupported merge-tree", "#!/bin/sh\ncase \"$1\" in\ncat-file) while read object; do echo \"$object commit\"; done;;\nrev-parse) echo false;;\nmerge-tree) echo 'unknown option write-tree' >&2; exit 129;;\n*) exit 129;;\nesac\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitPath := forgejoMergeTestWriteFakeGit(t, tc.script)
@@ -158,4 +158,61 @@ func forgejoMergeTestWriteFakeGit(t *testing.T, script string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestForgejoMergeChecksCompleteCachedShallowHistory(t *testing.T) {
+	t.Parallel()
+	source, base, conflict, clean := forgejoConflictRepo(t)
+	for _, tc := range []struct {
+		name, head    string
+		want          bool
+		unavailable   bool
+		shallowOrigin bool
+	}{
+		{name: "conflict", head: conflict, want: true},
+		{name: "clean", head: clean},
+		{name: "fetch failure with cached tips", head: conflict, unavailable: true},
+		{name: "origin history also shallow", head: conflict, shallowOrigin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caller := filepath.Join(t.TempDir(), "caller")
+			origin := source
+			if tc.shallowOrigin {
+				origin = filepath.Join(t.TempDir(), "shallow-origin")
+				forgejoMergeTestRunGit(t, source, "clone", "--bare", "--depth=1", "--no-single-branch", "file://"+source, origin)
+			}
+			forgejoMergeTestRunGit(t, source, "clone", "--depth=1", "--no-single-branch", "file://"+origin, caller)
+			for _, sha := range []string{base, tc.head} {
+				forgejoMergeTestRunGit(t, caller, "cat-file", "-e", sha+"^{commit}")
+			}
+			if tc.unavailable {
+				forgejoMergeTestRunGit(t, caller, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "unavailable.git"))
+			}
+			got, err := forgejoHasMergeConflicts(context.Background(), "git", caller, base, tc.head)
+			if tc.shallowOrigin {
+				if err == nil || got || !strings.Contains(err.Error(), "still shallow") {
+					t.Fatalf("shallow origin = %v, %v; want incomplete history error", got, err)
+				}
+				return
+			}
+			if tc.unavailable {
+				if err == nil || got || !strings.Contains(err.Error(), "fetch commits") {
+					t.Fatalf("cached shallow tips with unavailable origin = %v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("shallow merge = %v, %v; want %v", got, err, tc.want)
+			}
+			if shallow := strings.TrimSpace(forgejoMergeTestRunGit(t, caller, "rev-parse", "--is-shallow-repository")); shallow != "false" {
+				t.Fatalf("history remains shallow: %s", shallow)
+			}
+		})
+	}
+	// Truly unrelated full histories remain a visible error.
+	tree := strings.TrimSpace(forgejoMergeTestRunGit(t, source, "rev-parse", base+"^{tree}"))
+	unrelated := strings.TrimSpace(forgejoMergeTestRunGit(t, source, "commit-tree", tree, "-m", "independent root"))
+	if got, err := forgejoHasMergeConflicts(context.Background(), "git", source, base, unrelated); err == nil || got || !strings.Contains(err.Error(), "unrelated histories") {
+		t.Fatalf("unrelated full history = %v, %v; want original Git error", got, err)
+	}
 }
