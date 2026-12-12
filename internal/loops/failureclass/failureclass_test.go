@@ -1,8 +1,13 @@
 package failureclass
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"testing"
+
+	githubinfra "github.com/nexu-io/looper/internal/infra/github"
+	"github.com/nexu-io/looper/internal/infra/shell"
 )
 
 func TestClassifyExternalBoundaryTransportFailures(t *testing.T) {
@@ -246,6 +251,38 @@ func TestClassifyPermanentExternalDenialsStayTerminal(t *testing.T) {
 			got := Classify(errors.New(tt.message), Context{Runner: RunnerWorker, Boundary: BoundaryGitHubAPI})
 			if got != NonRetryable {
 				t.Fatalf("Classify() = %s, want %s", got, NonRetryable)
+			}
+		})
+	}
+}
+
+func TestClassifyCommandOutputTruncatedIsNonRetryable(t *testing.T) {
+	truncStdout := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result:  shell.Result{Stdout: "stream error", StdoutTruncated: true},
+	}
+	truncStderr := &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result:  shell.Result{ExitCode: 1, Stderr: "EOF", StderrTruncated: true},
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "stdout truncated", err: truncStdout},
+		{name: "stderr truncated", err: truncStderr},
+		{name: "wrapped in TransientError", err: &githubinfra.TransientError{Err: truncStdout}},
+		{name: "wrapped formatted", err: fmt.Errorf("discover step failed: %w", truncStdout)},
+		{name: "explicit message", err: errors.New("GitHub command output truncated: stdout after 262144 bytes")},
+		{name: "joined with context.Canceled", err: errors.Join(truncStdout, context.Canceled)},
+		{name: "joined with context.DeadlineExceeded", err: errors.Join(truncStdout, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Classify(tc.err, Context{Runner: RunnerReviewer, Boundary: BoundaryGitHubAPI}); got != NonRetryable {
+				t.Fatalf("Classify(Reviewer, BoundaryGitHubAPI) = %s, want %s", got, NonRetryable)
+			}
+			if got := Classify(tc.err, Context{Runner: RunnerFixer, Boundary: BoundaryGitHubAPI}); got != NonRetryable {
+				t.Fatalf("Classify(Fixer, BoundaryGitHubAPI) = %s, want %s", got, NonRetryable)
 			}
 		})
 	}

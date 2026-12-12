@@ -66,7 +66,7 @@ func ReviewerRetryMessageMatches(policy ReviewerRetryConfig, message string) boo
 		return false
 	}
 	lower := strings.ToLower(strings.TrimSpace(message))
-	if lower == "" {
+	if lower == "" || isCommandOutputTruncatedMessage(lower) {
 		return false
 	}
 	for _, pattern := range policy.ExtraTransientErrorPatterns {
@@ -93,4 +93,12 @@ func looksLikeReviewerRemoteDependencyFailure(message string) bool {
 		}
 	}
 	return false
+}
+
+func isCommandOutputTruncatedMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "github command output truncated") || strings.Contains(lower, "command output truncated")
 }

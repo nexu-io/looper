@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -861,6 +862,12 @@ func (g *Gateway) listOpenPullRequestRows(ctx context.Context, input ListOpenPul
 		args = append(args, "--base", strings.TrimSpace(input.BaseRefName))
 	}
 	args = append(args, "--json", strings.Join(fields, ","))
+	// When reviews are requested (prListJSONFields outside DiscoverySnapshot),
+	// strip review body prose in gh before the bounded shell capture buffer
+	// while keeping review metadata and looper engagement markers intact.
+	if slices.Contains(fields, "reviews") {
+		args = append(args, "--jq", listPullRequestsReviewsJQ)
+	}
 
 	timeout := input.Timeout
 	if timeout <= 0 {
@@ -1541,8 +1548,64 @@ func pullRequestDetailFromViewRow(row map[string]any, threads []map[string]any, 
 	}
 }
 
+const (
+	// pullRequestReviewsViewJQ strips human/bot review prose before gh writes to
+	// stdout while keeping author/state/commit/id metadata and Looper engagement
+	// markers (`<!-- looper:review ... -->`).
+	pullRequestReviewsViewJQ = `{reviews: [(.reviews // [])[] | ({state, author: (if .author then {login: .author.login} else null end), commit: (if .commit then {oid: .commit.oid} else null end)} + (if .id != null then {id} else {} end) + (([((.body // "") | scan("<!--\\s*looper:review\\s+[^>]*-->"))] | join("\n")) as $b | if $b != "" then {body: $b} else {} end))]}`
+	// listPullRequestsReviewsJQ applies the same bounded review projection across
+	// `gh pr list` items when `reviews` is included (`prListJSONFields`).
+	listPullRequestsReviewsJQ = `[(. // [])[] | . + ` + pullRequestReviewsViewJQ + `]`
+	// pullRequestReviewerChecksJQ retains only conclusion/state for Reviewer check summaries.
+	pullRequestReviewerChecksJQ = `{statusCheckRollup: [(.statusCheckRollup // [])[] | (if (.conclusion // "") != "" then {conclusion} else {} end) + (if (.state // "") != "" then {state} else {} end)]}`
+	// pullRequestFixerChecksJQ retains only failing checks and the fields Fixer consumes.
+	pullRequestFixerChecksJQ = `{statusCheckRollup: [(.statusCheckRollup // [])[] | select((((if (.conclusion // "") != "" then .conclusion else .state end) // "") | ascii_upcase) as $s | $s == "FAILURE" or $s == "FAILED" or $s == "ERROR" or $s == "TIMED_OUT" or $s == "ACTION_REQUIRED") | {name, conclusion, state, description, url, detailsUrl, actionRunId}]}`
+	// listPullRequestReviewStateJQ projects review state without arbitrary review bodies.
+	listPullRequestReviewStateJQ = `{reviewRequests} + {reviews: [(.reviews // [])[] | {state, submittedAt, updatedAt, author: (if .author then {login: .author.login} else null end)}]}`
+	// slurpFlattenJQ accepts both 2D `--paginate --slurp` page arrays and 1D arrays in mocks/single-page outputs.
+	slurpFlattenJQ = `((. // []) | if (length > 0 and (.[0] | type) == "array") then (.[] | (. // [])[]) else .[] end)`
+	// findReviewMarkerReviewsJQ drops non-marker reviews before stdout capture while
+	// keeping complete bodies for Looper marker reviews (required by clean-approve
+	// prose checks and marker fingerprints).
+	findReviewMarkerReviewsJQ = `[` + slurpFlattenJQ + ` | select((.body // "") | contains("looper:review")) | {id, state, body, user: (if .user then {login: .user.login} else null end)}]`
+	// findReviewMarkerCommentsJQ retains full inline comment bodies for a matched Looper review while stripping unused diff hunks/metadata.
+	findReviewMarkerCommentsJQ = `[` + slurpFlattenJQ + ` | {body}]`
+	// listPullRequestReviewsJQ strips review prose in Fixer's review list while retaining ID/state/author consumed by Fixer.
+	listPullRequestReviewsJQ = `[` + slurpFlattenJQ + ` | ({id, state, user: (if .user then {login: .user.login} else null end)} + (if .databaseId != null then {databaseId} else {} end) + (if .author then {author: {login: .author.login}} else {} end))]`
+	// reviewThreadsSummaryJQ keeps the root comment body and fixer-reply/decline markers on initial thread summary pages,
+	// blanking ordinary human reply bodies without arbitrarily capping preserved bodies.
+	reviewThreadsSummaryJQ = `if .data.repository.pullRequest.reviewThreads? then .data.repository.pullRequest.reviewThreads.nodes |= [(. // [])[] | .comments.nodes |= ((. // []) | if length > 1 then [.[0]] + [.[1:][] | .body = (if ((.body // "") | ascii_downcase | contains("looper-fixer-reply")) then .body else "" end)] else . end)] else . end`
+	// reviewThreadSummaryCommentsJQ compacts follow-up comment pages for fetchReviewThreads (separate from ViewReviewThread/ListReviewThreads),
+	// keeping fixer-reply/decline marker bodies intact and blanking ordinary human reply bodies.
+	reviewThreadSummaryCommentsJQ = `if .data.node.comments? then .data.node.comments.nodes |= [(. // [])[] | .body = (if ((.body // "") | ascii_downcase | contains("looper-fixer-reply")) then .body else "" end)] else . end`
+)
+
+func pullRequestViewJQFilter(fields []string) string {
+	hasReviews := slices.Contains(fields, "reviews")
+	hasChecks := slices.Contains(fields, "statusCheckRollup")
+	if !hasReviews && !hasChecks {
+		return ""
+	}
+	parts := []string{"."}
+	if hasReviews {
+		parts = append(parts, pullRequestReviewsViewJQ)
+	}
+	if hasChecks {
+		if hasReviews {
+			parts = append(parts, pullRequestReviewerChecksJQ)
+		} else {
+			parts = append(parts, pullRequestFixerChecksJQ)
+		}
+	}
+	return strings.Join(parts, " + ")
+}
+
 func (g *Gateway) viewPullRequestRow(ctx context.Context, input ViewPullRequestInput, fields []string) (map[string]any, error) {
-	result, err := g.runGh(ctx, input.CWD, "", "pr", "view", fmt.Sprintf("%d", input.PRNumber), "--repo", input.Repo, "--json", strings.Join(fields, ","))
+	args := []string{"pr", "view", fmt.Sprintf("%d", input.PRNumber), "--repo", input.Repo, "--json", strings.Join(fields, ",")}
+	if filter := pullRequestViewJQFilter(fields); filter != "" {
+		args = append(args, "--jq", filter)
+	}
+	result, err := g.runGh(ctx, input.CWD, "", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1656,7 +1719,7 @@ func (g *Gateway) ListLinkedPullRequests(ctx context.Context, input LinkedPullRe
 }
 
 func (g *Gateway) ListPullRequestReviewState(ctx context.Context, input PullRequestReviewStateInput) (PullRequestReviewState, error) {
-	result, err := g.runGh(ctx, input.CWD, "", "pr", "view", strconv.FormatInt(input.PRNumber, 10), "--repo", input.Repo, "--json", "reviewRequests,reviews")
+	result, err := g.runGh(ctx, input.CWD, "", "pr", "view", strconv.FormatInt(input.PRNumber, 10), "--repo", input.Repo, "--json", "reviewRequests,reviews", "--jq", listPullRequestReviewStateJQ)
 	if err != nil {
 		return PullRequestReviewState{}, err
 	}
@@ -2346,7 +2409,7 @@ func (g *Gateway) FindReviewMarker(ctx context.Context, input VerifyReviewMarker
 	if strings.TrimSpace(input.Marker) == "" {
 		return ReviewMarkerResult{}, nil
 	}
-	reviewsResult, err := g.runGh(ctx, input.CWD, "", "api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews", input.Repo, input.PRNumber))
+	reviewsResult, err := g.runGh(ctx, input.CWD, "", "api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews", input.Repo, input.PRNumber), "--jq", findReviewMarkerReviewsJQ)
 	if err != nil {
 		return ReviewMarkerResult{}, err
 	}
@@ -2362,7 +2425,7 @@ func (g *Gateway) FindReviewMarker(ctx context.Context, input VerifyReviewMarker
 }
 
 func (g *Gateway) fetchReviewCommentBodies(ctx context.Context, repo string, prNumber int64, reviewID string, cwd string) ([]string, error) {
-	result, err := g.runGh(ctx, cwd, "", "api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews/%s/comments", repo, prNumber, reviewID))
+	result, err := g.runGh(ctx, cwd, "", "api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews/%s/comments", repo, prNumber, reviewID), "--jq", findReviewMarkerCommentsJQ)
 	if err != nil {
 		return nil, err
 	}
@@ -2724,10 +2787,12 @@ type ReviewSummary struct {
 }
 
 // ListPullRequestReviews returns a PR's submitted reviews (REST), with the numeric
-// review id needed to dismiss one.
+// review id needed to dismiss one. It projects away review body prose via --jq
+// because callers (Fixer reviewer re-request and dismissal) only consume ID,
+// State, and Author.
 func (g *Gateway) ListPullRequestReviews(ctx context.Context, input ViewPullRequestInput) ([]ReviewSummary, error) {
 	hostname, repo := splitRepoHostname(input.Repo)
-	args := []string{"api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, input.PRNumber)}
+	args := []string{"api", "--paginate", "--slurp", fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, input.PRNumber), "--jq", listPullRequestReviewsJQ}
 	if hostname != "" {
 		args = append(args, "--hostname", hostname)
 	}
@@ -3115,7 +3180,7 @@ func (g *Gateway) fetchReviewThreads(ctx context.Context, repo string, prNumber 
 	out := make([]map[string]any, 0, 100)
 	cursor := ""
 	for {
-		nodes, nextCursor, hasNextPage, err := g.fetchReviewThreadsSummaryPage(ctx, cwd, owner, name, prNumber, cursor)
+		nodes, nextCursor, hasNextPage, err := g.fetchReviewThreadsSummaryPageWithTruncationFallback(ctx, cwd, owner, name, prNumber, cursor)
 		if err != nil {
 			return nil, err
 		}
@@ -3126,11 +3191,15 @@ func (g *Gateway) fetchReviewThreads(ctx context.Context, repo string, prNumber 
 				commentsRow, _ := threadRow["comments"].(map[string]any)
 				commentNodes, _ := commentsRow["nodes"].([]any)
 				pageInfo, _ := commentsRow["pageInfo"].(map[string]any)
+				threadID := asString(normalized["threadId"])
 				commentCursor := asString(pageInfo["endCursor"])
 				hasMoreComments := asBool(pageInfo["hasNextPage"])
 				allCommentNodes := append([]any(nil), commentNodes...)
 				for hasMoreComments {
-					moreComments, nextCommentCursor, hasMore, err := g.fetchReviewThreadCommentsPage(ctx, cwd, asString(normalized["threadId"]), commentCursor)
+					if strings.TrimSpace(commentCursor) == "" {
+						return nil, fmt.Errorf("review thread %q comment pagination reported hasNextPage=true with empty endCursor", threadID)
+					}
+					moreComments, nextCommentCursor, hasMore, err := g.fetchReviewThreadSummaryCommentsPageWithTruncationFallback(ctx, cwd, threadID, commentCursor)
 					if err != nil {
 						return nil, err
 					}
@@ -3138,7 +3207,7 @@ func (g *Gateway) fetchReviewThreads(ctx context.Context, repo string, prNumber 
 					commentCursor = nextCommentCursor
 					hasMoreComments = hasMore
 				}
-				if fingerprint := reviewThreadFingerprintFromNodes(asString(normalized["threadId"]), allCommentNodes, looperLogin); fingerprint != "" {
+				if fingerprint := reviewThreadFingerprintFromNodes(threadID, allCommentNodes, looperLogin); fingerprint != "" {
 					normalized["threadFingerprint"] = fingerprint
 				}
 				out = append(out, normalized)
@@ -3186,19 +3255,83 @@ func (g *Gateway) fetchReviewThreadPage(ctx context.Context, cwd, owner, name st
 	return decodeReviewThreadsResponse(result.Stdout)
 }
 
+var graphQLTruncationLimits = []int{25, 10, 5, 1}
+
+func fetchPaginatedGraphQLWithTruncationFallback(fetch func(limit int) ([]any, string, bool, error)) ([]any, string, bool, error) {
+	nodes, nextCursor, hasNextPage, err := fetch(0)
+	if err == nil || !IsCommandOutputTruncated(err) {
+		return nodes, nextCursor, hasNextPage, err
+	}
+	for _, limit := range graphQLTruncationLimits {
+		nodes, nextCursor, hasNextPage, err = fetch(limit)
+		if err == nil || !IsCommandOutputTruncated(err) {
+			return nodes, nextCursor, hasNextPage, err
+		}
+	}
+	return nil, "", false, err
+}
+
+// fetchReviewThreadsSummaryPageWithTruncationFallback fetches a page of review-thread
+// summaries while compacting ordinary human reply bodies via --jq and stepping
+// down first the thread page size and, if a single thread's initial 100 comments
+// still truncate, the initial comment page size before pagination continues from
+// comments.pageInfo.endCursor.
+//
+// Explicit boundary (Approach A): root comment bodies and looper-fixer-reply /
+// decline marker bodies are preserved in full without arbitrary length caps. If a
+// single preserved body itself exceeds shell.Run's 256 KiB capture limit, even
+// threadLimit=1, commentLimit=1 will still fail with a non-transient
+// CommandExecutionError.
+func (g *Gateway) fetchReviewThreadsSummaryPageWithTruncationFallback(ctx context.Context, cwd, owner, name string, prNumber int64, cursor string) ([]any, string, bool, error) {
+	nodes, nextCursor, hasNextPage, err := fetchPaginatedGraphQLWithTruncationFallback(func(threadLimit int) ([]any, string, bool, error) {
+		return g.fetchReviewThreadsSummaryPageWithLimits(ctx, cwd, owner, name, prNumber, threadLimit, 0, cursor)
+	})
+	if err == nil || !IsCommandOutputTruncated(err) {
+		return nodes, nextCursor, hasNextPage, err
+	}
+	for _, commentLimit := range graphQLTruncationLimits {
+		nodes, nextCursor, hasNextPage, err = g.fetchReviewThreadsSummaryPageWithLimits(ctx, cwd, owner, name, prNumber, 1, commentLimit, cursor)
+		if err == nil || !IsCommandOutputTruncated(err) {
+			return nodes, nextCursor, hasNextPage, err
+		}
+	}
+	return nil, "", false, err
+}
+
 func (g *Gateway) fetchReviewThreadsSummaryPage(ctx context.Context, cwd, owner, name string, prNumber int64, cursor string) ([]any, string, bool, error) {
+	return g.fetchReviewThreadsSummaryPageWithLimit(ctx, cwd, owner, name, prNumber, 0, cursor)
+}
+
+func (g *Gateway) fetchReviewThreadsSummaryPageWithLimit(ctx context.Context, cwd, owner, name string, prNumber int64, limit int, cursor string) ([]any, string, bool, error) {
+	return g.fetchReviewThreadsSummaryPageWithLimits(ctx, cwd, owner, name, prNumber, limit, 0, cursor)
+}
+
+func (g *Gateway) fetchReviewThreadsSummaryPageWithLimits(ctx context.Context, cwd, owner, name string, prNumber int64, threadLimit, commentLimit int, cursor string) ([]any, string, bool, error) {
+	varParams := []string{"$owner: String!", "$name: String!", "$prNumber: Int!"}
+	threadsField := "      reviewThreads(first: 100, after: $after) {"
+	if threadLimit > 0 {
+		varParams = append(varParams, "$limit: Int!")
+		threadsField = "      reviewThreads(first: $limit, after: $after) {"
+	}
+	commentsField := "          comments(first: 100) {"
+	if commentLimit > 0 {
+		varParams = append(varParams, "$commentLimit: Int!")
+		commentsField = "          comments(first: $commentLimit) {"
+	}
+	varParams = append(varParams, "$after: String")
+	queryHeader := "query(" + strings.Join(varParams, ", ") + ") {"
 	args := []string{"api", "graphql", "-f", "query=" + strings.Join([]string{
-		"query($owner: String!, $name: String!, $prNumber: Int!, $after: String) {",
+		queryHeader,
 		"  repository(owner: $owner, name: $name) {",
 		"    pullRequest(number: $prNumber) {",
-		"      reviewThreads(first: 100, after: $after) {",
+		threadsField,
 		"        nodes {",
 		"          id",
 		"          isResolved",
 		"          path",
 		"          line",
-		"          comments(first: 100) {",
-		"            nodes { id body updatedAt url path line authorAssociation author { login } }",
+		commentsField,
+		"            nodes { id body updatedAt url path line author { login } }",
 		"            pageInfo { hasNextPage endCursor }",
 		"          }",
 		"        }",
@@ -3207,7 +3340,13 @@ func (g *Gateway) fetchReviewThreadsSummaryPage(ctx context.Context, cwd, owner,
 		"    }",
 		"  }",
 		"}",
-	}, "\n"), "-F", "owner=" + owner, "-F", "name=" + name, "-F", fmt.Sprintf("prNumber=%d", prNumber)}
+	}, "\n"), "-F", "owner=" + owner, "-F", "name=" + name, "-F", fmt.Sprintf("prNumber=%d", prNumber), "--jq", reviewThreadsSummaryJQ}
+	if threadLimit > 0 {
+		args = append(args, "-F", fmt.Sprintf("limit=%d", threadLimit))
+	}
+	if commentLimit > 0 {
+		args = append(args, "-F", fmt.Sprintf("commentLimit=%d", commentLimit))
+	}
 	if cursor != "" {
 		args = append(args, "-F", "after="+cursor)
 	}
@@ -3216,6 +3355,57 @@ func (g *Gateway) fetchReviewThreadsSummaryPage(ctx context.Context, cwd, owner,
 		return nil, "", false, err
 	}
 	return decodeReviewThreadsResponse(result.Stdout)
+}
+
+// fetchReviewThreadSummaryCommentsPageWithTruncationFallback fetches follow-up
+// comment pages exclusively for fetchReviewThreads (separate from
+// ViewReviewThread and ListReviewThreads, which use the uncompacted
+// fetchReviewThreadCommentsPage). It compacts ordinary human reply bodies via
+// --jq and reduces comment page size on truncation.
+//
+// Explicit boundary (Approach A): looper-fixer-reply and decline marker bodies
+// are preserved in full without arbitrary length caps; if a single preserved
+// reply body itself exceeds 256 KiB, limit=1 still fails cleanly with a
+// non-transient truncation error.
+func (g *Gateway) fetchReviewThreadSummaryCommentsPageWithTruncationFallback(ctx context.Context, cwd, threadID, cursor string) ([]any, string, bool, error) {
+	return fetchPaginatedGraphQLWithTruncationFallback(func(limit int) ([]any, string, bool, error) {
+		return g.fetchReviewThreadSummaryCommentsPageWithLimit(ctx, cwd, threadID, limit, cursor)
+	})
+}
+
+func (g *Gateway) fetchReviewThreadSummaryCommentsPageWithLimit(ctx context.Context, cwd, threadID string, limit int, cursor string) ([]any, string, bool, error) {
+	queryHeader := "query($threadId: ID!, $after: String) {"
+	commentsField := "      comments(first: 100, after: $after) {"
+	if limit > 0 {
+		queryHeader = "query($threadId: ID!, $limit: Int!, $after: String) {"
+		commentsField = "      comments(first: $limit, after: $after) {"
+	}
+	args := []string{"api", "graphql", "-f", "query=" + strings.Join([]string{
+		queryHeader,
+		"  node(id: $threadId) {",
+		"    ... on PullRequestReviewThread {",
+		commentsField,
+		"        nodes {",
+		"          id body updatedAt",
+		"          author { login }",
+		"        }",
+		"        pageInfo { hasNextPage endCursor }",
+		"      }",
+		"    }",
+		"  }",
+		"}",
+	}, "\n"), "-F", "threadId=" + threadID, "--jq", reviewThreadSummaryCommentsJQ}
+	if limit > 0 {
+		args = append(args, "-F", fmt.Sprintf("limit=%d", limit))
+	}
+	if cursor != "" {
+		args = append(args, "-F", "after="+cursor)
+	}
+	result, err := g.runGh(ctx, cwd, "", args...)
+	if err != nil {
+		return nil, "", false, err
+	}
+	return decodeReviewThreadCommentsResponse(result.Stdout)
 }
 
 func (g *Gateway) fetchReviewThreadCommentsPage(ctx context.Context, cwd, threadID, cursor string) ([]any, string, bool, error) {
@@ -3243,7 +3433,11 @@ func (g *Gateway) fetchReviewThreadCommentsPage(ctx context.Context, cwd, thread
 	if err != nil {
 		return nil, "", false, err
 	}
-	row, err := decodeJSONObject(result.Stdout)
+	return decodeReviewThreadCommentsResponse(result.Stdout)
+}
+
+func decodeReviewThreadCommentsResponse(stdout string) ([]any, string, bool, error) {
+	row, err := decodeJSONObject(stdout)
 	if err != nil {
 		return nil, "", false, err
 	}

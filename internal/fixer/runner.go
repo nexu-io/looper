@@ -969,6 +969,7 @@ type stepInput struct {
 type loopError struct {
 	message string
 	kind    QueueFailureKind
+	err     error
 }
 
 type holdSkipError struct{ summary string }
@@ -988,6 +989,13 @@ const (
 )
 
 func (e *loopError) Error() string { return e.message }
+
+func (e *loopError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
 
 func validateCompletedRepairCheckpoint(repair *checkpointRepair) error {
 	if repair == nil {
@@ -3996,7 +4004,7 @@ func (r *Runner) runResolveCommentsStep(ctx context.Context, input stepInput) (f
 		thread, err := r.github.ViewReviewThread(ctx, ViewReviewThreadInput{ThreadID: item.ThreadID, CWD: input.Project.RepoPath})
 		if err != nil {
 			// Fail-closed: do not mutate from stale "actionable" assumptions.
-			return checkpoint, &loopError{message: fmt.Sprintf("fixer disposition thread view failed: %v", err), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: fmt.Sprintf("fixer disposition thread view failed: %v", err), kind: FailureRetryableTransient, err: err}
 		}
 		if thread.IsResolved {
 			upsertResolvedComment(&checkpoint.ResolvedComments.Items, checkpointResolvedComment{FixItemID: item.ID, ThreadID: item.ThreadID, Status: "already_resolved", UpdatedAt: r.nowISO()})
@@ -5197,7 +5205,7 @@ func (r *Runner) runRecheckStep(ctx context.Context, input stepInput) (fixerChec
 	}
 	detail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	detail, err = r.prepareForgejoDiscoveryDetail(ctx, input.Project, input.Repo, detail)
 	if err != nil {
@@ -6832,21 +6840,24 @@ func (r *Runner) classifyFailure(err error) *loopError {
 }
 
 func (r *Runner) classifyFailureWithBoundary(err error, boundary failureclass.Boundary) *loopError {
+	if githubinfra.IsCommandOutputTruncated(err) {
+		return &loopError{message: err.Error(), kind: FailureNonRetryable, err: err}
+	}
 	var typed *loopError
 	if errors.As(err, &typed) {
 		return typed
 	}
 	message := err.Error()
 	if strings.Contains(strings.ToLower(message), "remote head changed") {
-		return &loopError{message: message, kind: FailureRetryableAfterResume}
+		return &loopError{message: message, kind: FailureRetryableAfterResume, err: err}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return &loopError{message: message, kind: FailureRetryableTransient}
+		return &loopError{message: message, kind: FailureRetryableTransient, err: err}
 	}
 	if githubinfra.IsTransientError(err) {
-		return &loopError{message: message, kind: FailureRetryableTransient}
+		return &loopError{message: message, kind: FailureRetryableTransient, err: err}
 	}
-	return &loopError{message: message, kind: fixerFailureKind(failureclass.Classify(err, failureclass.Context{Runner: failureclass.RunnerFixer, Boundary: boundary}))}
+	return &loopError{message: message, kind: fixerFailureKind(failureclass.Classify(err, failureclass.Context{Runner: failureclass.RunnerFixer, Boundary: boundary})), err: err}
 }
 
 func fixerFailureBoundaryForStep(step FixerStep) failureclass.Boundary {
@@ -7036,7 +7047,7 @@ func (r *Runner) waitForPullRequestHeadSHA(ctx context.Context, input waitForPul
 	for attempt := 0; attempt < input.Attempts; attempt++ {
 		detail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.CWD})
 		if err != nil {
-			return PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		latest = detail
 		actual = detail.HeadSHA
@@ -7676,7 +7687,7 @@ func (r *Runner) admitWithheldDispositionFixItems(ctx context.Context, input ste
 	}
 	prAuthor, err := r.github.GetPullRequestAuthor(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return nil, &loopError{message: fmt.Sprintf("fixer disposition admission author lookup failed: %v", err), kind: FailureRetryableTransient}
+		return nil, &loopError{message: fmt.Sprintf("fixer disposition admission author lookup failed: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return r.suppressWithheldDispositionFixItems(ctx, input.Project, input.Repo, PullRequestDetail{Number: input.PRNumber, Author: prAuthor}, fixItems)
 }
@@ -7716,7 +7727,7 @@ func (r *Runner) suppressWithheldDispositionFixItems(ctx context.Context, projec
 	}
 	threads, err := r.github.ListReviewThreads(ctx, ListReviewThreadsInput{Repo: repo, PRNumber: detail.Number, CWD: project.RepoPath, AllPages: true})
 	if err != nil {
-		return nil, &loopError{message: fmt.Sprintf("fixer withheld-disposition thread listing failed: %v", err), kind: FailureRetryableTransient}
+		return nil, &loopError{message: fmt.Sprintf("fixer withheld-disposition thread listing failed: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return SuppressWithheldDispositionFixItems(fixItems, threads, detail.Author, looperLogin), nil
 }
@@ -7731,7 +7742,7 @@ func (r *Runner) dispositionLooperLogin(ctx context.Context, repoPath string) (s
 	}
 	looperLogin, err := r.github.GetCurrentUserLogin(ctx, repoPath)
 	if err != nil {
-		return "", &loopError{message: fmt.Sprintf("fixer disposition identity lookup failed: %v", err), kind: FailureRetryableTransient}
+		return "", &loopError{message: fmt.Sprintf("fixer disposition identity lookup failed: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	looperLogin = strings.TrimSpace(looperLogin)
 	if looperLogin == "" {
@@ -9083,7 +9094,7 @@ func (r *Runner) verifyFixEvidence(ctx context.Context, input stepInput, checkpo
 		if shouldTreatMissingGitRevisionAsStale(err) {
 			return false, nil
 		}
-		return false, &loopError{message: fmt.Sprintf("failed to verify fix evidence ancestry: %v", err), kind: FailureRetryableTransient}
+		return false, &loopError{message: fmt.Sprintf("failed to verify fix evidence ancestry: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return ancestor, nil
 }
@@ -9123,7 +9134,7 @@ func (r *Runner) validationMatchesThreadEvidence(ctx context.Context, input step
 		if shouldTreatMissingGitRevisionAsStale(err) {
 			return false, nil
 		}
-		return false, &loopError{message: fmt.Sprintf("failed to verify validation ancestry: %v", err), kind: FailureRetryableTransient}
+		return false, &loopError{message: fmt.Sprintf("failed to verify validation ancestry: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return ancestor, nil
 }
@@ -9147,7 +9158,7 @@ func (r *Runner) validationMatchesEvidence(ctx context.Context, input stepInput,
 		if shouldTreatMissingGitRevisionAsStale(err) {
 			return false, nil
 		}
-		return false, &loopError{message: fmt.Sprintf("failed to verify validation ancestry: %v", err), kind: FailureRetryableTransient}
+		return false, &loopError{message: fmt.Sprintf("failed to verify validation ancestry: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return ancestor, nil
 }

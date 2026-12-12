@@ -77,6 +77,9 @@ func Classify(err error, ctx Context) Kind {
 	if err == nil {
 		return NonRetryable
 	}
+	if githubinfra.IsCommandOutputTruncated(err) {
+		return NonRetryable
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return RetryableTransient
 	}

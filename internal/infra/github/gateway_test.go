@@ -2,8 +2,12 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -1361,7 +1365,7 @@ func TestGatewayHasReviewMarkerIgnoresIssueComments(t *testing.T) {
 	runner.respond = func(options shell.Options) (shell.Result, error) {
 		args := strings.Join(options.Args, " ")
 		switch args {
-		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews":
+		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq " + findReviewMarkerReviewsJQ:
 			return shell.Result{Stdout: `[{"body":"review without marker"}]`}, nil
 		case "api --paginate --slurp repos/acme/looper/issues/42/comments":
 			t.Fatalf("HasReviewMarker must not accept markers from issue comments")
@@ -1384,7 +1388,7 @@ func TestGatewayHasReviewMarkerRequiresAllowedReviewEvent(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"APPROVED","body":"<!-- looper:review id=abc head=def outcome=clean -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1412,7 +1416,7 @@ func TestGatewayHasReviewMarkerAllowsChangesRequestedReviewEvent(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"CHANGES_REQUESTED","body":"<!-- looper:review id=abc head=def outcome=blocking -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1433,7 +1437,7 @@ func TestGatewayHasReviewMarkerRejectsEventOutcomePolicyMismatch(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"COMMENTED","body":"<!-- looper:review id=clean head=def outcome=clean -->"},{"state":"COMMENTED","body":"<!-- looper:review id=blocking head=def outcome=blocking -->"},{"state":"CHANGES_REQUESTED","body":"<!-- looper:review id=nonblocking head=def outcome=non_blocking -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1456,7 +1460,7 @@ func TestGatewayHasReviewMarkerAllowsCleanCommentFallback(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"COMMENTED","body":"<!-- looper:review id=clean head=def outcome=clean -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1477,7 +1481,7 @@ func TestGatewayHasReviewMarkerReadsSlurpedPaginatedReviews(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[[{"state":"COMMENTED","body":"review without marker"}],[{"state":"APPROVED","body":"<!-- looper:review id=abc head=def outcome=clean -->"}]]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1498,7 +1502,7 @@ func TestGatewayFindReviewMarkerExtractsOutcomeFromMatchedMarker(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"COMMENTED","body":"This prose mentions outcome=clean but is not the marker.\n<!-- looper:review id=abc head=def outcome=actionable -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1519,7 +1523,7 @@ func TestGatewayFindReviewMarkerMatchesExpectedHeadWithLoopIDPrefix(t *testing.T
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[
 				{"state":"COMMENTED","body":"<!-- looper:review id=reviewer:other-loop:abc123 head=abc123 outcome=blocking -->"},
 				{"state":"COMMENTED","body":"<!-- looper:review id=reviewer:loop-1:legacy-run head=abc123 outcome=actionable -->"},
@@ -1544,7 +1548,7 @@ func TestGatewayFindReviewMarkerMatchesExactBareLoopID(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[
 				{"state":"CHANGES_REQUESTED","body":"<!-- looper:review id=reviewer:loop-12 head=abc123 outcome=blocking -->"},
 				{"state":"CHANGES_REQUESTED","body":"<!-- looper:review id=reviewer:loop-1 head=abc123 outcome=blocking -->"}
@@ -1568,7 +1572,7 @@ func TestGatewayFindReviewMarkerRequiresWellFormedMarker(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[{"state":"COMMENTED","body":"This prose mentions looper:review id=abc head=def and outcome=clean but has no marker comment."},{"state":"COMMENTED","body":"<!-- looper:review id=abc head=def -->"}]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -1589,7 +1593,7 @@ func TestGatewayFindReviewMarkerReturnsNewestMatchingMarker(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[
 				{"state":"COMMENTED","body":"<!-- looper:review id=abc head=def outcome=actionable -->"},
 				{"state":"APPROVED","body":"<!-- looper:review id=abc head=def outcome=clean -->"},
@@ -1614,7 +1618,7 @@ func TestGatewayFindReviewMarkerRequiresAuthorLogin(t *testing.T) {
 	t.Parallel()
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
-		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews" {
+		if strings.Join(options.Args, " ") == "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq "+findReviewMarkerReviewsJQ {
 			return shell.Result{Stdout: `[
 				{"state":"COMMENTED","user":{"login":"other-bot"},"body":"<!-- looper:review id=abc head=def outcome=clean -->"},
 				{"state":"COMMENTED","user":{"login":"reviewer-bot"},"body":"<!-- looper:review id=abc head=def outcome=actionable -->"}
@@ -1639,12 +1643,12 @@ func TestGatewayFindReviewMarkerFetchesMatchedReviewComments(t *testing.T) {
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
 		switch strings.Join(options.Args, " ") {
-		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews":
+		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews --jq " + findReviewMarkerReviewsJQ:
 			return shell.Result{Stdout: `[
 				{"id":101,"state":"COMMENTED","body":"<!-- looper:review id=abc head=def outcome=clean -->"},
 				{"id":202,"state":"COMMENTED","body":"<!-- looper:review id=abc head=def outcome=actionable -->"}
 			]`}, nil
-		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews/202/comments":
+		case "api --paginate --slurp repos/acme/looper/pulls/42/reviews/202/comments --jq " + findReviewMarkerCommentsJQ:
 			return shell.Result{Stdout: `[[{"body":"first inline finding"}],[{"body":"second inline finding"}]]`}, nil
 		}
 		t.Fatalf("unexpected gh args: %q", strings.Join(options.Args, " "))
@@ -2591,7 +2595,7 @@ func TestListOpenPullRequestsPassesAllLabelsToGH(t *testing.T) {
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
 		args := strings.Join(options.Args, " ")
-		if args != "pr list --repo acme/looper --state open --limit 30 --label bug --label priority --json number,title,url,state,updatedAt,isDraft,reviewDecision,labels,headRefName,baseRefName,headRefOid,baseRefOid,author,reviewRequests,reviews,mergeStateStatus" {
+		if args != "pr list --repo acme/looper --state open --limit 30 --label bug --label priority --json number,title,url,state,updatedAt,isDraft,reviewDecision,labels,headRefName,baseRefName,headRefOid,baseRefOid,author,reviewRequests,reviews,mergeStateStatus --jq "+listPullRequestsReviewsJQ {
 			t.Fatalf("gh args = %q, want repeated label filters", args)
 		}
 		return shell.Result{Stdout: `[]`}, nil
@@ -2608,7 +2612,7 @@ func TestListOpenPullRequestsPassesBaseRefToGH(t *testing.T) {
 	runner := &fakeGHRunner{t: t}
 	runner.respond = func(options shell.Options) (shell.Result, error) {
 		args := strings.Join(options.Args, " ")
-		if args != "pr list --repo acme/looper --state open --limit 30 --base main --json number,title,url,state,updatedAt,isDraft,reviewDecision,labels,headRefName,baseRefName,headRefOid,baseRefOid,author,reviewRequests,reviews,mergeStateStatus" {
+		if args != "pr list --repo acme/looper --state open --limit 30 --base main --json number,title,url,state,updatedAt,isDraft,reviewDecision,labels,headRefName,baseRefName,headRefOid,baseRefOid,author,reviewRequests,reviews,mergeStateStatus --jq "+listPullRequestsReviewsJQ {
 			t.Fatalf("gh args = %q, want base filter", args)
 		}
 		return shell.Result{Stdout: `[]`}, nil
@@ -2998,6 +3002,1623 @@ func TestReviewEngagementSelfBlockingFallbackStillMatchesAuthorAndHead(t *testin
 			reviews := []map[string]any{{"user": map[string]any{"login": tc.author}, "state": "COMMENTED", "commit_id": tc.commit, "body": "<!-- looper:review id=reviewer:loop head=" + tc.markerHead + " outcome=blocking -->"}}
 			if got := ReviewEngagementHead(reviews, "loop", "new", "bob", []string{"COMMENT", "REQUEST_CHANGES"}, true, tc.allow); got != tc.want {
 				t.Fatalf("engagement = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGatewayReviewerAndFixerViewPassBoundedJQProjections(t *testing.T) {
+	t.Parallel()
+
+	var seenArgs []string
+	runner := &fakeGHRunner{t: t}
+	runner.respond = func(options shell.Options) (shell.Result, error) {
+		if options.MaxCapturedBytes != 0 {
+			t.Fatalf("MaxCapturedBytes = %d, want generic default", options.MaxCapturedBytes)
+		}
+		args := strings.Join(options.Args, " ")
+		seenArgs = append(seenArgs, args)
+		switch {
+		case strings.HasPrefix(args, "pr view "):
+			return shell.Result{Stdout: `{"number":42,"title":"Review me","state":"OPEN","headRefOid":"head-42","baseRefOid":"base-42","reviews":[],"statusCheckRollup":[],"reviewRequests":[]}`}, nil
+		case strings.HasPrefix(args, "pr list "):
+			return shell.Result{Stdout: `[]`}, nil
+		case strings.HasPrefix(args, "api user"):
+			return shell.Result{Stdout: "looper-bot\n"}, nil
+		case strings.Contains(args, "PullRequestReviewThread") && !strings.Contains(args, "pullRequest(number:"):
+			return shell.Result{Stdout: `{"data":{"node":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`}, nil
+		case strings.Contains(args, "thread(id:") || strings.Contains(args, "node(id:"):
+			return shell.Result{Stdout: `{"data":{"node":{"id":"t1","isResolved":false,"comments":{"nodes":[{"id":"c1","body":"full body"}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`}, nil
+		case strings.Contains(args, "reviewThreads"):
+			if strings.Contains(args, "--jq") {
+				return shell.Result{Stdout: `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"t1","isResolved":false,"comments":{"nodes":[{"id":"c1","body":"root"}],"pageInfo":{"hasNextPage":true,"endCursor":"cc-1"}}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`}, nil
+			}
+			return shell.Result{Stdout: `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"t1","isResolved":false,"comments":{"nodes":[{"id":"c1","body":"full"}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`}, nil
+		case strings.HasPrefix(args, "api --paginate repos/acme/looper/issues/42/comments --jq "):
+			return shell.Result{}, nil
+		case strings.HasPrefix(args, "api --paginate --slurp repos/acme/looper/pulls/42/reviews "):
+			return shell.Result{Stdout: `[{"id":7,"state":"COMMENTED","user":{"login":"looper"},"body":"<!-- looper:review id=abc head=def outcome=clean -->"}]`}, nil
+		case strings.HasPrefix(args, "api --paginate --slurp repos/acme/looper/pulls/42/reviews/7/comments "):
+			return shell.Result{Stdout: `[{"body":"inline"}]`}, nil
+		default:
+			t.Fatalf("unexpected gh args: %q", args)
+			return shell.Result{}, nil
+		}
+	}
+
+	gateway := New(Options{GHPath: "gh", CWD: t.TempDir(), GHRun: runner.run})
+
+	if _, err := gateway.ViewPullRequest(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ViewPullRequest() error = %v", err)
+	}
+	if strings.Contains(seenArgs[0], "--jq") {
+		t.Fatalf("metadata pr view args = %q, want no --jq flag", seenArgs[0])
+	}
+
+	seenArgs = nil
+	if _, err := gateway.ViewPullRequestForFixer(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ViewPullRequestForFixer() error = %v", err)
+	}
+	if !strings.Contains(seenArgs[0], "--jq . + "+pullRequestFixerChecksJQ) {
+		t.Fatalf("fixer pr view args = %q, want failing-check projection", seenArgs[0])
+	}
+	if strings.Contains(seenArgs[0], "reviews") {
+		t.Fatalf("fixer pr view args = %q, must not mention reviews", seenArgs[0])
+	}
+
+	seenArgs = nil
+	if _, err := gateway.ViewPullRequestForReviewer(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ViewPullRequestForReviewer() error = %v", err)
+	}
+	for _, want := range []string{pullRequestReviewsViewJQ, pullRequestReviewerChecksJQ} {
+		if !strings.Contains(seenArgs[0], want) {
+			t.Fatalf("reviewer pr view args = %q, want projection %q", seenArgs[0], want)
+		}
+	}
+	if !strings.Contains(seenArgs[2], reviewThreadsSummaryJQ) {
+		t.Fatalf("reviewThreads args = %q, want reply-body projection %q", seenArgs[2], reviewThreadsSummaryJQ)
+	}
+	if !strings.Contains(seenArgs[3], reviewThreadSummaryCommentsJQ) {
+		t.Fatalf("follow-up summary comments args = %q, want projection %q", seenArgs[3], reviewThreadSummaryCommentsJQ)
+	}
+
+	seenArgs = nil
+	if _, err := gateway.ListPullRequestReviewState(context.Background(), PullRequestReviewStateInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ListPullRequestReviewState() error = %v", err)
+	}
+	if !strings.Contains(seenArgs[0], listPullRequestReviewStateJQ) {
+		t.Fatalf("ListPullRequestReviewState args = %q, want projection %q", seenArgs[0], listPullRequestReviewStateJQ)
+	}
+
+	seenArgs = nil
+	if _, err := gateway.ListOpenPullRequests(context.Background(), ListOpenPullRequestsInput{Repo: "acme/looper"}); err != nil {
+		t.Fatalf("ListOpenPullRequests() error = %v", err)
+	}
+	if !strings.Contains(seenArgs[0], listPullRequestsReviewsJQ) {
+		t.Fatalf("ListOpenPullRequests args = %q, want projection %q", seenArgs[0], listPullRequestsReviewsJQ)
+	}
+
+	seenArgs = nil
+	if _, err := gateway.FindReviewMarker(context.Background(), VerifyReviewMarkerInput{Repo: "acme/looper", PRNumber: 42, Marker: "looper:review id=abc head=def", AllowedReviewEvents: []string{"COMMENT"}}); err != nil {
+		t.Fatalf("FindReviewMarker() error = %v", err)
+	}
+	if len(seenArgs) != 2 || !strings.Contains(seenArgs[0], findReviewMarkerReviewsJQ) || !strings.Contains(seenArgs[1], findReviewMarkerCommentsJQ) {
+		t.Fatalf("FindReviewMarker args = %#v, want review + comment projections", seenArgs)
+	}
+
+	seenArgs = nil
+	if _, err := gateway.ListPullRequestReviews(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ListPullRequestReviews() error = %v", err)
+	}
+	if !strings.Contains(seenArgs[0], listPullRequestReviewsJQ) {
+		t.Fatalf("ListPullRequestReviews args = %q, want projection %q", seenArgs[0], listPullRequestReviewsJQ)
+	}
+
+	// User-facing ViewReviewThread and ListReviewThreads must keep uncompacted full comments.
+	seenArgs = nil
+	if _, err := gateway.ViewReviewThread(context.Background(), ViewReviewThreadInput{ThreadID: "t1"}); err != nil {
+		t.Fatalf("ViewReviewThread() error = %v", err)
+	}
+	if _, err := gateway.ListReviewThreads(context.Background(), ListReviewThreadsInput{Repo: "acme/looper", PRNumber: 42}); err != nil {
+		t.Fatalf("ListReviewThreads() error = %v", err)
+	}
+	for _, arg := range seenArgs {
+		if strings.Contains(arg, "--jq") {
+			t.Fatalf("full thread inspection unexpectedly used --jq: %q", arg)
+		}
+	}
+}
+
+func TestGatewayViewPullRequestForReviewerProjectsOversizedReviewsAboveShellCap(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	dir := t.TempDir()
+	reviews := make([]map[string]any, 0, 46)
+	for i := 0; i < 45; i++ {
+		reviews = append(reviews, map[string]any{
+			"id":                fmt.Sprintf("PRR_%d", i),
+			"author":            map[string]any{"login": "coderabbitai[bot]"},
+			"authorAssociation": "NONE",
+			"state":             "CHANGES_REQUESTED",
+			"commit":            map[string]any{"oid": "old-head"},
+			"body":              "Summary of automated findings with stream error detail: " + strings.Repeat("x", 7500),
+		})
+	}
+	reviews = append(reviews, map[string]any{
+		"id":     "PRR_looper",
+		"author": map[string]any{"login": "looper-bot"},
+		"state":  "CHANGES_REQUESTED",
+		"commit": map[string]any{"oid": "old-head"},
+		"body":   "<!-- looper:review id=reviewer:loop-685 head=old-head outcome=blocking -->\n" + strings.Repeat("y", 2048),
+	})
+	checks := make([]map[string]any, 0, 50)
+	for i := 0; i < 50; i++ {
+		checks = append(checks, map[string]any{
+			"__typename":   "CheckRun",
+			"name":         fmt.Sprintf("ci-matrix-job-%d", i),
+			"status":       "COMPLETED",
+			"conclusion":   "SUCCESS",
+			"workflowName": "Continuous Integration",
+			"detailsUrl":   fmt.Sprintf("https://github.com/openwisp/openwisp-wifi-login-pages/actions/runs/12345/job/%d", i),
+		})
+	}
+	rawPR, err := json.Marshal(map[string]any{
+		"number":            1146,
+		"title":             "Enhance captive portal",
+		"body":              "PR body",
+		"url":               "https://github.com/openwisp/openwisp-wifi-login-pages/pull/1146",
+		"state":             "OPEN",
+		"isDraft":           false,
+		"reviewDecision":    "CHANGES_REQUESTED",
+		"labels":            []map[string]any{{"name": "enhancement"}},
+		"headRefName":       "feature",
+		"baseRefName":       "main",
+		"headRefOid":        "new-head",
+		"baseRefOid":        "base-sha",
+		"author":            map[string]any{"login": "pandafy"},
+		"reviewRequests":    []any{},
+		"mergeStateStatus":  "CLEAN",
+		"reviews":           reviews,
+		"statusCheckRollup": checks,
+	})
+	if err != nil {
+		t.Fatalf("marshal raw PR: %v", err)
+	}
+	if len(rawPR) <= 256*1024 {
+		t.Fatalf("rawPR bytes = %d, want > 262144 to reproduce #685 overflow", len(rawPR))
+	}
+	rawPath := filepath.Join(dir, "pr1146.json")
+	if err := os.WriteFile(rawPath, rawPR, 0o600); err != nil {
+		t.Fatalf("write raw PR fixture: %v", err)
+	}
+
+	// Prove unprojected output actually overflows shell.Run's 256 KiB cap.
+	ghScript := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+cmd="$1 $2"
+if [ "$cmd" = "pr view" ]; then
+  jq_expr=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--jq" ]; then
+      jq_expr="$2"
+      break
+    fi
+    shift
+  done
+  if [ -n "$jq_expr" ]; then
+    exec %q -c "$jq_expr" %q
+  fi
+  exec cat %q
+fi
+if [ "$cmd" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+if [ "$cmd" = "api graphql" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}\n'
+  exit 0
+fi
+exit 0
+`, jqPath, rawPath, rawPath)
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh script: %v", err)
+	}
+
+	unprojectedRes, unprojectedErr := shell.Run(context.Background(), shell.Options{
+		Command: ghScript,
+		Args:    []string{"pr", "view", "1146", "--repo", "openwisp/openwisp-wifi-login-pages", "--json", "reviews"},
+	})
+	if unprojectedErr != nil {
+		t.Fatalf("unprojected shell.Run unexpected err = %v", unprojectedErr)
+	}
+	if !unprojectedRes.StdoutTruncated {
+		t.Fatal("unprojected shell.Run StdoutTruncated = false, want true")
+	}
+
+	gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+	detail, err := gateway.ViewPullRequestForReviewer(context.Background(), ViewPullRequestInput{
+		Repo:     "openwisp/openwisp-wifi-login-pages",
+		PRNumber: 1146,
+		CWD:      dir,
+	})
+	if err != nil {
+		t.Fatalf("ViewPullRequestForReviewer() error = %v", err)
+	}
+	if detail.Number != 1146 || detail.HeadSHA != "new-head" || len(detail.Reviews) != 46 || len(detail.Checks) != 50 {
+		t.Fatalf("detail = %#v, want full projected metadata, 46 reviews, 50 checks", detail)
+	}
+	if got := asString(detail.Reviews[0]["body"]); got != "" {
+		t.Fatalf("third-party review body length = %d, want stripped", len(got))
+	}
+	if got := ReviewEngagementHead(detail.Reviews, "loop-685", "new-head", "looper-bot", []string{"REQUEST_CHANGES"}, false, false); got != "old-head" {
+		t.Fatalf("ReviewEngagementHead() = %q, want old-head preserved across projection", got)
+	}
+	if got := summarizeChecks(detail.Checks); !strings.Contains(got, "SUCCESS") {
+		t.Fatalf("summarizeChecks() = %q, want SUCCESS preserved", got)
+	}
+
+	// Verify ListPullRequestReviewState also projects >256 KiB reviews cleanly.
+	state, err := gateway.ListPullRequestReviewState(context.Background(), PullRequestReviewStateInput{
+		Repo:     "openwisp/openwisp-wifi-login-pages",
+		PRNumber: 1146,
+		CWD:      dir,
+	})
+	if err != nil {
+		t.Fatalf("ListPullRequestReviewState() error = %v", err)
+	}
+	if state.LatestReviewPerUser["looper-bot"] != "CHANGES_REQUESTED" || state.LatestReviewPerUser["coderabbitai[bot]"] != "CHANGES_REQUESTED" {
+		t.Fatalf("LatestReviewPerUser = %#v, want reviewer states preserved", state.LatestReviewPerUser)
+	}
+}
+
+func TestGatewayViewPullRequestForFixerProjectsOversizedChecksAboveShellCap(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	dir := t.TempDir()
+	checks := make([]map[string]any, 0, 1201)
+	for i := 0; i < 1200; i++ {
+		checks = append(checks, map[string]any{
+			"__typename":   "CheckRun",
+			"name":         fmt.Sprintf("matrix-pass-%d", i),
+			"status":       "COMPLETED",
+			"conclusion":   "SUCCESS",
+			"workflowName": "CI Matrix With Very Long Workflow Output And Padding " + strings.Repeat("p", 120),
+			"detailsUrl":   fmt.Sprintf("https://github.com/acme/looper/actions/runs/999/job/%d", i),
+		})
+	}
+	checks = append(checks, map[string]any{
+		"__typename":  "CheckRun",
+		"name":        "unit-tests",
+		"conclusion":  "FAILURE",
+		"state":       "",
+		"description": "expected 200 got 500",
+		"url":         "https://ci.example.test/run/77",
+		"detailsUrl":  "https://github.com/acme/looper/runs/77",
+		"actionRunId": int64(77),
+		"extraBlob":   strings.Repeat("z", 2048),
+	})
+	rawPR, err := json.Marshal(map[string]any{
+		"number":            43,
+		"title":             "Fix failing check",
+		"body":              "Body",
+		"url":               "https://github.com/acme/looper/pull/43",
+		"state":             "OPEN",
+		"headRefName":       "feature",
+		"baseRefName":       "main",
+		"headRefOid":        "head-43",
+		"baseRefOid":        "base-43",
+		"author":            map[string]any{"login": "octocat"},
+		"reviewRequests":    []any{},
+		"mergeStateStatus":  "CLEAN",
+		"statusCheckRollup": checks,
+	})
+	if err != nil {
+		t.Fatalf("marshal raw PR: %v", err)
+	}
+	if len(rawPR) <= 256*1024 {
+		t.Fatalf("rawPR bytes = %d, want > 262144", len(rawPR))
+	}
+	rawPath := filepath.Join(dir, "pr43.json")
+	if err := os.WriteFile(rawPath, rawPR, 0o600); err != nil {
+		t.Fatalf("write raw PR: %v", err)
+	}
+	ghScript := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+cmd="$1 $2"
+if [ "$cmd" = "pr view" ]; then
+  jq_expr=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--jq" ]; then
+      jq_expr="$2"
+      break
+    fi
+    shift
+  done
+  if [ -n "$jq_expr" ]; then
+    exec %q -c "$jq_expr" %q
+  fi
+  exec cat %q
+fi
+if [ "$cmd" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+if [ "$cmd" = "api graphql" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}\n'
+  exit 0
+fi
+exit 0
+`, jqPath, rawPath, rawPath)
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh script: %v", err)
+	}
+
+	gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+	detail, err := gateway.ViewPullRequestForFixer(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 43, CWD: dir})
+	if err != nil {
+		t.Fatalf("ViewPullRequestForFixer() error = %v", err)
+	}
+	if len(detail.Checks) != 1 || asString(detail.Checks[0]["name"]) != "unit-tests" || asString(detail.Checks[0]["conclusion"]) != "FAILURE" || asString(detail.Checks[0]["description"]) != "expected 200 got 500" || asString(detail.Checks[0]["detailsUrl"]) != "https://github.com/acme/looper/runs/77" || asInt64(detail.Checks[0]["actionRunId"]) != 77 {
+		t.Fatalf("detail.Checks = %#v, want only failing check with full diagnostic fields", detail.Checks)
+	}
+}
+
+func TestGatewayAuditedReviewListAndMarkerPathsProjectOversizedPayloadsAboveShellCap(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	dir := t.TempDir()
+	reviews := make([]map[string]any, 0, 46)
+	for i := 0; i < 45; i++ {
+		reviews = append(reviews, map[string]any{
+			"id":    int64(1000 + i),
+			"state": "CHANGES_REQUESTED",
+			"user":  map[string]any{"login": "coderabbitai[bot]"},
+			"author": map[string]any{
+				"login": "coderabbitai[bot]",
+			},
+			"commit": map[string]any{"oid": "old-head"},
+			"body":   "Automated findings: " + strings.Repeat("x", 7500),
+		})
+	}
+	cleanBody := "@author Great work on this change and clear tests across every requested edge case and module!\n\n<!-- looper:review id=reviewer:loop-1:abc head=head-1 outcome=clean -->"
+	reviews = append(reviews, map[string]any{
+		"id":     int64(9001),
+		"state":  "APPROVED",
+		"user":   map[string]any{"login": "looper-bot"},
+		"author": map[string]any{"login": "looper-bot"},
+		"commit": map[string]any{"oid": "head-1"},
+		"body":   cleanBody,
+	})
+	slurpedReviews, err := json.Marshal([][]map[string]any{reviews})
+	if err != nil {
+		t.Fatalf("marshal slurped reviews: %v", err)
+	}
+	if len(slurpedReviews) <= 256*1024 {
+		t.Fatalf("slurpedReviews bytes = %d, want > 262144", len(slurpedReviews))
+	}
+	slurpedComments, err := json.Marshal([][]map[string]any{{{
+		"id":        int64(1),
+		"body":      "Keep nil guard",
+		"diff_hunk": strings.Repeat("+line\n", 50000),
+	}}})
+	if err != nil {
+		t.Fatalf("marshal slurped comments: %v", err)
+	}
+	if len(slurpedComments) <= 256*1024 {
+		t.Fatalf("slurpedComments bytes = %d, want > 262144", len(slurpedComments))
+	}
+	rawPRList, err := json.Marshal([]map[string]any{{
+		"number":           42,
+		"title":            "Large PR",
+		"url":              "https://github.com/acme/looper/pull/42",
+		"state":            "OPEN",
+		"headRefName":      "feature",
+		"baseRefName":      "main",
+		"headRefOid":       "head-1",
+		"baseRefOid":       "base-1",
+		"author":           map[string]any{"login": "author"},
+		"reviewRequests":   []any{},
+		"mergeStateStatus": "CLEAN",
+		"reviews":          reviews,
+	}})
+	if err != nil {
+		t.Fatalf("marshal pr list: %v", err)
+	}
+
+	reviewsPath := filepath.Join(dir, "reviews.json")
+	commentsPath := filepath.Join(dir, "comments.json")
+	prListPath := filepath.Join(dir, "prlist.json")
+	for path, data := range map[string][]byte{reviewsPath: slurpedReviews, commentsPath: slurpedComments, prListPath: rawPRList} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	ghScript := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+jq_expr=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+    break
+  fi
+  prev="$arg"
+done
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    repos/*/reviews/9001/comments) target=%q ;;
+    repos/*/reviews) target=%q ;;
+  esac
+done
+if [ "$1 $2" = "pr list" ]; then
+  target=%q
+fi
+if [ -n "$jq_expr" ]; then
+  exec %q -c "$jq_expr" "$target"
+fi
+exec cat "$target"
+`, commentsPath, reviewsPath, prListPath, jqPath)
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake gh script: %v", err)
+	}
+
+	gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+
+	marker, err := gateway.FindReviewMarker(context.Background(), VerifyReviewMarkerInput{
+		Repo:                "acme/looper",
+		PRNumber:            42,
+		Marker:              "looper:review id_prefix=reviewer:loop-1: head=head-1",
+		AllowedReviewEvents: []string{"APPROVE"},
+		AuthorLogin:         "looper-bot",
+		CWD:                 dir,
+	})
+	if err != nil {
+		t.Fatalf("FindReviewMarker() error = %v", err)
+	}
+	if !marker.Found || marker.Body != cleanBody || len(marker.InlineCommentBodies) != 1 || marker.InlineCommentBodies[0] != "Keep nil guard" {
+		t.Fatalf("FindReviewMarker() = %#v, want full cleanBody prose and inline body preserved", marker)
+	}
+
+	summaries, err := gateway.ListPullRequestReviews(context.Background(), ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42, CWD: dir})
+	if err != nil {
+		t.Fatalf("ListPullRequestReviews() error = %v", err)
+	}
+	if len(summaries) != 46 || summaries[45].ID != 9001 || summaries[45].State != "APPROVED" || summaries[45].Author != "looper-bot" {
+		t.Fatalf("ListPullRequestReviews() = %d entries, last=%#v, want 46 projected summaries", len(summaries), summaries[len(summaries)-1])
+	}
+
+	prs, err := gateway.ListOpenPullRequests(context.Background(), ListOpenPullRequestsInput{Repo: "acme/looper", CWD: dir})
+	if err != nil {
+		t.Fatalf("ListOpenPullRequests() error = %v", err)
+	}
+	if len(prs) != 1 || len(prs[0].Reviews) != 46 || asString(prs[0].Reviews[0]["body"]) != "" {
+		t.Fatalf("ListOpenPullRequests() = %#v, want projected reviews without oversized bodies", prs)
+	}
+	if got := ReviewEngagementHead(prs[0].Reviews, "loop-1", "new-head", "looper-bot", []string{"APPROVE"}, false, false); got != "head-1" {
+		t.Fatalf("ReviewEngagementHead(pr list) = %q, want head-1 preserved", got)
+	}
+}
+
+func TestGatewayFetchReviewThreadsHalvesPageSizeOnTruncation(t *testing.T) {
+	t.Parallel()
+
+	runner := &fakeGHRunner{t: t}
+	var seenLimits []string
+	var seenCommentLimits []string
+	runner.respond = func(options shell.Options) (shell.Result, error) {
+		args := strings.Join(options.Args, " ")
+		switch {
+		case strings.HasPrefix(args, "api user"):
+			return shell.Result{Stdout: "looper-bot\n"}, nil
+		case strings.Contains(args, "reviewThreads(first: 100, after: $after)") && !strings.Contains(args, "-F after="):
+			seenLimits = append(seenLimits, "100")
+			return shell.Result{Stdout: `{"data":{"repository":`, StdoutTruncated: true}, nil
+		case strings.Contains(args, "reviewThreads(first: $limit, after: $after)") && strings.Contains(args, "-F limit=25") && !strings.Contains(args, "-F after="):
+			seenLimits = append(seenLimits, "25-p1")
+			return shell.Result{Stdout: `{"data":{"repository":`, StdoutTruncated: true}, nil
+		case strings.Contains(args, "reviewThreads(first: $limit, after: $after)") && strings.Contains(args, "-F limit=10") && !strings.Contains(args, "-F after="):
+			seenLimits = append(seenLimits, "10-p1")
+			return shell.Result{Stdout: `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"thread-1","isResolved":false,"comments":{"nodes":[{"id":"c1","body":"first","updatedAt":"2026-11-27T10:00:00Z"}],"pageInfo":{"hasNextPage":true,"endCursor":"cc-1"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"cur-1"}}}}}}`}, nil
+		case strings.Contains(args, "node(id: $threadId)") && strings.Contains(args, "comments(first: 100, after: $after)") && strings.Contains(args, "-F after=cc-1"):
+			seenCommentLimits = append(seenCommentLimits, "100")
+			return shell.Result{Stdout: `{"data":{"node":`, StdoutTruncated: true}, nil
+		case strings.Contains(args, "node(id: $threadId)") && strings.Contains(args, "comments(first: $limit, after: $after)") && strings.Contains(args, "-F limit=25"):
+			seenCommentLimits = append(seenCommentLimits, "25")
+			return shell.Result{Stdout: `{"data":{"node":{"comments":{"nodes":[{"id":"c2","body":"","updatedAt":"2026-11-27T10:01:00Z"}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`}, nil
+		case strings.Contains(args, "reviewThreads(first: 100, after: $after)") && strings.Contains(args, "-F after=cur-1"):
+			seenLimits = append(seenLimits, "100-p2")
+			return shell.Result{Stdout: `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"thread-2","isResolved":true,"comments":{"nodes":[{"id":"c3","body":"second","updatedAt":"2026-11-27T10:02:00Z"}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`}, nil
+		default:
+			t.Fatalf("unexpected gh args: %q", args)
+			return shell.Result{}, nil
+		}
+	}
+
+	gateway := New(Options{GHPath: "gh", CWD: t.TempDir(), GHRun: runner.run})
+	threads, err := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, "")
+	if err != nil {
+		t.Fatalf("fetchReviewThreads() error = %v", err)
+	}
+	if len(threads) != 2 || threads[0]["threadId"] != "thread-1" || threads[1]["threadId"] != "thread-2" {
+		t.Fatalf("threads = %#v, want both threads across fallback pagination", threads)
+	}
+	if threads[0]["threadFingerprint"] != "c1@2026-11-27T10:00:00Z|c2@2026-11-27T10:01:00Z" {
+		t.Fatalf("threadFingerprint = %v, want follow-up comment page folded in", threads[0]["threadFingerprint"])
+	}
+	if !slices.Equal(seenLimits, []string{"100", "25-p1", "10-p1", "100-p2"}) {
+		t.Fatalf("seenLimits = %v, want [100 25-p1 10-p1 100-p2]", seenLimits)
+	}
+	if !slices.Equal(seenCommentLimits, []string{"100", "25"}) {
+		t.Fatalf("seenCommentLimits = %v, want [100 25]", seenCommentLimits)
+	}
+}
+
+func TestIsTransientErrorIgnoresTruncatedCommandOutputEvenWithTransientPayloadText(t *testing.T) {
+	t.Parallel()
+
+	truncStdout := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result: shell.Result{
+			Stdout:          `{"reviews":[{"body":"discussing stream error and HTTP 504 in net/http"}]}`,
+			StdoutTruncated: true,
+		},
+	}
+	truncStderr := &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result: shell.Result{
+			ExitCode:        1,
+			Stderr:          "Post \"https://api.github.com/graphql\": unexpected EOF",
+			StderrTruncated: true,
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "stdout truncated", err: truncStdout},
+		{name: "stderr truncated", err: truncStderr},
+		{name: "wrapped in TransientError", err: &TransientError{Err: truncStdout}},
+		{name: "wrapped stderr in TransientError", err: &TransientError{Err: truncStderr}},
+		{name: "fmt wrapped", err: fmt.Errorf("fetch failed: %w", truncStdout)},
+		{name: "joined", err: errors.Join(errors.New("outer"), truncStdout)},
+		{name: "explicit truncation message in TransientError", err: &TransientError{Err: errors.New("GitHub command output truncated: stdout after 262144 bytes")}},
+	} {
+		if !IsCommandOutputTruncated(tc.err) {
+			t.Fatalf("%s: IsCommandOutputTruncated(err) = false, want true", tc.name)
+		}
+		if IsTransientError(tc.err) {
+			t.Fatalf("%s: IsTransientError(err) = true, want false", tc.name)
+		}
+	}
+
+	genuineTransient := &TransientError{Err: &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result:  shell.Result{ExitCode: 1, Stderr: "HTTP 504"},
+	}}
+	if IsCommandOutputTruncated(genuineTransient) {
+		t.Fatal("IsCommandOutputTruncated(genuine transient) = true, want false")
+	}
+	if !IsTransientError(genuineTransient) {
+		t.Fatal("IsTransientError(genuine transient) = false, want true")
+	}
+}
+
+func TestReviewThreadsSummaryJQPreservesFixerRepliesAndBlanksHumanReplies(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	const (
+		rootBody    = "Please fix nil check <!-- looper:stamp v=1 -->"
+		humanBody   = "Agreed, let me take another look at that branch."
+		declineBody = "Declined <!-- looper-fixer-reply-declined thread:t1 fingerprint:deadbeef -->"
+	)
+
+	rawPayload, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"pullRequest": map[string]any{
+					"reviewThreads": map[string]any{
+						"pageInfo": map[string]any{
+							"hasNextPage": true,
+							"endCursor":   "thread-cursor-1",
+						},
+						"nodes": []map[string]any{
+							{
+								"id":         "t1",
+								"isResolved": false,
+								"path":       "internal/app.go",
+								"line":       42,
+								"comments": map[string]any{
+									"pageInfo": map[string]any{
+										"hasNextPage": true,
+										"endCursor":   "comment-cursor-1",
+									},
+									"nodes": []map[string]any{
+										{
+											"id":        "c1",
+											"body":      rootBody,
+											"updatedAt": "2026-11-27T10:00:00Z",
+											"author":    map[string]any{"login": "reviewer-bot"},
+											"url":       "https://github.com/acme/looper/pull/42#discussion_r1",
+											"path":      "internal/app.go",
+											"line":      42,
+										},
+										{
+											"id":        "c2",
+											"body":      humanBody,
+											"updatedAt": "2026-11-27T10:01:00Z",
+											"author":    map[string]any{"login": "alice"},
+										},
+										{
+											"id":        "c3",
+											"body":      declineBody,
+											"updatedAt": "2026-11-27T10:02:00Z",
+											"author":    map[string]any{"login": "looper-bot"},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal GraphQL reviewThreads payload: %v", err)
+	}
+
+	cmd := exec.Command(jqPath, "-c", reviewThreadsSummaryJQ)
+	cmd.Stdin = strings.NewReader(string(rawPayload))
+	projected, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("jq execution failed: %v", err)
+	}
+
+	threadNodes, cursor, hasNextPage, err := decodeReviewThreadsResponse(string(projected))
+	if err != nil {
+		t.Fatalf("decodeReviewThreadsResponse() error = %v", err)
+	}
+	if !hasNextPage || cursor != "thread-cursor-1" {
+		t.Fatalf("decodeReviewThreadsResponse() pageInfo = (%q, %v), want (thread-cursor-1, true)", cursor, hasNextPage)
+	}
+	if len(threadNodes) != 1 {
+		t.Fatalf("len(threadNodes) = %d, want 1", len(threadNodes))
+	}
+
+	thread, _ := threadNodes[0].(map[string]any)
+	if asString(thread["id"]) != "t1" || asBool(thread["isResolved"]) || asString(thread["path"]) != "internal/app.go" || asInt64(thread["line"]) != 42 {
+		t.Fatalf("projected thread metadata = %#v, want t1 unresolved internal/app.go:42", thread)
+	}
+
+	comments, _ := thread["comments"].(map[string]any)
+	commentsPageInfo, _ := comments["pageInfo"].(map[string]any)
+	if !asBool(commentsPageInfo["hasNextPage"]) || asString(commentsPageInfo["endCursor"]) != "comment-cursor-1" {
+		t.Fatalf("comments pageInfo = %#v, want hasNextPage=true endCursor=comment-cursor-1", commentsPageInfo)
+	}
+
+	commentNodes, _ := comments["nodes"].([]any)
+	if len(commentNodes) != 3 {
+		t.Fatalf("len(comments.nodes) = %d, want 3", len(commentNodes))
+	}
+
+	root, _ := commentNodes[0].(map[string]any)
+	if asString(root["id"]) != "c1" || asString(root["body"]) != rootBody || asString(root["updatedAt"]) != "2026-11-27T10:00:00Z" || extractAuthor(root["author"]) != "reviewer-bot" || asString(root["url"]) != "https://github.com/acme/looper/pull/42#discussion_r1" || asString(root["path"]) != "internal/app.go" || asInt64(root["line"]) != 42 {
+		t.Fatalf("projected root comment = %#v, want full metadata and body preserved", root)
+	}
+
+	human, _ := commentNodes[1].(map[string]any)
+	humanProjectedBody, hasHumanBody := human["body"].(string)
+	if !hasHumanBody || humanProjectedBody != "" || asString(human["id"]) != "c2" || asString(human["updatedAt"]) != "2026-11-27T10:01:00Z" || extractAuthor(human["author"]) != "alice" {
+		t.Fatalf("projected human reply = %#v, want blank body with id/updatedAt/author preserved", human)
+	}
+
+	decline, _ := commentNodes[2].(map[string]any)
+	if asString(decline["id"]) != "c3" || asString(decline["body"]) != declineBody || asString(decline["updatedAt"]) != "2026-11-27T10:02:00Z" || extractAuthor(decline["author"]) != "looper-bot" {
+		t.Fatalf("projected looper decline reply = %#v, want decline body and metadata preserved", decline)
+	}
+
+	wantFingerprint := "c1@2026-11-27T10:00:00Z|c2@2026-11-27T10:01:00Z"
+	gotFingerprint := reviewThreadFingerprintFromNodes("t1", commentNodes, "looper-bot")
+	if gotFingerprint != wantFingerprint {
+		t.Fatalf("reviewThreadFingerprintFromNodes() = %q, want %q", gotFingerprint, wantFingerprint)
+	}
+	if withoutDecline := reviewThreadFingerprintFromNodes("t1", commentNodes[:2], "looper-bot"); gotFingerprint != withoutDecline {
+		t.Fatalf("reviewThreadFingerprintFromNodes(with decline) = %q, without decline = %q, want decline reply excluded", gotFingerprint, withoutDecline)
+	}
+}
+
+func TestReviewThreadSummaryCommentsJQCompactsFollowUpPagesAboveShellCap(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	dir := t.TempDir()
+	const (
+		replyMarker   = "Fixed! <!-- looper-fixer-reply commit:abc123 -->"
+		declineMarker = "Won't fix <!-- looper-fixer-reply-declined thread:t1 fingerprint:fp1 -->"
+	)
+	page1Payload, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"pullRequest": map[string]any{
+					"reviewThreads": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+						"nodes": []map[string]any{{
+							"id":         "t1",
+							"isResolved": false,
+							"path":       "app.go",
+							"line":       10,
+							"comments": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "cc-1"},
+								"nodes": []map[string]any{{
+									"id":        "c1",
+									"body":      "Root review finding",
+									"updatedAt": "2026-11-27T10:00:00Z",
+									"author":    map[string]any{"login": "reviewer"},
+								}},
+							},
+						}},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal page1: %v", err)
+	}
+	// Follow-up comment page exceeds 256 KiB before jq compaction due to verbose human replies.
+	followupNodes := make([]map[string]any, 0, 52)
+	for i := 0; i < 50; i++ {
+		followupNodes = append(followupNodes, map[string]any{
+			"id":        fmt.Sprintf("ch-%d", i),
+			"body":      fmt.Sprintf("Human reply %d: %s", i, strings.Repeat("h", 6000)),
+			"updatedAt": fmt.Sprintf("2026-11-27T10:%02d:00Z", i+1),
+			"author":    map[string]any{"login": "alice"},
+		})
+	}
+	followupNodes = append(followupNodes,
+		map[string]any{"id": "cf-1", "body": replyMarker, "updatedAt": "2026-11-27T11:00:00Z", "author": map[string]any{"login": "looper-bot"}},
+		map[string]any{"id": "cd-1", "body": declineMarker, "updatedAt": "2026-11-27T11:01:00Z", "author": map[string]any{"login": "looper-bot"}},
+	)
+	page2Payload, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"node": map[string]any{
+				"comments": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"nodes":    followupNodes,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal page2: %v", err)
+	}
+	if len(page2Payload) <= 256*1024 {
+		t.Fatalf("page2Payload bytes = %d, want > 262144", len(page2Payload))
+	}
+
+	fullThreadPayload, err := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"node": map[string]any{
+				"id":         "t1",
+				"isResolved": false,
+				"comments": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"nodes": []map[string]any{{
+						"id":        "c2",
+						"body":      "Full human reply for ViewReviewThread",
+						"updatedAt": "2026-11-27T10:05:00Z",
+						"author":    map[string]any{"login": "alice"},
+					}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal full thread: %v", err)
+	}
+
+	p1Path := filepath.Join(dir, "threads.json")
+	p2Path := filepath.Join(dir, "comments.json")
+	fullPath := filepath.Join(dir, "fullthread.json")
+	for path, data := range map[string][]byte{p1Path: page1Payload, p2Path: page2Payload, fullPath: fullThreadPayload} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	ghScript := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1 $2" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+jq_expr=""
+query=""
+is_after=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+  fi
+  case "$arg" in
+    query=*) query="$arg" ;;
+    after=*) is_after="yes" ;;
+  esac
+  prev="$arg"
+done
+target=%q
+case "$query" in
+  *"PullRequestReviewThread"*)
+    if [ -n "$is_after" ]; then
+      target=%q
+    else
+      target=%q
+    fi
+    ;;
+esac
+if [ -n "$jq_expr" ]; then
+  exec %q -c "$jq_expr" "$target"
+fi
+exec cat "$target"
+`, p1Path, p2Path, fullPath, jqPath)
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write gh script: %v", err)
+	}
+
+	gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+	threads, err := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, dir)
+	if err != nil {
+		t.Fatalf("fetchReviewThreads() with oversized follow-up comments error = %v", err)
+	}
+	if len(threads) != 1 || threads[0]["body"] != "Root review finding" {
+		t.Fatalf("threads = %#v, want 1 thread with root body intact", threads)
+	}
+	// Fingerprint includes c1 + all 50 human replies, while excluding cf-1 (looper-fixer-reply) and cd-1 (authenticated declined).
+	fp := asString(threads[0]["threadFingerprint"])
+	if !strings.HasPrefix(fp, "c1@2026-11-27T10:00:00Z|ch-0@") || strings.Contains(fp, "cf-1") || strings.Contains(fp, "cd-1") {
+		t.Fatalf("threadFingerprint = %q, want root+human ids and excluded fixer/decline replies", fp)
+	}
+
+	// Verify ViewReviewThread keeps complete human reply bodies uncompacted.
+	fullThread, err := gateway.ViewReviewThread(context.Background(), ViewReviewThreadInput{ThreadID: "t1", CWD: dir})
+	if err != nil {
+		t.Fatalf("ViewReviewThread() error = %v", err)
+	}
+	if len(fullThread.Comments) != 1 || fullThread.Comments[0].Body != "Full human reply for ViewReviewThread" {
+		t.Fatalf("ViewReviewThread() Comments = %#v, want full uncompacted reply body", fullThread.Comments)
+	}
+}
+
+func TestGatewayFetchReviewThreadsFailsExplicitlyOnOversizedIndividualPreservedBody(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	// Approach A boundary: even with --jq compaction and page-size fallback down
+	// to limit=1, a single preserved body (root comment or looper marker reply)
+	// larger than shell.Run's 256 KiB buffer must NOT be silently capped in jq;
+	// it must fail loudly with a non-transient CommandOutputTruncated error.
+	cases := []struct {
+		name           string
+		oversizedRoot  bool
+		followupMarker bool
+	}{
+		{name: "oversized root comment body", oversizedRoot: true},
+		{name: "oversized looper marker reply on initial page", oversizedRoot: false, followupMarker: false},
+		{name: "oversized looper decline reply on follow-up comment page", oversizedRoot: false, followupMarker: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			giantText := strings.Repeat("G", 270*1024)
+			rootBody := "short root"
+			var replies []map[string]any
+			page1HasMore := false
+			if tc.oversizedRoot {
+				rootBody = giantText
+			} else if !tc.followupMarker {
+				replies = []map[string]any{{
+					"id":        "c-marker",
+					"body":      "<!-- looper-fixer-reply commit:abc -->\n" + giantText,
+					"updatedAt": "2026-11-27T10:01:00Z",
+					"author":    map[string]any{"login": "looper-bot"},
+				}}
+			} else {
+				page1HasMore = true
+			}
+			nodes := append([]map[string]any{{
+				"id":        "c1",
+				"body":      rootBody,
+				"updatedAt": "2026-11-27T10:00:00Z",
+				"author":    map[string]any{"login": "reviewer"},
+			}}, replies...)
+
+			threadsJSON, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"reviewThreads": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes": []map[string]any{{
+									"id":         "t1",
+									"isResolved": false,
+									"comments": map[string]any{
+										"pageInfo": map[string]any{"hasNextPage": page1HasMore, "endCursor": "cc-1"},
+										"nodes":    nodes,
+									},
+								}},
+							},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal threadsJSON: %v", err)
+			}
+			followupJSON, err := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"node": map[string]any{
+						"comments": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"id":        "c-decline",
+								"body":      "<!-- looper-fixer-reply-declined thread:t1 fingerprint:fp1 -->\n" + giantText,
+								"updatedAt": "2026-11-27T10:02:00Z",
+								"author":    map[string]any{"login": "looper-bot"},
+							}},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal followupJSON: %v", err)
+			}
+
+			threadsPath := filepath.Join(dir, "threads.json")
+			followupPath := filepath.Join(dir, "followup.json")
+			limitsPath := filepath.Join(dir, "limits.log")
+			if err := os.WriteFile(threadsPath, threadsJSON, 0o600); err != nil {
+				t.Fatalf("write threadsJSON: %v", err)
+			}
+			if err := os.WriteFile(followupPath, followupJSON, 0o600); err != nil {
+				t.Fatalf("write followupJSON: %v", err)
+			}
+
+			ghScript := filepath.Join(dir, "gh")
+			script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1 $2" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+jq_expr=""
+limit="default"
+is_after=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+  fi
+  case "$arg" in
+    limit=*) limit="${arg#limit=}" ;;
+    after=*) is_after="yes" ;;
+  esac
+  prev="$arg"
+done
+printf '%%s:%%s\n' "${is_after:-p1}" "$limit" >> %q
+target=%q
+if [ -n "$is_after" ]; then
+  target=%q
+fi
+exec %q -c "$jq_expr" "$target"
+`, limitsPath, threadsPath, followupPath, jqPath)
+			if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+				t.Fatalf("write gh script: %v", err)
+			}
+
+			gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+			_, fetchErr := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, dir)
+			if !IsCommandOutputTruncated(fetchErr) {
+				t.Fatalf("fetchReviewThreads() err = %v, want IsCommandOutputTruncated=true", fetchErr)
+			}
+			if IsTransientError(fetchErr) {
+				t.Fatalf("IsTransientError(%v) = true, want false for oversized preserved body", fetchErr)
+			}
+			// Verify jq itself did not silently cap or drop the oversized preserved body.
+			wantExpr := reviewThreadsSummaryJQ
+			wantInputPath := filepath.Join(dir, "threads.json")
+			if tc.followupMarker {
+				wantExpr = reviewThreadSummaryCommentsJQ
+				wantInputPath = filepath.Join(dir, "followup.json")
+			}
+			jqOut, jqErr := exec.Command(jqPath, "-c", wantExpr, wantInputPath).Output()
+			if jqErr != nil || len(jqOut) <= len(giantText) {
+				t.Fatalf("direct jq output len=%d err=%v, want complete un-capped >%d byte body preserved", len(jqOut), jqErr, len(giantText))
+			}
+			limitsLog, err := os.ReadFile(limitsPath)
+			if err != nil {
+				t.Fatalf("read limits log: %v", err)
+			}
+			for _, wantLimit := range []string{"default", "25", "10", "5", "1"} {
+				if !strings.Contains(string(limitsLog), wantLimit) {
+					t.Fatalf("limits log = %q, want adaptive backoff step %q before failing", string(limitsLog), wantLimit)
+				}
+			}
+		})
+	}
+}
+
+func TestGatewayFetchReviewThreadsAdaptiveInnerCommentBackoff(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	dir := t.TempDir()
+	// Build one thread where the root comment + 28 preserved fixer-reply markers
+	// exceed 256 KiB at comments(first: 100) and comments(first: 25), but fit once
+	// adaptive inner backoff steps down to (threadLimit=1, commentLimit=10) at
+	// the exact same outer cursor before continuing from endCursor.
+	rootComment := map[string]any{
+		"id":        "c0",
+		"body":      "Root finding:\n" + strings.Repeat("r", 120*1024),
+		"updatedAt": "2026-11-27T10:00:00Z",
+		"url":       "https://github.com/acme/looper/pull/42#discussion_r0",
+		"path":      "main.go",
+		"line":      7,
+		"author":    map[string]any{"login": "looper-bot"},
+	}
+	replies := make([]map[string]any, 0, 29)
+	for i := 1; i <= 29; i++ {
+		if i == 2 || i == 15 || i == 25 {
+			replies = append(replies, map[string]any{
+				"id":        fmt.Sprintf("ch-%d", i),
+				"body":      fmt.Sprintf("Human note %d\n%s", i, strings.Repeat("h", 4096)),
+				"updatedAt": fmt.Sprintf("2026-11-27T10:%02d:00Z", i),
+				"author":    map[string]any{"login": "alice"},
+			})
+			continue
+		}
+		replies = append(replies, map[string]any{
+			"id":        fmt.Sprintf("cm-%d", i),
+			"body":      fmt.Sprintf("<!-- LOOPER-FIXER-REPLY-DECLINED thread:t1 fingerprint:fp1 -->\n%s", strings.Repeat("m", 12*1024)),
+			"updatedAt": fmt.Sprintf("2026-11-27T10:%02d:00Z", i),
+			"author":    map[string]any{"login": "looper-bot"},
+		})
+	}
+	allComments := append([]map[string]any{rootComment}, replies...)
+
+	writePage := func(name string, comments []map[string]any, commentHasMore bool, commentCursor string) string {
+		payload, marshalErr := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"reviewThreads": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"id":         "t1",
+								"isResolved": false,
+								"path":       "main.go",
+								"line":       7,
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": commentHasMore, "endCursor": commentCursor},
+									"nodes":    comments,
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+		if marshalErr != nil {
+			t.Fatalf("marshal %s: %v", name, marshalErr)
+		}
+		p := filepath.Join(dir, name)
+		if writeErr := os.WriteFile(p, payload, 0o600); writeErr != nil {
+			t.Fatalf("write %s: %v", name, writeErr)
+		}
+		return p
+	}
+	writeFollowup := func(name string, comments []map[string]any, hasMore bool, endCursor string) string {
+		payload, marshalErr := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"node": map[string]any{
+					"comments": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": hasMore, "endCursor": endCursor},
+						"nodes":    comments,
+					},
+				},
+			},
+		})
+		if marshalErr != nil {
+			t.Fatalf("marshal %s: %v", name, marshalErr)
+		}
+		p := filepath.Join(dir, name)
+		if writeErr := os.WriteFile(p, payload, 0o600); writeErr != nil {
+			t.Fatalf("write %s: %v", name, writeErr)
+		}
+		return p
+	}
+
+	pDefault := writePage("threads_all.json", allComments, false, "")
+	pC25 := writePage("threads_c25.json", allComments[:25], true, "cc-24")
+	pC10 := writePage("threads_c10.json", allComments[:10], true, "cc-9")
+	f1 := writeFollowup("follow_1.json", allComments[10:20], true, "cc-19")
+	f2 := writeFollowup("follow_2.json", allComments[20:], false, "")
+	callsLogPath := filepath.Join(dir, "calls.log")
+
+	ghScript := filepath.Join(dir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1 $2" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+jq_expr=""
+query=""
+tlimit="default"
+climit="default"
+after=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+  fi
+  case "$arg" in
+    query=*) query="$arg" ;;
+    limit=*) tlimit="${arg#limit=}" ;;
+    commentLimit=*) climit="${arg#commentLimit=}" ;;
+    after=*) after="${arg#after=}" ;;
+  esac
+  prev="$arg"
+done
+case "$query" in
+  *"reviewThreads("*)
+    printf 'threads:t=%%s:c=%%s:after=%%s\n' "$tlimit" "$climit" "$after" >> %q
+    target=%q
+    if [ "$climit" = "25" ]; then
+      target=%q
+    elif [ "$climit" = "10" ]; then
+      target=%q
+    fi
+    ;;
+  *"node(id:"*)
+    printf 'comments:c=%%s:after=%%s\n' "$climit" "$after" >> %q
+    target=%q
+    if [ "$after" = "cc-19" ]; then
+      target=%q
+    fi
+    ;;
+  *)
+    printf 'unexpected query: %%s\n' "$query" >&2
+    exit 2
+    ;;
+esac
+exec %q -c "$jq_expr" "$target"
+`, callsLogPath, pDefault, pC25, pC10, callsLogPath, f1, f2, jqPath)
+	if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write gh script: %v", err)
+	}
+
+	gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+	threads, err := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, dir)
+	if err != nil {
+		t.Fatalf("fetchReviewThreads() with inner comment backoff error = %v", err)
+	}
+	if len(threads) != 1 || asString(threads[0]["threadId"]) != "t1" {
+		t.Fatalf("threads = %#v, want 1 thread t1", threads)
+	}
+	if !strings.HasPrefix(asString(threads[0]["body"]), "Root finding:\n") {
+		t.Fatalf("root body lost after inner comment backoff")
+	}
+	wantFP := "c0@2026-11-27T10:00:00Z|ch-2@2026-11-27T10:02:00Z|ch-15@2026-11-27T10:15:00Z|ch-25@2026-11-27T10:25:00Z"
+	if gotFP := asString(threads[0]["threadFingerprint"]); gotFP != wantFP {
+		t.Fatalf("threadFingerprint = %q, want %q (all human replies across all pages without skips/duplicates, declined markers excluded)", gotFP, wantFP)
+	}
+
+	callsBytes, err := os.ReadFile(callsLogPath)
+	if err != nil {
+		t.Fatalf("read calls log: %v", err)
+	}
+	gotCalls := strings.TrimSpace(string(callsBytes))
+	wantCalls := strings.Join([]string{
+		"threads:t=default:c=default:after=",
+		"threads:t=25:c=default:after=",
+		"threads:t=10:c=default:after=",
+		"threads:t=5:c=default:after=",
+		"threads:t=1:c=default:after=",
+		"threads:t=1:c=25:after=",
+		"threads:t=1:c=10:after=",
+		"comments:c=default:after=cc-9",
+		"comments:c=default:after=cc-19",
+	}, "\n")
+	if gotCalls != wantCalls {
+		t.Fatalf("call sequence =\n%s\nwant:\n%s", gotCalls, wantCalls)
+	}
+}
+
+func TestGatewayFetchReviewThreadsStopsWhenHasNextCommentPageHasEmptyCursor(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	writeJSON := func(t *testing.T, dir, name string, payload any) string {
+		t.Helper()
+		raw, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			t.Fatalf("marshal %s: %v", name, marshalErr)
+		}
+		p := filepath.Join(dir, name)
+		if writeErr := os.WriteFile(p, raw, 0o600); writeErr != nil {
+			t.Fatalf("write %s: %v", name, writeErr)
+		}
+		return p
+	}
+
+	t.Run("initial comment page", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		payloadPath := writeJSON(t, dir, "threads.json", map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"reviewThreads": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"id":         "t1",
+								"isResolved": false,
+								"path":       "main.go",
+								"line":       12,
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": ""},
+									"nodes": []map[string]any{{
+										"id":        "c1",
+										"body":      "Root finding",
+										"updatedAt": "2026-11-27T10:00:00Z",
+										"author":    map[string]any{"login": "looper-bot"},
+									}},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+		callsPath := filepath.Join(dir, "calls.log")
+		ghScript := filepath.Join(dir, "gh")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1 $2" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+printf 'graphql\n' >> %q
+jq_expr=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+  fi
+  prev="$arg"
+done
+case "$*" in
+  *"node(id:"*)
+    printf 'unexpected follow-up comment query with empty cursor\n' >&2
+    exit 2
+    ;;
+esac
+exec %q -c "$jq_expr" %q
+`, callsPath, jqPath, payloadPath)
+		if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+			t.Fatalf("write gh script: %v", err)
+		}
+
+		gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+		threads, fetchErr := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, dir)
+		if fetchErr == nil || !strings.Contains(fetchErr.Error(), "hasNextPage=true with empty endCursor") {
+			t.Fatalf("fetchReviewThreads() error = %v, want explicit empty endCursor pagination error", fetchErr)
+		}
+		if threads != nil {
+			t.Fatalf("fetchReviewThreads() threads = %#v, want nil on incomplete pagination error", threads)
+		}
+		calls, readErr := os.ReadFile(callsPath)
+		if readErr != nil {
+			t.Fatalf("read calls: %v", readErr)
+		}
+		if strings.Count(string(calls), "graphql\n") != 1 {
+			t.Fatalf("graphql calls = %q, want exactly 1 (no follow-up comment request)", string(calls))
+		}
+	})
+
+	t.Run("follow-up comment page", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		threadsPath := writeJSON(t, dir, "threads.json", map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"reviewThreads": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"id":         "t1",
+								"isResolved": false,
+								"path":       "main.go",
+								"line":       12,
+								"comments": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "cc-1"},
+									"nodes": []map[string]any{{
+										"id":        "c1",
+										"body":      "Root finding",
+										"updatedAt": "2026-11-27T10:00:00Z",
+										"author":    map[string]any{"login": "looper-bot"},
+									}},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+		followupPath := writeJSON(t, dir, "followup.json", map[string]any{
+			"data": map[string]any{
+				"node": map[string]any{
+					"comments": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": true, "endCursor": ""},
+						"nodes": []map[string]any{{
+							"id":        "c2",
+							"body":      "Human reply",
+							"updatedAt": "2026-11-27T10:01:00Z",
+							"author":    map[string]any{"login": "alice"},
+						}},
+					},
+				},
+			},
+		})
+		callsPath := filepath.Join(dir, "calls.log")
+		ghScript := filepath.Join(dir, "gh")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1 $2" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+jq_expr=""
+after=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--jq" ]; then
+    jq_expr="$arg"
+  fi
+  case "$arg" in
+    after=*) after="${arg#after=}" ;;
+  esac
+  prev="$arg"
+done
+target=%q
+case "$*" in
+  *"node(id:"*)
+    printf 'comments:after=%%s\n' "$after" >> %q
+    if [ -z "$after" ]; then
+      printf 'unexpected empty after cursor\n' >&2
+      exit 2
+    fi
+    target=%q
+    ;;
+  *)
+    printf 'threads\n' >> %q
+    ;;
+esac
+exec %q -c "$jq_expr" "$target"
+`, threadsPath, callsPath, followupPath, callsPath, jqPath)
+		if err := os.WriteFile(ghScript, []byte(script), 0o700); err != nil {
+			t.Fatalf("write gh script: %v", err)
+		}
+
+		gateway := New(Options{GHPath: ghScript, CWD: dir, GHRun: shell.Run})
+		threads, fetchErr := gateway.fetchReviewThreads(context.Background(), "acme/looper", 42, dir)
+		if fetchErr == nil || !strings.Contains(fetchErr.Error(), "hasNextPage=true with empty endCursor") {
+			t.Fatalf("fetchReviewThreads() error = %v, want explicit empty endCursor pagination error", fetchErr)
+		}
+		if threads != nil {
+			t.Fatalf("fetchReviewThreads() threads = %#v, want nil on incomplete pagination error", threads)
+		}
+		calls, readErr := os.ReadFile(callsPath)
+		if readErr != nil {
+			t.Fatalf("read calls: %v", readErr)
+		}
+		wantCalls := "threads\ncomments:after=cc-1"
+		if strings.TrimSpace(string(calls)) != wantCalls {
+			t.Fatalf("calls = %q, want %q (stop before second follow-up request with empty cursor)", strings.TrimSpace(string(calls)), wantCalls)
+		}
+	})
+}
+
+func TestJQReviewThreadsSummaryAndCommentsPreserveCaseInsensitiveFixerMarkers(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	runJQ := func(expr string, fixture any) map[string]any {
+		t.Helper()
+		raw, marshalErr := json.Marshal(fixture)
+		if marshalErr != nil {
+			t.Fatalf("marshal fixture: %v", marshalErr)
+		}
+		cmd := exec.Command(jqPath, "-c", expr)
+		cmd.Stdin = strings.NewReader(string(raw))
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("jq failed: %v\noutput: %s", runErr, string(out))
+		}
+		var decoded map[string]any
+		if unmarshalErr := json.Unmarshal(out, &decoded); unmarshalErr != nil {
+			t.Fatalf("unmarshal jq output: %v\noutput: %s", unmarshalErr, string(out))
+		}
+		return decoded
+	}
+
+	declinedUpper := "<!-- LOOPER-FIXER-REPLY-DECLINED thread:t1 fingerprint:deadbeef -->\nCannot safely apply"
+	fixerMixed := "<!-- Looper-Fixer-Reply thread:t1 fingerprint:deadbeef -->\nApplied fix"
+
+	summaryOut := runJQ(reviewThreadsSummaryJQ, map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"pullRequest": map[string]any{
+					"reviewThreads": map[string]any{
+						"nodes": []map[string]any{{
+							"id": "t1",
+							"comments": map[string]any{
+								"nodes": []map[string]any{
+									{"id": "c0", "body": "Root finding", "updatedAt": "2026-11-27T10:00:00Z"},
+									{"id": "c1", "body": "Ordinary human reply", "updatedAt": "2026-11-27T10:01:00Z"},
+									{"id": "c2", "body": declinedUpper, "updatedAt": "2026-11-27T10:02:00Z"},
+									{"id": "c3", "body": fixerMixed, "updatedAt": "2026-11-27T10:03:00Z"},
+								},
+							},
+						}},
+					},
+				},
+			},
+		},
+	})
+	summaryNodes := summaryOut["data"].(map[string]any)["repository"].(map[string]any)["pullRequest"].(map[string]any)["reviewThreads"].(map[string]any)["nodes"].([]any)
+	cNodes := summaryNodes[0].(map[string]any)["comments"].(map[string]any)["nodes"].([]any)
+	if got := cNodes[0].(map[string]any)["body"]; got != "Root finding" {
+		t.Fatalf("summary root body = %#v, want Root finding", got)
+	}
+	if got := cNodes[1].(map[string]any)["body"]; got != "" {
+		t.Fatalf("summary human body = %#v, want blanked", got)
+	}
+	if got := cNodes[2].(map[string]any)["body"]; got != declinedUpper {
+		t.Fatalf("summary uppercase decline marker body = %#v, want %q", got, declinedUpper)
+	}
+	if got := cNodes[3].(map[string]any)["body"]; got != fixerMixed {
+		t.Fatalf("summary mixed-case fixer marker body = %#v, want %q", got, fixerMixed)
+	}
+
+	followupOut := runJQ(reviewThreadSummaryCommentsJQ, map[string]any{
+		"data": map[string]any{
+			"node": map[string]any{
+				"comments": map[string]any{
+					"nodes": []map[string]any{
+						{"id": "c4", "body": "Another human reply", "updatedAt": "2026-11-27T10:04:00Z"},
+						{"id": "c5", "body": declinedUpper, "updatedAt": "2026-11-27T10:05:00Z"},
+					},
+				},
+			},
+		},
+	})
+	followupNodes := followupOut["data"].(map[string]any)["node"].(map[string]any)["comments"].(map[string]any)["nodes"].([]any)
+	if got := followupNodes[0].(map[string]any)["body"]; got != "" {
+		t.Fatalf("followup human body = %#v, want blanked", got)
+	}
+	if got := followupNodes[1].(map[string]any)["body"]; got != declinedUpper {
+		t.Fatalf("followup uppercase decline marker body = %#v, want %q", got, declinedUpper)
+	}
+}
+
+func TestJQEdgeCasesNullMissingFieldsAndSlurpArrays(t *testing.T) {
+	t.Parallel()
+	jqPath, err := exec.LookPath("jq")
+	if err != nil {
+		t.Skipf("jq not installed: %v", err)
+	}
+
+	runJQBytes := func(expr string, inputJSON string) []byte {
+		t.Helper()
+		cmd := exec.Command(jqPath, "-c", expr)
+		cmd.Stdin = strings.NewReader(inputJSON)
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("jq %q on %s failed: %v\noutput: %s", expr, inputJSON, runErr, string(out))
+		}
+		return out
+	}
+
+	// Verify pullRequestViewJQFilter tolerates null/missing nested fields and
+	// preserves every unrelated PR field intact.
+	viewExpr := pullRequestViewJQFilter([]string{"id", "title", "reviews", "statusCheckRollup", "author"})
+	viewOut := runJQBytes(viewExpr, `{"id":"PR_1","title":"Null safe","author":null,"reviews":null,"statusCheckRollup":null}`)
+	var viewDecoded map[string]any
+	if err := json.Unmarshal(viewOut, &viewDecoded); err != nil {
+		t.Fatalf("unmarshal viewOut: %v\nraw: %s", err, string(viewOut))
+	}
+	if viewDecoded["id"] != "PR_1" || viewDecoded["title"] != "Null safe" {
+		t.Fatalf("viewDecoded = %#v, want preserved id/title", viewDecoded)
+	}
+	if reviews, ok := viewDecoded["reviews"].([]any); !ok || len(reviews) != 0 {
+		t.Fatalf("viewDecoded[reviews] = %#v, want empty slice", viewDecoded["reviews"])
+	}
+	if checks, ok := viewDecoded["statusCheckRollup"].([]any); !ok || len(checks) != 0 {
+		t.Fatalf("viewDecoded[statusCheckRollup] = %#v, want empty slice", viewDecoded["statusCheckRollup"])
+	}
+
+	// Verify null/empty/flat/nested --slurp outputs against marker and review projections.
+	for _, tc := range []struct {
+		name      string
+		input     string
+		wantCount int
+	}{
+		{name: "literal null", input: `null`, wantCount: 0},
+		{name: "empty array", input: `[]`, wantCount: 0},
+		{name: "nested empty page", input: `[[]]`, wantCount: 0},
+		{name: "nested empty and null page", input: `[[], null]`, wantCount: 0},
+		{name: "flat single page", input: `[{"id":1,"state":"COMMENTED","body":"<!-- looper:review id:1 -->\nhi","user":{"login":"bot"}},{"id":2,"state":"COMMENTED","body":"human","user":null}]`, wantCount: 1},
+		{name: "nested slurp pages", input: `[[],[{"id":1,"state":"COMMENTED","body":"<!-- looper:review id:1 -->\nhi","user":{"login":"bot"}}],[{"id":2,"state":"APPROVED","body":"plain"}]]`, wantCount: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			markerOut := runJQBytes(findReviewMarkerReviewsJQ, tc.input)
+			var markers []map[string]any
+			if err := json.Unmarshal(markerOut, &markers); err != nil {
+				t.Fatalf("unmarshal markers: %v\nraw: %s", err, string(markerOut))
+			}
+			if len(markers) != tc.wantCount {
+				t.Fatalf("findReviewMarkerReviewsJQ len = %d, want %d (raw: %s)", len(markers), tc.wantCount, string(markerOut))
+			}
+
+			reviewsOut := runJQBytes(listPullRequestReviewsJQ, tc.input)
+			var reviews []map[string]any
+			if err := json.Unmarshal(reviewsOut, &reviews); err != nil {
+				t.Fatalf("unmarshal reviews: %v\nraw: %s", err, string(reviewsOut))
+			}
+			if tc.wantCount > 0 && len(reviews) != 2 {
+				t.Fatalf("listPullRequestReviewsJQ len = %d, want 2 (raw: %s)", len(reviews), string(reviewsOut))
+			}
+			if tc.wantCount == 0 && len(reviews) != 0 {
+				t.Fatalf("listPullRequestReviewsJQ len = %d, want 0 (raw: %s)", len(reviews), string(reviewsOut))
 			}
 		})
 	}

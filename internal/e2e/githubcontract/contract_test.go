@@ -135,6 +135,88 @@ func TestInvariantFixerDiscoveryUsesBoundedIssueCommentProjection(t *testing.T) 
 	t.Fatalf("missing bounded issue-comment projection in %#v", invocations)
 }
 
+func TestInvariantReviewerDiscoveryUsesBoundedPRViewProjection(t *testing.T) {
+	bins := harness.MustBinaries(t)
+	fakeGH := harness.NewFakeGH(t, bins, loadFixtureSchema(t))
+	reviews := []map[string]any{
+		{
+			"id":     "PRR_bot",
+			"author": map[string]any{"login": "coderabbitai[bot]"},
+			"commit": map[string]any{"oid": "old-head"},
+			"state":  "CHANGES_REQUESTED",
+		},
+		{
+			"id":     "PRR_looper",
+			"author": map[string]any{"login": "looper"},
+			"commit": map[string]any{"oid": "old-head"},
+			"state":  "CHANGES_REQUESTED",
+			"body":   "<!-- looper:review id=reviewer:loop-685 head=old-head outcome=blocking -->",
+		},
+	}
+	writeFakeState(t, fakeGH.StatePath, fakeGHState{
+		GraphQL: map[string]json.RawMessage{
+			"default": json.RawMessage(`{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`),
+		},
+		PullRequests: map[string]harness.GHPullRequest{
+			"acme/looper#1146": {
+				Number:            1146,
+				Repo:              "acme/looper",
+				State:             "OPEN",
+				HeadSHA:           "head-1146",
+				BaseSHA:           "base-1146",
+				HeadRefName:       "feature",
+				BaseRefName:       "main",
+				Reviews:           reviews,
+				StatusCheckRollup: []map[string]any{{"conclusion": "SUCCESS", "name": "ci"}},
+			},
+		},
+	})
+	root := t.TempDir()
+	for key, value := range fakeGH.EnvMap() {
+		t.Setenv(key, value)
+	}
+	t.Setenv("HOME", root)
+	gateway := githubinfra.New(githubinfra.Options{GHPath: fakeGH.Path, CWD: root})
+
+	detail, err := gateway.ViewPullRequestForReviewer(context.Background(), githubinfra.ViewPullRequestInput{Repo: "acme/looper", PRNumber: 1146, CWD: root})
+	if err != nil {
+		t.Fatalf("ViewPullRequestForReviewer() error = %v", err)
+	}
+	if detail.Number != 1146 || len(detail.Reviews) != 2 {
+		t.Fatalf("ViewPullRequestForReviewer() = number=%d reviews=%d, want 1146 and 2", detail.Number, len(detail.Reviews))
+	}
+
+	invocations := readInvocationsForContract(t, fakeGH.InvocationLog)
+	sawPRViewJQ := false
+	sawReviewThreadsJQ := false
+	for _, invocation := range invocations {
+		argv := argvStrings(invocation)
+		if containsOrdered(argv, []string{"pr", "view", "1146", "--repo", "acme/looper", "--json"}) && containsOrdered(argv, []string{"--jq"}) {
+			for index, arg := range argv {
+				if arg == "--jq" && index+1 < len(argv) {
+					jqExpr := argv[index+1]
+					if strings.Contains(jqExpr, "looper:review") && strings.Contains(jqExpr, "statusCheckRollup") && strings.Contains(jqExpr, "conclusion") {
+						sawPRViewJQ = true
+					}
+				}
+			}
+		}
+		if containsOrdered(argv, []string{"api", "graphql"}) && containsOrdered(argv, []string{"--jq"}) {
+			for index, arg := range argv {
+				if arg == "--jq" && index+1 < len(argv) && strings.Contains(argv[index+1], "looper-fixer-reply") {
+					sawReviewThreadsJQ = true
+				}
+			}
+		}
+	}
+	if !sawPRViewJQ {
+		t.Fatalf("missing bounded pr view --jq projection in %#v", invocations)
+	}
+	if !sawReviewThreadsJQ {
+		t.Fatalf("missing bounded reviewThreads --jq projection in %#v", invocations)
+	}
+}
+
 func TestInvariantGatewayDependencyWrappersUseSupportedRoutes(t *testing.T) {
 	bins := harness.MustBinaries(t)
 	fakeGH := harness.NewFakeGH(t, bins, loadFixtureSchema(t))
