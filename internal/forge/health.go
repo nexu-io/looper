@@ -1,7 +1,6 @@
 package forge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -162,12 +161,11 @@ func probeForgejoProviderTokenEnv(ctx context.Context, provider config.ProviderC
 		health.VersionState = ProbeStateUnsupported
 	}
 
-	openAPIResponse, openAPIErr := forgejoProbeGET(probeCtx, client, forgejoProbeURL(baseURL, "swagger.v1.json"), token, maxForgejoOpenAPIBytes)
-	if openAPIErr == nil || openAPIResponse.statusCode > 0 {
+	if paths, openAPIReachable := probeForgejoOpenAPIPaths(probeCtx, baseURL, health.Version, health.Reachability == ReachabilityReachable, "", nil, func(ctx context.Context) (forgejoProbeResponse, error) {
+		return forgejoProbeGET(ctx, client, forgejoProbeURL(baseURL, "swagger.v1.json"), token, maxForgejoOpenAPIBytes)
+	}); openAPIReachable {
 		health.Reachability = ReachabilityReachable
-	}
-	if openAPIErr == nil {
-		if paths := decodeForgejoOpenAPIPaths(openAPIResponse.body); paths != nil {
+		if paths != nil {
 			health.Capabilities = forgejoCapabilityReports(paths)
 		}
 	}
@@ -272,11 +270,21 @@ func probeForgejoProviderTea(ctx context.Context, provider config.ProviderConfig
 		return health
 	}
 
-	openAPITransport := newTeaTransport(teaPath, strings.TrimSpace(*provider.TeaLogin), baseURL, defaultForgejoProbeTimeout, runner, maxForgejoResponseBodyBytes)
+	teaLogin := strings.TrimSpace(*provider.TeaLogin)
+	openAPITransport := newTeaTransport(teaPath, teaLogin, baseURL, defaultForgejoProbeTimeout, runner, maxForgejoResponseBodyBytes)
 	// swagger.v1.json lives at the server root, not under /api/v1; pass absolute URL.
-	if openAPIResponse, openAPIErr := openAPITransport.doRaw(probeCtx, http.MethodGet, forgejoProbeURL(baseURL, "swagger.v1.json"), nil, nil); openAPIErr == nil {
+	if paths, openAPIReachable := probeForgejoOpenAPIPaths(probeCtx, baseURL, health.Version, health.Reachability == ReachabilityReachable, teaLogin, runner, func(ctx context.Context) (forgejoProbeResponse, error) {
+		response, err := openAPITransport.doRaw(ctx, http.MethodGet, forgejoProbeURL(baseURL, "swagger.v1.json"), nil, nil)
+		statusCode := 0
+		if err == nil {
+			statusCode = http.StatusOK
+		} else if httpErr, ok := err.(*ForgejoHTTPError); ok {
+			statusCode = httpErr.StatusCode
+		}
+		return forgejoProbeResponse{statusCode: statusCode, body: response.body}, err
+	}); openAPIReachable {
 		health.Reachability = ReachabilityReachable
-		if paths := decodeForgejoOpenAPIPaths(openAPIResponse.body); paths != nil {
+		if paths != nil {
 			health.Capabilities = forgejoCapabilityReports(paths)
 		}
 	}
@@ -438,17 +446,57 @@ func forgejoProbeURL(baseURL *url.URL, path string) string {
 	return result.String()
 }
 
-func decodeForgejoOpenAPIPaths(body []byte) map[string]map[string]json.RawMessage {
-	var document struct {
-		Paths map[string]map[string]json.RawMessage `json:"paths"`
+func probeForgejoOpenAPIPaths(ctx context.Context, baseURL *url.URL, observedVersion string, alreadyReachable bool, teaLogin string, teaRunner TeaCommandRunner, fetch func(context.Context) (forgejoProbeResponse, error)) (forgejoOpenAPIPaths, bool) {
+	cacheKey := forgejoCapabilityCacheKey(baseURL, teaLogin, teaRunner)
+	if alreadyReachable {
+		entry, ok, err := defaultForgejoCapCache.getOrLoad(ctx, cacheKey, observedVersion, func(ctx context.Context) (forgejoCachedCapabilities, bool, error) {
+			response, probeErr := fetch(ctx)
+			if probeErr != nil {
+				if response.statusCode == http.StatusNotFound || response.statusCode == http.StatusMethodNotAllowed {
+					return forgejoCachedCapabilities{unsupported: true, version: strings.TrimSpace(observedVersion)}, true, nil
+				}
+				return forgejoCachedCapabilities{}, false, probeErr
+			}
+			paths := decodeForgejoOpenAPIPaths(response.body)
+			if paths == nil {
+				return forgejoCachedCapabilities{}, false, nil
+			}
+			return forgejoCachedCapabilities{paths: paths, version: strings.TrimSpace(observedVersion)}, true, nil
+		})
+		if err == nil && ok && !entry.unsupported {
+			return entry.paths, true
+		}
+		return nil, true
 	}
-	if json.Unmarshal(bytes.TrimSpace(body), &document) != nil || document.Paths == nil {
-		return nil
+
+	// If /api/v1/version did not reach the host, bypass the cache so a stale
+	// entry cannot falsely report an unreachable server as reachable.
+	response, err := fetch(ctx)
+	reachable := err == nil || response.statusCode > 0
+	if err != nil {
+		if response.statusCode == http.StatusNotFound || response.statusCode == http.StatusMethodNotAllowed {
+			now := forgejoCacheNow()
+			defaultForgejoCapCache.put(cacheKey, forgejoCachedCapabilities{
+				unsupported: true,
+				version:     strings.TrimSpace(observedVersion),
+				expiresAt:   now.Add(defaultForgejoOpenAPIUnsupportedTTL),
+			}, now)
+		}
+		return nil, reachable
 	}
-	return document.Paths
+	paths := decodeForgejoOpenAPIPaths(response.body)
+	if paths != nil {
+		now := forgejoCacheNow()
+		defaultForgejoCapCache.put(cacheKey, forgejoCachedCapabilities{
+			paths:     paths,
+			version:   strings.TrimSpace(observedVersion),
+			expiresAt: now.Add(defaultForgejoOpenAPICacheTTL),
+		}, now)
+	}
+	return paths, reachable
 }
 
-func forgejoCapabilityReports(paths map[string]map[string]json.RawMessage) map[string]CapabilityReport {
+func forgejoCapabilityReports(paths forgejoOpenAPIPaths) map[string]CapabilityReport {
 	static, _ := StaticCapabilities(ProviderKindForgejo)
 	configured := map[string]bool{
 		"reviewRequests":       static.ReviewRequests,
@@ -494,7 +542,7 @@ func forgejoCapabilityReports(paths map[string]map[string]json.RawMessage) map[s
 	return reports
 }
 
-func forgejoOpenAPISupport(paths map[string]map[string]json.RawMessage, method, path string) ProbeState {
+func forgejoOpenAPISupport(paths forgejoOpenAPIPaths, method, path string) ProbeState {
 	if paths == nil {
 		return ProbeStateUnknown
 	}
@@ -511,7 +559,7 @@ func forgejoOpenAPISupport(paths map[string]map[string]json.RawMessage, method, 
 // forgejoOpenAPISupportAll requires every listed method on path to be present.
 // Unknown (missing OpenAPI document) wins over unsupported so callers can
 // distinguish "could not probe" from "probed and missing".
-func forgejoOpenAPISupportAll(paths map[string]map[string]json.RawMessage, path string, methods ...string) ProbeState {
+func forgejoOpenAPISupportAll(paths forgejoOpenAPIPaths, path string, methods ...string) ProbeState {
 	if paths == nil {
 		return ProbeStateUnknown
 	}

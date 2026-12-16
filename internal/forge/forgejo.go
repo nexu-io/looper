@@ -31,7 +31,7 @@ type ForgejoClient struct {
 	httpClient      *http.Client
 	repo            RepositoryRef
 	capabilityMu    sync.Mutex
-	capabilityPaths map[string]map[string]json.RawMessage
+	capabilityPaths forgejoOpenAPIPaths
 	capabilityState ProbeState
 	tea             *teaTransport
 	teaRunner       TeaCommandRunner
@@ -254,11 +254,51 @@ func (forgejo *ForgejoClient) CurrentUser(ctx context.Context) (Identity, error)
 		credential, err := forgejo.session.Credentials(ctx)
 		return Identity{Login: credential.Login, ID: credential.NumericID}, err
 	}
-	var user forgejoUser
-	if err := forgejo.do(ctx, http.MethodGet, "user", nil, nil, &user); err != nil {
-		return Identity{}, err
+	cacheKey := forgejo.userCacheKey()
+	return defaultForgejoIdentityPool.getOrLoad(ctx, cacheKey, func(ctx context.Context) (Identity, error) {
+		var user forgejoUser
+		if err := forgejo.do(ctx, http.MethodGet, "user", nil, nil, &user); err != nil {
+			return Identity{}, err
+		}
+		return Identity{Login: user.Login, ID: user.ID}, nil
+	})
+}
+
+func (forgejo *ForgejoClient) capabilityCacheKey() string {
+	teaLogin := ""
+	if forgejo.tea != nil {
+		teaLogin = forgejo.tea.login
 	}
-	return Identity{Login: user.Login, ID: user.ID}, nil
+	return forgejoCapabilityCacheKey(forgejo.baseURL, teaLogin, forgejo.teaRunner)
+}
+
+func (forgejo *ForgejoClient) userCacheKey() string {
+	teaLogin := ""
+	if forgejo.tea != nil {
+		teaLogin = forgejo.tea.login
+	}
+	return forgejoUserCacheKey(forgejo.baseURL, forgejo.token, teaLogin, forgejo.teaRunner)
+}
+
+// CheckReviewRequestCapability verifies that the Forgejo instance advertises
+// the requested_reviewers endpoint, using the cached OpenAPI capability table.
+func (forgejo *ForgejoClient) CheckReviewRequestCapability(ctx context.Context) error {
+	return forgejo.requireCapability(ctx, "reviewRequests", http.MethodPost, "/repos/{owner}/{repo}/pulls/{index}/requested_reviewers")
+}
+
+// CheckNativeReviewCapabilities verifies that the Forgejo instance advertises
+// native pull-request review endpoints (and per-review comments when requested),
+// using the cached OpenAPI capability table.
+func (forgejo *ForgejoClient) CheckNativeReviewCapabilities(ctx context.Context, includeComments bool) error {
+	if err := forgejo.requireCapability(ctx, "nativeReviews", http.MethodGet, "/repos/{owner}/{repo}/pulls/{index}/reviews"); err != nil {
+		return err
+	}
+	if includeComments {
+		if err := forgejo.requireCapability(ctx, "nativeReviews", http.MethodGet, "/repos/{owner}/{repo}/pulls/{index}/reviews/{id}/comments"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CheckRepository verifies that the configured token can access the bound
@@ -879,63 +919,86 @@ func (forgejo *ForgejoClient) CreatePullRequestReview(ctx context.Context, input
 
 func (forgejo *ForgejoClient) requireCapability(ctx context.Context, name, method, path string) error {
 	forgejo.capabilityMu.Lock()
-	defer forgejo.capabilityMu.Unlock()
 	if forgejo.capabilityState != "" {
 		state := forgejo.capabilityState
 		if state == ProbeStateSupported {
 			state = forgejoOpenAPISupport(forgejo.capabilityPaths, method, path)
 		}
+		forgejo.capabilityMu.Unlock()
 		if state != ProbeStateSupported {
 			return &UnsupportedCapabilityError{Capability: name, State: state}
 		}
 		return nil
 	}
-	var body []byte
-	var statusCode int
-	var err error
-	if forgejo.tea != nil {
-		// swagger.v1.json lives at the server root, not under /api/v1.
-		response, teaErr := forgejo.tea.doRaw(ctx, http.MethodGet, forgejoProbeURL(forgejo.baseURL, "swagger.v1.json"), nil, nil)
-		err = teaErr
-		body = response.body
-		if httpErr, ok := teaErr.(*ForgejoHTTPError); ok {
-			statusCode = httpErr.StatusCode
-		}
-	} else {
-		token := forgejo.token
-		if forgejo.session != nil {
-			credential, credentialErr := forgejo.session.Credentials(ctx)
-			if credentialErr != nil {
-				return credentialErr
+	forgejo.capabilityMu.Unlock()
+
+	entry, ok, err := defaultForgejoCapCache.getOrLoad(ctx, forgejo.capabilityCacheKey(), "", func(ctx context.Context) (forgejoCachedCapabilities, bool, error) {
+		var body []byte
+		var statusCode int
+		var probeErr error
+		if forgejo.tea != nil {
+			// swagger.v1.json lives at the server root, not under /api/v1.
+			response, teaErr := forgejo.tea.doRaw(ctx, http.MethodGet, forgejoProbeURL(forgejo.baseURL, "swagger.v1.json"), nil, nil)
+			probeErr = teaErr
+			body = response.body
+			if httpErr, ok := teaErr.(*ForgejoHTTPError); ok {
+				statusCode = httpErr.StatusCode
 			}
-			token = credential.Token
-		}
-		response, probeErr := forgejoProbeGET(ctx, forgejo.httpClient, forgejoProbeURL(forgejo.baseURL, "swagger.v1.json"), token, maxForgejoOpenAPIBytes)
-		err = probeErr
-		body = response.body
-		statusCode = response.statusCode
-		if forgejo.session != nil && err != nil && statusCode != http.StatusNotFound && statusCode != http.StatusMethodNotAllowed {
-			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-				forgejo.session.Invalidate(token)
+		} else {
+			token := forgejo.token
+			if forgejo.session != nil {
+				credential, credentialErr := forgejo.session.Credentials(ctx)
+				if credentialErr != nil {
+					return forgejoCachedCapabilities{}, false, credentialErr
+				}
+				token = credential.Token
 			}
-			return &hostingidentity.Error{Identity: forgejo.session.Name(), Operation: "probe Forgejo capability", StatusCode: statusCode, Reason: "hosting server capability request failed"}
+			response, httpErr := forgejoProbeGET(ctx, forgejo.httpClient, forgejoProbeURL(forgejo.baseURL, "swagger.v1.json"), token, maxForgejoOpenAPIBytes)
+			probeErr = httpErr
+			body = response.body
+			statusCode = response.statusCode
+			if forgejo.session != nil && probeErr != nil && statusCode != http.StatusNotFound && statusCode != http.StatusMethodNotAllowed {
+				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+					forgejo.session.Invalidate(token)
+				}
+				return forgejoCachedCapabilities{}, false, &hostingidentity.Error{Identity: forgejo.session.Name(), Operation: "probe Forgejo capability", StatusCode: statusCode, Reason: "hosting server capability request failed"}
+			}
 		}
-	}
+		if probeErr != nil {
+			if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
+				return forgejoCachedCapabilities{unsupported: true}, true, nil
+			}
+			// A failed request says nothing about what the forge supports. Keep
+			// its cause and permit the next operation to probe again.
+			return forgejoCachedCapabilities{}, false, probeErr
+		}
+		paths := decodeForgejoOpenAPIPaths(body)
+		if paths == nil {
+			return forgejoCachedCapabilities{}, false, nil
+		}
+		return forgejoCachedCapabilities{paths: paths}, true, nil
+	})
 	if err != nil {
-		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
-			forgejo.capabilityState = ProbeStateUnsupported
-			return &UnsupportedCapabilityError{Capability: name, State: ProbeStateUnsupported}
+		var identityErr *hostingidentity.Error
+		if errors.As(err, &identityErr) {
+			return err
 		}
-		// A failed request says nothing about what the forge supports. Keep
-		// its cause and permit the next operation to probe again.
 		return fmt.Errorf("probe Forgejo capability %s: %w", name, err)
 	}
-	forgejo.capabilityPaths = decodeForgejoOpenAPIPaths(body)
-	if forgejo.capabilityPaths == nil {
+	if !ok {
 		return &UnsupportedCapabilityError{Capability: name, State: ProbeStateUnknown}
 	}
+
+	forgejo.capabilityMu.Lock()
+	if entry.unsupported {
+		forgejo.capabilityState = ProbeStateUnsupported
+		forgejo.capabilityMu.Unlock()
+		return &UnsupportedCapabilityError{Capability: name, State: ProbeStateUnsupported}
+	}
+	forgejo.capabilityPaths = entry.paths
 	forgejo.capabilityState = ProbeStateSupported
 	state := forgejoOpenAPISupport(forgejo.capabilityPaths, method, path)
+	forgejo.capabilityMu.Unlock()
 	if state != ProbeStateSupported {
 		return &UnsupportedCapabilityError{Capability: name, State: state}
 	}
@@ -1040,7 +1103,14 @@ func (forgejo *ForgejoClient) do(ctx context.Context, method string, path string
 
 func (forgejo *ForgejoClient) doRaw(ctx context.Context, method string, path string, query url.Values, payload any) (rawResponse, error) {
 	if forgejo.tea != nil {
-		return forgejo.tea.doRaw(ctx, method, path, query, payload)
+		response, err := forgejo.tea.doRaw(ctx, method, path, query, payload)
+		if err != nil {
+			var httpErr *ForgejoHTTPError
+			if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusUnauthorized || (httpErr.StatusCode == http.StatusForbidden && !forgejoReactionAlreadyPresent(httpErr))) {
+				defaultForgejoIdentityPool.invalidate(forgejo.userCacheKey())
+			}
+		}
+		return response, err
 	}
 	apiURL, err := forgejo.apiURL(path)
 	if err != nil {
@@ -1101,6 +1171,8 @@ func (forgejo *ForgejoClient) doRaw(ctx context.Context, method string, path str
 				forgejo.session.Invalidate(token)
 			}
 			httpErr.Message = fmt.Sprintf("hosting identity %q: hosting server rejected the request", forgejo.session.Name())
+		} else if response.StatusCode == http.StatusUnauthorized || (response.StatusCode == http.StatusForbidden && !forgejoReactionAlreadyPresent(httpErr)) {
+			defaultForgejoIdentityPool.invalidate(forgejo.userCacheKey())
 		}
 		return rawResponse{}, httpErr
 	}

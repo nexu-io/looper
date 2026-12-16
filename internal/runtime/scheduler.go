@@ -136,6 +136,7 @@ type defaultSchedulerTickInput struct {
 	// ActiveExecutions reopens sticky pair spawn gates when a scope Stop drain
 	// loses to a concurrent Continue.
 	ActiveExecutions *ActiveExecutionRegistry
+	ForgejoPollCache *forgejoPollCache
 }
 
 type defaultSchedulerHandlers struct {
@@ -257,9 +258,10 @@ func (g coordinatorNetworkGateway) api() (*networkclient.Client, error) {
 }
 
 type plannerGitHubAdapter struct {
-	gateway *githubinfra.Gateway
-	stamper disclosure.Stamper
-	config  *config.Config
+	gateway          *githubinfra.Gateway
+	stamper          disclosure.Stamper
+	config           *config.Config
+	forgejoPollCache *forgejoPollCache
 }
 
 // providerTrustedEnv collects configured provider tokenEnv values from the
@@ -731,13 +733,7 @@ func forgeLabelNames(labels []forge.Label) []string {
 
 func forgeReviewContext(ctx context.Context, client *forge.ForgejoClient, pr forge.PullRequest, compatibilityFallback bool, includeComments bool) ([]string, []networkpolicy.GitHubUser, []map[string]any, string, error) {
 	requested := pr.Reviewers
-	var reviews []forge.PullRequestReview
-	var err error
-	if includeComments {
-		reviews, err = client.ListPullRequestReviews(ctx, pr.Number)
-	} else {
-		reviews, err = client.ListPullRequestReviewSummaries(ctx, pr.Number)
-	}
+	reviews, err := forgejoListPullRequestReviews(ctx, client, pr, includeComments)
 	if err != nil {
 		var capabilityErr *forge.UnsupportedCapabilityError
 		if !compatibilityFallback || !errors.As(err, &capabilityErr) {
@@ -1055,7 +1051,7 @@ func (a plannerGitHubAdapter) ListOpenPullRequests(ctx context.Context, input pl
 		if err != nil {
 			return nil, err
 		}
-		pullRequests, err := client.ListOpenPullRequests(ctx, forge.ListPullRequestsInput{Limit: input.Limit})
+		pullRequests, err := forgejoListOpenPullRequests(ctx, client, forge.ListPullRequestsInput{Limit: input.Limit})
 		if err != nil {
 			return nil, err
 		}
@@ -1084,7 +1080,7 @@ func (a plannerGitHubAdapter) ViewPullRequest(ctx context.Context, input planner
 		if err != nil {
 			return planner.PullRequestDetail{}, err
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		if err != nil {
 			return planner.PullRequestDetail{}, err
 		}
@@ -1129,6 +1125,9 @@ func (a plannerGitHubAdapter) UpdatePullRequestBody(ctx context.Context, input p
 			return err
 		}
 		_, err = client.UpdatePullRequest(ctx, forge.UpdatePullRequestInput{Number: input.PRNumber, Body: &body})
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -1143,6 +1142,9 @@ func (a plannerGitHubAdapter) AddPullRequestLabels(ctx context.Context, input pl
 			return err
 		}
 		_, err = client.AddIssueLabels(ctx, input.PRNumber, input.Labels)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -1156,7 +1158,11 @@ func (a plannerGitHubAdapter) AddPullRequestReviewers(ctx context.Context, input
 		if err != nil {
 			return err
 		}
-		return addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		err = addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
+		return err
 	}
 	if a.gateway == nil {
 		return fmt.Errorf("github gateway is not configured")
@@ -1223,9 +1229,10 @@ func (a plannerAgentExecutionAdapter) Wait(ctx context.Context) (planner.AgentRe
 }
 
 type reviewerGitHubAdapter struct {
-	gateway *githubinfra.Gateway
-	stamper disclosure.Stamper
-	config  *config.Config
+	gateway          *githubinfra.Gateway
+	stamper          disclosure.Stamper
+	config           *config.Config
+	forgejoPollCache *forgejoPollCache
 }
 
 func (a reviewerGitHubAdapter) forgejo(ctx context.Context, repo string, cwd ...string) (*forge.ForgejoClient, bool, error) {
@@ -1242,7 +1249,7 @@ func (a reviewerGitHubAdapter) ListOpenPullRequests(ctx context.Context, input r
 		if len(labels) == 0 && strings.TrimSpace(input.Label) != "" {
 			labels = []string{strings.TrimSpace(input.Label)}
 		}
-		pullRequests, err := client.ListOpenPullRequests(ctx, forge.ListPullRequestsInput{Labels: labels, Limit: input.Limit})
+		pullRequests, err := forgejoListOpenPullRequests(ctx, client, forge.ListPullRequestsInput{Labels: labels, Limit: input.Limit})
 		if err != nil {
 			return nil, err
 		}
@@ -1278,7 +1285,7 @@ func (a reviewerGitHubAdapter) ListReviewRequestedPullRequests(ctx context.Conte
 		if err != nil {
 			return nil, err
 		}
-		pullRequests, err := client.ListReviewRequestedPullRequests(ctx, input.Reviewer, input.Limit)
+		pullRequests, err := forgejoListReviewRequestedPullRequests(ctx, client, input.Reviewer, input.Limit)
 		if err != nil {
 			return nil, err
 		}
@@ -1340,11 +1347,11 @@ func (a reviewerGitHubAdapter) ViewPullRequest(ctx context.Context, input review
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
-		comments, err := client.ListIssueComments(ctx, input.PRNumber)
+		comments, err := forgejoListIssueComments(ctx, client, pr)
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
@@ -1352,7 +1359,7 @@ func (a reviewerGitHubAdapter) ViewPullRequest(ctx context.Context, input review
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
-		checks, err := client.ListCommitChecks(ctx, pr.Head.SHA)
+		checks, err := forgejoListCommitChecks(ctx, client, pr)
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
@@ -1430,7 +1437,7 @@ func (a reviewerGitHubAdapter) GetPullRequestHeadSHA(ctx context.Context, input 
 		if err != nil {
 			return "", err
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		return pr.Head.SHA, err
 	}
 	if a.gateway == nil {
@@ -1725,6 +1732,7 @@ func (a reviewerGitHubAdapter) CreateIssueComment(ctx context.Context, input rev
 		if err != nil {
 			return reviewer.IssueCommentResult{}, err
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.IssueNumber)
 		return reviewer.IssueCommentResult{ID: comment.ID, URL: comment.HTMLURL}, nil
 	}
 	if a.gateway == nil {
@@ -1742,7 +1750,16 @@ func (a reviewerGitHubAdapter) ListIssueComments(ctx context.Context, input revi
 		if err != nil {
 			return nil, err
 		}
-		comments, err := client.ListIssueComments(ctx, input.PRNumber)
+		var comments []forge.Comment
+		if snapshot := forgejoTickSnapshotFromContext(ctx); snapshot != nil {
+			if pr, found := snapshot.lookupPullRequest(ctx, client, input.PRNumber); found {
+				comments, err = forgejoListIssueComments(ctx, client, pr)
+			} else {
+				comments, err = forgejoListIssueComments(ctx, client, forge.PullRequest{Number: input.PRNumber})
+			}
+		} else {
+			comments, err = client.ListIssueComments(ctx, input.PRNumber)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1773,6 +1790,9 @@ func (a reviewerGitHubAdapter) UpdateIssueComment(ctx context.Context, input rev
 			return err
 		}
 		_, err = client.UpdateIssueComment(ctx, forge.UpdateCommentInput{CommentID: input.CommentID, Body: body})
+		if err == nil {
+			a.forgejoPollCache.InvalidateRepo(input.Repo)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -1793,6 +1813,9 @@ func (a reviewerGitHubAdapter) SubmitReview(ctx context.Context, input githubinf
 		}
 		body := stamper.Markdown(input.Body, "reviewer", disclosure.ChannelReviewComment)
 		_, err = client.CreatePullRequestReview(ctx, forge.CreatePullRequestReviewInput{Number: input.PRNumber, Body: body, Event: input.Event, CommitID: input.CommitID, Comments: comments})
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -1847,6 +1870,9 @@ func (a reviewerGitHubAdapter) AddPullRequestLabels(ctx context.Context, input r
 			return err
 		}
 		_, err = client.AddIssueLabels(ctx, input.PRNumber, input.Labels)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	return a.gateway.AddPullRequestLabels(ctx, githubinfra.PullRequestLabelsInput{Repo: input.Repo, PRNumber: input.PRNumber, Labels: input.Labels, CWD: input.CWD})
@@ -1862,6 +1888,7 @@ func (a reviewerGitHubAdapter) RemovePullRequestLabels(ctx context.Context, inpu
 				return err
 			}
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
 		return nil
 	}
 	if a.gateway == nil {
@@ -2229,9 +2256,10 @@ func (a *reviewerAgentExecutionAdapter) Kill(reason string) error {
 }
 
 type fixerGitHubAdapter struct {
-	gateway *githubinfra.Gateway
-	stamper disclosure.Stamper
-	config  *config.Config
+	gateway          *githubinfra.Gateway
+	stamper          disclosure.Stamper
+	config           *config.Config
+	forgejoPollCache *forgejoPollCache
 }
 
 func (a fixerGitHubAdapter) forgejo(ctx context.Context, repo string, cwd ...string) (*forge.ForgejoClient, bool, error) {
@@ -2260,7 +2288,7 @@ func (a fixerGitHubAdapter) ListOpenPullRequests(ctx context.Context, input fixe
 			// so a busy repository cannot hide matching PRs behind other results.
 			limit = 0
 		}
-		pullRequests, err := client.ListOpenPullRequests(ctx, forge.ListPullRequestsInput{Limit: limit, Labels: appendLabels(input.Label, input.Labels)})
+		pullRequests, err := forgejoListOpenPullRequests(ctx, client, forge.ListPullRequestsInput{Limit: limit, Labels: appendLabels(input.Label, input.Labels)})
 		if err != nil {
 			return nil, err
 		}
@@ -2323,7 +2351,7 @@ func (a fixerGitHubAdapter) GetPullRequestAuthor(ctx context.Context, input fixe
 		if err != nil {
 			return "", failureclass.WithBoundary(err, failureclass.BoundaryConfig)
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		if err != nil {
 			return "", failureclass.WithBoundary(err, failureclass.BoundaryGitHubAPI)
 		}
@@ -2341,15 +2369,15 @@ func (a fixerGitHubAdapter) ViewPullRequest(ctx context.Context, input fixer.Vie
 		if err != nil {
 			return fixer.PullRequestDetail{}, failureclass.WithBoundary(err, failureclass.BoundaryConfig)
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		if err != nil {
 			return fixer.PullRequestDetail{}, failureclass.WithBoundary(err, failureclass.BoundaryGitHubAPI)
 		}
-		comments, err := client.ListIssueComments(ctx, input.PRNumber)
+		comments, err := forgejoListIssueComments(ctx, client, pr)
 		if err != nil {
 			return fixer.PullRequestDetail{}, failureclass.WithBoundary(err, failureclass.BoundaryGitHubAPI)
 		}
-		checks, err := client.ListCommitChecks(ctx, pr.Head.SHA)
+		checks, err := forgejoListCommitChecks(ctx, client, pr)
 		if err != nil {
 			return fixer.PullRequestDetail{}, failureclass.WithBoundary(err, failureclass.BoundaryGitHubAPI)
 		}
@@ -2531,7 +2559,7 @@ func (a fixerGitHubAdapter) ListNativeReviewComments(ctx context.Context, input 
 		if err != nil {
 			return nil, err
 		}
-		comments, err := client.ListPullRequestReviewComments(ctx, input.PRNumber)
+		comments, err := forgejoListPullRequestReviewComments(ctx, client, input.PRNumber)
 		if err != nil {
 			return nil, err
 		}
@@ -2575,7 +2603,11 @@ func (a fixerGitHubAdapter) ResolveNativeReviewComment(ctx context.Context, inpu
 		if err != nil {
 			return err
 		}
-		return client.ResolvePullRequestReviewComment(ctx, input.PRNumber, input.ProviderCommentID)
+		err = client.ResolvePullRequestReviewComment(ctx, input.PRNumber, input.ProviderCommentID)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
+		return err
 	}
 	return fmt.Errorf("github fixer does not support native review comment resolution")
 }
@@ -2616,6 +2648,7 @@ func (a fixerGitHubAdapter) CreateIssueComment(ctx context.Context, input fixer.
 		if err != nil {
 			return fixer.IssueCommentResult{}, err
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.IssueNumber)
 		return fixer.IssueCommentResult{ID: comment.ID, URL: comment.HTMLURL}, nil
 	}
 	comment, err := a.gateway.CreateIssueComment(ctx, githubinfra.IssueCommentInput{Repo: input.Repo, IssueNumber: input.IssueNumber, Body: body, CWD: input.CWD})
@@ -2632,6 +2665,9 @@ func (a fixerGitHubAdapter) UpdateIssueComment(ctx context.Context, input fixer.
 			return err
 		}
 		_, err = client.UpdateIssueComment(ctx, forge.UpdateCommentInput{CommentID: input.CommentID, Body: body})
+		if err == nil {
+			a.forgejoPollCache.InvalidateRepo(input.Repo)
+		}
 		return err
 	}
 	return a.gateway.UpdateIssueComment(ctx, githubinfra.UpdateIssueCommentInput{Repo: input.Repo, CommentID: input.CommentID, Body: body, CWD: input.CWD})
@@ -2643,6 +2679,9 @@ func (a fixerGitHubAdapter) AddPullRequestLabels(ctx context.Context, input fixe
 			return err
 		}
 		_, err = client.AddIssueLabels(ctx, input.PRNumber, input.Labels)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	return a.gateway.AddPullRequestLabels(ctx, githubinfra.PullRequestLabelsInput{Repo: input.Repo, PRNumber: input.PRNumber, Labels: input.Labels, CWD: input.CWD})
@@ -2658,6 +2697,7 @@ func (a fixerGitHubAdapter) RemovePullRequestLabels(ctx context.Context, input f
 				return err
 			}
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
 		return nil
 	}
 	return a.gateway.RemovePullRequestLabels(ctx, githubinfra.PullRequestLabelsInput{Repo: input.Repo, PRNumber: input.PRNumber, Labels: input.Labels, CWD: input.CWD})
@@ -2668,7 +2708,11 @@ func (a fixerGitHubAdapter) AddPullRequestReviewers(ctx context.Context, input f
 		if err != nil {
 			return err
 		}
-		return addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		err = addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
+		return err
 	}
 	return a.gateway.AddPullRequestReviewers(ctx, githubinfra.PullRequestReviewersInput{Repo: input.Repo, PRNumber: input.PRNumber, Reviewers: input.Reviewers, CWD: input.CWD})
 }
@@ -2678,7 +2722,16 @@ func (a fixerGitHubAdapter) ListPullRequestReviews(ctx context.Context, input fi
 		if err != nil {
 			return nil, err
 		}
-		reviews, err := client.ListPullRequestReviewSummaries(ctx, input.PRNumber)
+		var reviews []forge.PullRequestReview
+		if snapshot := forgejoTickSnapshotFromContext(ctx); snapshot != nil {
+			if pr, found := snapshot.lookupPullRequest(ctx, client, input.PRNumber); found {
+				reviews, err = forgejoListPullRequestReviews(ctx, client, pr, false)
+			} else {
+				reviews, err = forgejoListPullRequestReviews(ctx, client, forge.PullRequest{Number: input.PRNumber}, false)
+			}
+		} else {
+			reviews, err = client.ListPullRequestReviewSummaries(ctx, input.PRNumber)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2704,7 +2757,11 @@ func (a fixerGitHubAdapter) DismissReview(ctx context.Context, input fixer.Dismi
 		if err != nil {
 			return err
 		}
-		return client.DismissPullRequestReview(ctx, input.PRNumber, input.ReviewID, input.Message)
+		err = client.DismissPullRequestReview(ctx, input.PRNumber, input.ReviewID, input.Message)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
+		return err
 	}
 	return a.gateway.DismissReview(ctx, githubinfra.DismissReviewInput{Repo: input.Repo, PRNumber: input.PRNumber, ReviewID: input.ReviewID, Message: input.Message, CWD: input.CWD})
 }
@@ -2797,9 +2854,10 @@ func (a fixerAgentExecutionAdapter) Wait(ctx context.Context) (fixer.AgentResult
 }
 
 type workerGitHubAdapter struct {
-	gateway *githubinfra.Gateway
-	stamper disclosure.Stamper
-	config  *config.Config
+	gateway          *githubinfra.Gateway
+	stamper          disclosure.Stamper
+	config           *config.Config
+	forgejoPollCache *forgejoPollCache
 }
 
 func (a workerGitHubAdapter) forgejo(ctx context.Context, repo string, cwd ...string) (*forge.ForgejoClient, bool, error) {
@@ -2820,7 +2878,7 @@ func (a workerGitHubAdapter) ListOpenPullRequests(ctx context.Context, input wor
 		if err != nil {
 			return nil, err
 		}
-		pullRequests, err := client.ListOpenPullRequests(ctx, forge.ListPullRequestsInput{Limit: input.Limit})
+		pullRequests, err := forgejoListOpenPullRequests(ctx, client, forge.ListPullRequestsInput{Limit: input.Limit})
 		if err != nil {
 			return nil, err
 		}
@@ -2932,7 +2990,7 @@ func (a workerGitHubAdapter) ViewPullRequest(ctx context.Context, input worker.V
 		if err != nil {
 			return worker.PullRequestDetail{}, err
 		}
-		pr, err := client.ViewPullRequest(ctx, input.PRNumber)
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
 		if err != nil {
 			return worker.PullRequestDetail{}, err
 		}
@@ -3001,6 +3059,7 @@ func (a workerGitHubAdapter) CreateIssueComment(ctx context.Context, input worke
 		if err != nil {
 			return worker.IssueCommentResult{}, err
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.IssueNumber)
 		return worker.IssueCommentResult{ID: comment.ID, URL: comment.HTMLURL}, nil
 	}
 	if a.gateway == nil {
@@ -3031,6 +3090,9 @@ func (a workerGitHubAdapter) UpdateIssueComment(ctx context.Context, input worke
 			return err
 		}
 		_, err = client.UpdateIssueComment(ctx, forge.UpdateCommentInput{CommentID: input.CommentID, Body: body})
+		if err == nil {
+			a.forgejoPollCache.InvalidateRepo(input.Repo)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -3067,6 +3129,9 @@ func (a workerGitHubAdapter) AddPullRequestLabels(ctx context.Context, input wor
 			return err
 		}
 		_, err := client.AddIssueLabels(ctx, input.PRNumber, input.Labels)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -3126,6 +3191,9 @@ func (a workerGitHubAdapter) UpdatePullRequestBody(ctx context.Context, input wo
 			return err
 		}
 		_, err = client.UpdatePullRequest(ctx, forge.UpdatePullRequestInput{Number: input.PRNumber, Body: &body})
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -3140,6 +3208,9 @@ func (a workerGitHubAdapter) UpdatePullRequestTitle(ctx context.Context, input w
 			return err
 		}
 		_, err = client.UpdatePullRequest(ctx, forge.UpdatePullRequestInput{Number: input.PRNumber, Title: &input.Title})
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
 		return err
 	}
 	if a.gateway == nil {
@@ -3158,6 +3229,7 @@ func (a workerGitHubAdapter) RemovePullRequestLabels(ctx context.Context, input 
 				return err
 			}
 		}
+		a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
 		return nil
 	}
 	if a.gateway == nil {
@@ -3171,7 +3243,11 @@ func (a workerGitHubAdapter) AddPullRequestReviewers(ctx context.Context, input 
 		if err != nil {
 			return err
 		}
-		return addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		err = addForgejoPullRequestReviewers(ctx, client, a.config, input.Repo, input.PRNumber, input.Reviewers, input.CWD)
+		if err == nil {
+			a.forgejoPollCache.InvalidatePR(input.Repo, input.PRNumber)
+		}
+		return err
 	}
 	if a.gateway == nil {
 		return fmt.Errorf("github gateway is not configured")
@@ -3290,12 +3366,13 @@ func buildCatalogSchedulerHandlers(source projects.ConfigSource, claimBoundary *
 	notificationGateways := newSchedulerNotificationGatewayFactory()
 	coordinatorState := coordinatorrole.NewRuntimeState()
 	followUpSweeps := reviewer.NewFollowUpSweepState()
+	forgejoPollCache := newForgejoPollCache(now)
 	// Trusted review proxies are minted per reviewer agent run (bound to that
 	// run's PR). Catalog snapshots reuse claim serialization and notification
 	// transport continuity while retaining config-specific policy.
 	buildSnapshot := func() defaultSchedulerHandlers {
 		cfg := source.Snapshot()
-		return buildDefaultSchedulerHandlersWithOptions(cfg, configPath, logger, coordinator, repos, gitGateway, githubGateway, activeExecutions, asyncRunner, requestWake, now, reconcileStaleRuns, false, claimMu, nil, notificationGateways, coordinatorState, followUpSweeps)
+		return buildDefaultSchedulerHandlersWithPollCache(cfg, configPath, logger, coordinator, repos, gitGateway, githubGateway, activeExecutions, asyncRunner, requestWake, now, reconcileStaleRuns, false, claimMu, nil, notificationGateways, coordinatorState, followUpSweeps, forgejoPollCache)
 	}
 	handlers := defaultSchedulerHandlers{
 		snapshot:             buildSnapshot,
@@ -3397,8 +3474,15 @@ func buildDefaultSchedulerHandlers(cfg config.Config, logger bootstrap.Logger, c
 }
 
 func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath string, logger bootstrap.Logger, coordinator *storage.SQLiteCoordinator, repos *storage.Repositories, gitGateway *gitinfra.Gateway, githubGateway *githubinfra.Gateway, activeExecutions *ActiveExecutionRegistry, asyncRunner func() schedulerAsyncRunner, requestWake func(), now func() time.Time, reconcileStaleRuns func(context.Context) (StaleRunReconcileSummary, error), includeWebhook bool, claimMu *sync.Mutex, configSource projects.ConfigSource, notificationGateways *schedulerNotificationGatewayFactory, coordinatorState *coordinatorrole.RuntimeState, followUpSweeps *reviewer.FollowUpSweepState) defaultSchedulerHandlers {
+	return buildDefaultSchedulerHandlersWithPollCache(cfg, configPath, logger, coordinator, repos, gitGateway, githubGateway, activeExecutions, asyncRunner, requestWake, now, reconcileStaleRuns, includeWebhook, claimMu, configSource, notificationGateways, coordinatorState, followUpSweeps, newForgejoPollCache(now))
+}
+
+func buildDefaultSchedulerHandlersWithPollCache(cfg config.Config, configPath string, logger bootstrap.Logger, coordinator *storage.SQLiteCoordinator, repos *storage.Repositories, gitGateway *gitinfra.Gateway, githubGateway *githubinfra.Gateway, activeExecutions *ActiveExecutionRegistry, asyncRunner func() schedulerAsyncRunner, requestWake func(), now func() time.Time, reconcileStaleRuns func(context.Context) (StaleRunReconcileSummary, error), includeWebhook bool, claimMu *sync.Mutex, configSource projects.ConfigSource, notificationGateways *schedulerNotificationGatewayFactory, coordinatorState *coordinatorrole.RuntimeState, followUpSweeps *reviewer.FollowUpSweepState, pollCache *forgejoPollCache) defaultSchedulerHandlers {
 	if now == nil {
 		now = time.Now
+	}
+	if pollCache == nil {
+		pollCache = newForgejoPollCache(now)
 	}
 	if repos == nil || coordinator == nil {
 		fail := func(context.Context, Services) error {
@@ -3612,7 +3696,7 @@ func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath stri
 		plannerRunner = planner.New(planner.Options{
 			DB:                 coordinator.DB(),
 			Repos:              repos,
-			GitHub:             plannerGitHubAdapter{gateway: githubGateway, stamper: plannerStamper, config: &cfg},
+			GitHub:             plannerGitHubAdapter{gateway: githubGateway, stamper: plannerStamper, config: &cfg, forgejoPollCache: pollCache},
 			Git:                plannerGitAdapter{gateway: gitGateway, stamper: plannerStamper},
 			AgentExecutor:      plannerAgentExecutorAdapter{executor: plannerExecutor},
 			Logger:             logger,
@@ -3700,7 +3784,7 @@ func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath stri
 		reviewerRunner = reviewer.New(reviewer.Options{
 			DB:     coordinator.DB(),
 			Repos:  repos,
-			GitHub: reviewerGitHubAdapter{gateway: githubGateway, stamper: reviewerStamper, config: &cfg},
+			GitHub: reviewerGitHubAdapter{gateway: githubGateway, stamper: reviewerStamper, config: &cfg, forgejoPollCache: pollCache},
 			Git:    reviewerGitAdapter{gateway: gitGateway, localDiff: githubinfra.New(githubinfra.Options{GitPath: derefString(cfg.Tools.GitPath)})},
 			AgentExecutor: reviewerAgentExecutorAdapter{
 				executor:    reviewerExecutor,
@@ -3766,7 +3850,7 @@ func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath stri
 		fixerRunner = fixer.New(fixer.Options{
 			DB:                 coordinator.DB(),
 			Repos:              repos,
-			GitHub:             fixerGitHubAdapter{gateway: githubGateway, stamper: fixerStamper, config: &cfg},
+			GitHub:             fixerGitHubAdapter{gateway: githubGateway, stamper: fixerStamper, config: &cfg, forgejoPollCache: pollCache},
 			Git:                fixerGitAdapter{gateway: gitGateway, stamper: fixerStamper},
 			AgentExecutor:      fixerAgentExecutorAdapter{executor: fixerExecutor},
 			Logger:             logger,
@@ -3830,7 +3914,7 @@ func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath stri
 		workerRunner = worker.New(worker.Options{
 			DB:     coordinator.DB(),
 			Repos:  repos,
-			GitHub: workerGitHubAdapter{gateway: githubGateway, stamper: workerStamper, config: &cfg},
+			GitHub: workerGitHubAdapter{gateway: githubGateway, stamper: workerStamper, config: &cfg, forgejoPollCache: pollCache},
 			GitHubCLIAutoPROpeningAvailable: func(ctx context.Context, repo, cwd string) bool {
 				return githubCLIAutoPROpeningAvailable(ctx, cfg, githubGateway, logger, repo, cwd)
 			},
@@ -3921,6 +4005,7 @@ func buildDefaultSchedulerHandlersWithOptions(cfg config.Config, configPath stri
 				return drainReviewFixPairExecutions(ctx, services.Repositories, loop, services.ActiveExecutions)
 			},
 			ActiveExecutions: services.ActiveExecutions,
+			ForgejoPollCache: pollCache,
 		}
 	}
 
@@ -4112,8 +4197,11 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 			repo = strings.TrimSpace(binding.Repo)
 		}
 		var snapshot *githubinfra.DiscoverySnapshot
+		discoveryCtx := ctx
 		if providerKind == config.ProviderKindGitHub {
 			snapshot = projectSnapshot(project.ID)
+		} else if providerKind == config.ProviderKindForgejo {
+			discoveryCtx = withForgejoTickSnapshot(ctx, newForgejoTickSnapshot(input.ForgejoPollCache, now))
 		}
 		if repo == "" {
 			if input.Logger != nil {
@@ -4126,7 +4214,7 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 				break
 			}
 			appendErr(runSchedulerLane(input, "planner discovery", project.ID, repo, func() error {
-				result, err := input.Planner.DiscoverIssues(ctx, planner.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
+				result, err := input.Planner.DiscoverIssues(discoveryCtx, planner.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
 				trackRunnableDiscovery(result.QueueItems)
 				return wrapSchedulerError("planner discovery", project.ID, repo, err)
 			}))
@@ -4145,7 +4233,7 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 					break
 				}
 				appendErr(runSchedulerLane(input, "coordinator discovery", project.ID, repo, func() error {
-					_, err := input.Coordinator.DiscoverIssues(ctx, coordinatorrole.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
+					_, err := input.Coordinator.DiscoverIssues(discoveryCtx, coordinatorrole.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
 					return wrapSchedulerError("coordinator discovery", project.ID, repo, err)
 				}))
 				claimedCount, availableSlots, err = executeClaimPhase(ctx, "post_coordinator_discovery", input, discoveredRunnableIDs, true)
@@ -4157,7 +4245,7 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 				break
 			}
 			appendErr(runSchedulerLane(input, "reviewer discovery", project.ID, repo, func() error {
-				result, err := input.Reviewer.DiscoverPullRequests(ctx, reviewer.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
+				result, err := input.Reviewer.DiscoverPullRequests(discoveryCtx, reviewer.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
 				trackRunnableDiscovery(result.QueueItems)
 				return wrapSchedulerError("reviewer discovery", project.ID, repo, err)
 			}))
@@ -4176,7 +4264,7 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 					break
 				}
 				appendErr(runSchedulerLane(input, "fixer discovery", project.ID, repo, func() error {
-					result, err := input.Fixer.DiscoverPullRequests(ctx, fixer.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
+					result, err := input.Fixer.DiscoverPullRequests(discoveryCtx, fixer.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
 					trackRunnableDiscovery(result.QueueItems)
 					return wrapSchedulerError("fixer discovery", project.ID, repo, err)
 				}))
@@ -4191,7 +4279,7 @@ func runDefaultSchedulerTick(ctx context.Context, input defaultSchedulerTickInpu
 				break
 			}
 			appendErr(runSchedulerLane(input, "worker issue discovery", project.ID, repo, func() error {
-				result, err := discoverer.DiscoverIssues(ctx, worker.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
+				result, err := discoverer.DiscoverIssues(discoveryCtx, worker.DiscoveryInput{ProjectID: project.ID, Repo: repo, Snapshot: snapshot})
 				trackRunnableDiscovery(result.QueueItems)
 				return wrapSchedulerError("worker issue discovery", project.ID, repo, err)
 			}))
