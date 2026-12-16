@@ -35,6 +35,13 @@ func discoverWebhookProject(ctx context.Context, input defaultSchedulerTickInput
 	if !found || !resolved || identity.Key() != request.RepositoryKey || config.ProjectWebhookMode(*input.Config, project) != config.WebhookModeTunnel {
 		return nil
 	}
+	if input.ForgejoPollCache != nil && identity.Kind == config.ProviderKindForgejo {
+		if request.ObjectType == "pull_request" && request.Number > 0 {
+			input.ForgejoPollCache.InvalidatePR(repo, request.Number)
+		} else {
+			input.ForgejoPollCache.InvalidateRepo(repo)
+		}
+	}
 	roles := config.ProjectRoleConfigs(*input.Config, projectID)
 	var errs []error
 	for _, lane := range request.Lanes {
