@@ -2153,8 +2153,22 @@ func resolvePiArgs(cfg ExecutorConfig, args []string, prompt string) []string {
 	return resolved
 }
 
+// ompSessionFlags are omp's explicit session selectors and persistence flags.
+// omp rejects --no-session alongside session selection (--continue, --resume,
+// --fork, --from-*), so configured args own the session mode when any is set.
+var ompSessionFlags = []string{
+	"--no-session",
+	"-c", "--continue",
+	"-r", "--resume", "--session", "--restore",
+	"--fork",
+	"--from-claude", "--from-codex", "--from-agy",
+	"--session-dir", "--session-id",
+}
+
 // resolveOmpArgs builds argv for Oh My Pi / omp (https://omp.sh).
-// Print mode matches pi (-p/--print boolean + positional prompt). Fresh-run only.
+// Print mode matches pi (-p/--print boolean + positional prompt). Fresh-run only:
+// omp persists print-mode sessions by default and honors autoResume, so Looper
+// passes --no-session unless the operator configured an explicit session flag.
 func resolveOmpArgs(cfg ExecutorConfig, args []string, workingDirectory string, prompt string) []string {
 	resolved := prependModelFlag(args, cfg.Model, "--model", []string{"--model"})
 	if !hasAnyFlag(resolved, []string{"-p", "--print"}) {
@@ -2165,6 +2179,9 @@ func resolveOmpArgs(cfg ExecutorConfig, args []string, workingDirectory string, 
 	}
 	if !hasAnyFlag(resolved, []string{"--auto-approve", "--approval-mode"}) {
 		resolved = append(resolved, "--auto-approve")
+	}
+	if !hasAnyFlag(resolved, ompSessionFlags) {
+		resolved = append(resolved, "--no-session")
 	}
 	return resolved
 }

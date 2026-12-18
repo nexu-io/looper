@@ -458,9 +458,9 @@ vendor = "omp"
 
 Authenticate via omp's own login/config. Prefer vendor authentication over storing secrets in Looper configuration.
 
-For fresh unattended runs, Looper supplies `-p` with the generated task prompt, `--cwd <worktree>` when the workdir is non-empty, and `--auto-approve`. Configured arguments override defaults: if `-p`/`--print` is already present, Looper does not append its prompt; if `--cwd` is present, Looper does not add workdir; if `--auto-approve` or `--approval-mode` (including `--approval-mode=...`) is present, Looper does not add `--auto-approve`.
+For fresh unattended runs, Looper supplies `-p` with the generated task prompt, `--cwd <worktree>` when the workdir is non-empty, `--auto-approve`, and `--no-session`. Configured arguments override defaults: if `-p`/`--print` is already present, Looper does not append its prompt; if `--cwd` is present, Looper does not add workdir; if `--auto-approve` or `--approval-mode` (including `--approval-mode=...`) is present, Looper does not add `--auto-approve`; if any explicit session flag (`--no-session`, `-c`/`--continue`, `-r`/`--resume`/`--session`/`--restore`, `--fork`, `--from-claude`/`--from-codex`/`--from-agy`, `--session-dir`, or `--session-id`) is present, Looper does not add `--no-session`.
 
-Oh My Pi support is fresh-run only. Daemon native resume and interactive takeover through `looper resume` are unsupported. A retry uses a fresh checkpoint prompt.
+Oh My Pi support is fresh-run only. Daemon native resume and interactive takeover through `looper resume` are unsupported. A retry uses a fresh checkpoint prompt. By default each run is ephemeral: omp does not persist session transcripts and cannot auto-resume stale history from a reused worktree.
 
 ## Antigravity CLI (agy)
 

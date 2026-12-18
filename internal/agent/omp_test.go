@@ -28,17 +28,17 @@ func TestResolveOmpArgs(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{"default", nil, []string{"--model", model, "-p", prompt, "--cwd", workdir, "--auto-approve"}},
-		{"configured model", []string{"--model", "custom"}, []string{"--model", "custom", "-p", prompt, "--cwd", workdir, "--auto-approve"}},
-		{"equals model", []string{"--model=custom"}, []string{"--model=custom", "-p", prompt, "--cwd", workdir, "--auto-approve"}},
-		{"short print owns prompt", []string{"-p", "custom"}, []string{"--model", model, "-p", "custom", "--cwd", workdir, "--auto-approve"}},
-		{"long print owns prompt", []string{"--print", "custom"}, []string{"--model", model, "--print", "custom", "--cwd", workdir, "--auto-approve"}},
-		{"print equals owns prompt", []string{"--print=custom"}, []string{"--model", model, "--print=custom", "--cwd", workdir, "--auto-approve"}},
-		{"cwd", []string{"--cwd", "/operator"}, []string{"--model", model, "--cwd", "/operator", "-p", prompt, "--auto-approve"}},
-		{"cwd equals", []string{"--cwd=/operator"}, []string{"--model", model, "--cwd=/operator", "-p", prompt, "--auto-approve"}},
-		{"auto approve", []string{"--auto-approve"}, []string{"--model", model, "--auto-approve", "-p", prompt, "--cwd", workdir}},
-		{"approval mode", []string{"--approval-mode", "ask"}, []string{"--model", model, "--approval-mode", "ask", "-p", prompt, "--cwd", workdir}},
-		{"approval mode equals", []string{"--approval-mode=ask"}, []string{"--model", model, "--approval-mode=ask", "-p", prompt, "--cwd", workdir}},
+		{"default", nil, []string{"--model", model, "-p", prompt, "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"configured model", []string{"--model", "custom"}, []string{"--model", "custom", "-p", prompt, "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"equals model", []string{"--model=custom"}, []string{"--model=custom", "-p", prompt, "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"short print owns prompt", []string{"-p", "custom"}, []string{"--model", model, "-p", "custom", "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"long print owns prompt", []string{"--print", "custom"}, []string{"--model", model, "--print", "custom", "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"print equals owns prompt", []string{"--print=custom"}, []string{"--model", model, "--print=custom", "--cwd", workdir, "--auto-approve", "--no-session"}},
+		{"cwd", []string{"--cwd", "/operator"}, []string{"--model", model, "--cwd", "/operator", "-p", prompt, "--auto-approve", "--no-session"}},
+		{"cwd equals", []string{"--cwd=/operator"}, []string{"--model", model, "--cwd=/operator", "-p", prompt, "--auto-approve", "--no-session"}},
+		{"auto approve", []string{"--auto-approve"}, []string{"--model", model, "--auto-approve", "-p", prompt, "--cwd", workdir, "--no-session"}},
+		{"approval mode", []string{"--approval-mode", "ask"}, []string{"--model", model, "--approval-mode", "ask", "-p", prompt, "--cwd", workdir, "--no-session"}},
+		{"approval mode equals", []string{"--approval-mode=ask"}, []string{"--model", model, "--approval-mode=ask", "-p", prompt, "--cwd", workdir, "--no-session"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -51,6 +51,27 @@ func TestResolveOmpArgs(t *testing.T) {
 			}
 			if !reflect.DeepEqual(tt.args, original) {
 				t.Fatalf("configured args mutated: got %#v, want %#v", tt.args, original)
+			}
+		})
+	}
+}
+
+func TestResolveOmpArgsHonorsExplicitSessionFlags(t *testing.T) {
+	workdir := "/tmp/looper-worktree"
+	prompt := "generated prompt"
+	for _, flag := range []string{
+		"--no-session",
+		"-c", "--continue",
+		"-r", "--resume", "--session", "--restore",
+		"--fork",
+		"--from-claude", "--from-codex", "--from-agy",
+		"--session-dir", "--session-id",
+	} {
+		t.Run(flag, func(t *testing.T) {
+			_, got := ResolveSpawn(ExecutorConfig{Vendor: config.AgentVendorOmp, Params: map[string]any{"args": []string{flag}}}, workdir, prompt)
+			want := []string{flag, "-p", prompt, "--cwd", workdir, "--auto-approve"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("ResolveSpawn() = %#v, want %#v", got, want)
 			}
 		})
 	}
@@ -84,7 +105,7 @@ func TestOmpExecutionContractAndUnsupportedResume(t *testing.T) {
 		t.Fatalf("read observed args: %v", err)
 	}
 	got := strings.Split(strings.TrimSpace(string(observed)), "\n")
-	want := []string{"-p", "fresh prompt", "--cwd", workdir, "--auto-approve", "env:" + workdir, "dir:" + workdir}
+	want := []string{"-p", "fresh prompt", "--cwd", workdir, "--auto-approve", "--no-session", "env:" + workdir, "dir:" + workdir}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("observed = %#v, want %#v", got, want)
 	}
