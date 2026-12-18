@@ -83,6 +83,11 @@ var inheritedAgentEnvKeys = []string{
 	"CODEX_HOME",
 	"CLAUDE_CONFIG_DIR",
 	"OPENCODE_CONFIG_DIR",
+	// Oh My Pi (omp) profile and agent/session directory selectors (not secrets).
+	"OMP_PROFILE",
+	"PI_PROFILE",
+	"PI_CODING_AGENT_DIR",
+	"PI_CODING_AGENT_SESSION_DIR",
 	// Config path selector for trusted wrappers (looper review submit, etc.)
 	// that load via LOOPER_CONFIG when --config is not passed.
 	"LOOPER_CONFIG",
