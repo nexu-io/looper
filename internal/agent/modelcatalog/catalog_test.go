@@ -1208,6 +1208,42 @@ func TestListPassesAgentEnvToRunner(t *testing.T) {
 	}
 }
 
+func TestListOmpProbeInheritsProfileAndAgentDirEnv(t *testing.T) {
+	t.Setenv("OMP_PROFILE", "work")
+	t.Setenv("PI_PROFILE", "legacy")
+	t.Setenv("PI_CODING_AGENT_DIR", "/custom/omp/agent")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "/custom/omp/sessions")
+
+	var sawName string
+	var sawEnv []string
+	svc := NewService(Options{
+		Runner: runnerFunc(func(_ context.Context, env []string, name string, _ ...string) ([]byte, error) {
+			sawName = name
+			sawEnv = append([]string(nil), env...)
+			return []byte(`{"models":[]}`), nil
+		}),
+		LookPath: func(s string) (string, error) { return "/usr/local/bin/" + s, nil },
+		Now:      func() time.Time { return time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC) },
+	})
+	if _, err := svc.List(context.Background(), ListOptions{Vendor: config.AgentVendorOmp}); err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if sawName != "/usr/local/bin/omp" {
+		t.Fatalf("probe binary = %q, want /usr/local/bin/omp", sawName)
+	}
+	envMap := envSliceToMap(sawEnv)
+	for key, want := range map[string]string{
+		"OMP_PROFILE":                 "work",
+		"PI_PROFILE":                  "legacy",
+		"PI_CODING_AGENT_DIR":         "/custom/omp/agent",
+		"PI_CODING_AGENT_SESSION_DIR": "/custom/omp/sessions",
+	} {
+		if got := envMap[key]; got != want {
+			t.Fatalf("probe %s = %q, want inherited %q", key, got, want)
+		}
+	}
+}
+
 func TestDefaultRunnerUsesSanitizedEnvNotAmbient(t *testing.T) {
 	if testing.Short() {
 		t.Skip("subprocess env sanitization test")

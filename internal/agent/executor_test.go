@@ -179,6 +179,11 @@ func TestBuildCommandEnvAllowsOnlySafeInheritedValuesAndExplicitOverrides(t *tes
 	t.Setenv("LANG", "en_US.UTF-8")
 	t.Setenv("LC_ALL", "C.UTF-8")
 	t.Setenv("LOOPER_CONFIG", "/custom/looper/config.toml")
+	t.Setenv("OMP_PROFILE", "work")
+	t.Setenv("PI_PROFILE", "legacy")
+	t.Setenv("PI_CODING_AGENT_DIR", "/custom/omp/agent")
+	t.Setenv("PI_CODING_AGENT_SESSION_DIR", "/custom/omp/sessions")
+	t.Setenv("PI_PACKAGE_DIR", "/custom/omp/package")
 	t.Setenv("UNRELATED_API_KEY", "must-not-reach-agent")
 	t.Setenv("KEEP_ME", "must-not-reach-agent")
 
@@ -192,7 +197,7 @@ func TestBuildCommandEnvAllowsOnlySafeInheritedValuesAndExplicitOverrides(t *tes
 			t.Fatalf("%s present in sanitized env, want removed", key)
 		}
 	}
-	for _, key := range []string{"KEEP_ME", "UNRELATED_API_KEY"} {
+	for _, key := range []string{"KEEP_ME", "UNRELATED_API_KEY", "PI_PACKAGE_DIR"} {
 		if _, ok := env[key]; ok {
 			t.Fatalf("%s present in agent env, want ambient value excluded", key)
 		}
@@ -208,6 +213,16 @@ func TestBuildCommandEnvAllowsOnlySafeInheritedValuesAndExplicitOverrides(t *tes
 	}
 	if got := env["LOOPER_CONFIG"]; got != "/custom/looper/config.toml" {
 		t.Fatalf("LOOPER_CONFIG = %q, want custom path for review-submit wrappers", got)
+	}
+	for key, want := range map[string]string{
+		"OMP_PROFILE":                 "work",
+		"PI_PROFILE":                  "legacy",
+		"PI_CODING_AGENT_DIR":         "/custom/omp/agent",
+		"PI_CODING_AGENT_SESSION_DIR": "/custom/omp/sessions",
+	} {
+		if got := env[key]; got != want {
+			t.Fatalf("%s = %q, want inherited omp selector %q", key, got, want)
+		}
 	}
 	if got := env["CONFIG_ONLY"]; got != "true" {
 		t.Fatalf("CONFIG_ONLY = %q, want true", got)
