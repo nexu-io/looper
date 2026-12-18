@@ -113,8 +113,8 @@ func TestReviewerForgejoAdapterNativeDiscoveryContextPublishAndRetry(t *testing.
 	publishCalls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/statuses/"):
-			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/commits/") && strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "", "total_count": 0, "statuses": []any{}})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/actions/runs"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}})
 		case r.URL.Path == "/swagger.v1.json":
