@@ -51,7 +51,7 @@ For Pi ([pi.dev](https://pi.dev)), configure `agent.vendor = "pi"`; Looper runs 
 
 ### Oh My Pi (omp)
 
-For Oh My Pi ([omp.sh](https://omp.sh)), configure `agent.vendor = "omp"` (not `oh-my-pi`); Looper runs the `omp` executable. Authenticate with omp's own login/config. Looper defaults to `-p <prompt> --cwd <worktree> --auto-approve`. Configured print, cwd, or approval flags (`--auto-approve` / `--approval-mode`) override those defaults. Oh My Pi has no daemon native resume or interactive `looper resume` takeover.
+For Oh My Pi ([omp.sh](https://omp.sh)), configure `agent.vendor = "omp"` (not `oh-my-pi`); Looper runs the `omp` executable. Authenticate with omp's own login/config. Looper defaults to `-p <prompt> --cwd <worktree> --auto-approve --no-session`. Configured print, cwd, approval (`--auto-approve` / `--approval-mode`), or explicit session flags override those defaults. Oh My Pi has no daemon native resume or interactive `looper resume` takeover; retries use fresh checkpoint prompts and runs are ephemeral unless you override `--no-session`.
 
 ### Antigravity CLI (agy)
 
