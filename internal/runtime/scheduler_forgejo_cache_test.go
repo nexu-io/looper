@@ -66,8 +66,9 @@ func TestForgejoTickSnapshotDeduplicatesOpenPRsAndSkipsSinglePRView(t *testing.T
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"id": 100, "body": "fix this", "path": "main.go", "user": map[string]any{"id": 9, "login": "alice"}},
 			})
-		case r.URL.Path == "/api/v1/repos/acme/looper/statuses/sha-42":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "context": "ci/test", "status": "success"}})
+		case r.URL.Path == "/api/v1/repos/acme/looper/commits/sha-42/status":
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "success", "total_count": 1, "statuses": []map[string]any{{"id": 1, "context": "ci/test", "status": "success"}}})
 		case r.URL.Path == "/api/v1/repos/acme/looper/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}, "total_count": 0})
 		default:
@@ -141,8 +142,8 @@ func TestForgejoTickSnapshotDeduplicatesOpenPRsAndSkipsSinglePRView(t *testing.T
 	if got := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]; got != 1 {
 		t.Errorf("GET /issues/42/comments = %d, want 1", got)
 	}
-	if got := counts["GET /api/v1/repos/acme/looper/statuses/sha-42"]; got != 1 {
-		t.Errorf("GET /statuses/sha-42 = %d, want 1", got)
+	if got := counts["GET /api/v1/repos/acme/looper/commits/sha-42/status"]; got != 1 {
+		t.Errorf("GET /commits/sha-42/status = %d, want 1", got)
 	}
 	if got := counts["GET /api/v1/repos/acme/looper/pulls/42/reviews/10/comments"]; got != 1 {
 		t.Errorf("GET /reviews/10/comments = %d, want 1 (reused by fixer)", got)
@@ -196,8 +197,9 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(revs)
 		case r.URL.Path == "/api/v1/repos/acme/looper/pulls/42/reviews/1/comments" || r.URL.Path == "/api/v1/repos/acme/looper/pulls/42/reviews/2/comments":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 100, "body": "inline", "path": "a.go", "user": map[string]any{"login": "alice"}}})
-		case r.URL.Path == "/api/v1/repos/acme/looper/statuses/sha-1" || r.URL.Path == "/api/v1/repos/acme/looper/statuses/sha-2":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "context": "ci", "status": curCheckStatus}})
+		case r.URL.Path == "/api/v1/repos/acme/looper/commits/sha-1/status" || r.URL.Path == "/api/v1/repos/acme/looper/commits/sha-2/status":
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": curCheckStatus, "total_count": 1, "statuses": []map[string]any{{"id": 1, "context": "ci", "status": curCheckStatus}}})
 		case r.URL.Path == "/api/v1/repos/acme/looper/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}, "total_count": 0})
 		default:
@@ -245,7 +247,7 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 	mu.Lock()
 	snap1Reviews := counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"]
 	snap1Comments := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]
-	snap1Statuses := counts["GET /api/v1/repos/acme/looper/statuses/sha-1"]
+	snap1Statuses := counts["GET /api/v1/repos/acme/looper/commits/sha-1/status"]
 	mu.Unlock()
 
 	// Tick 2 (+30s): nothing changed -> ONLY /pulls is called!
@@ -259,7 +261,7 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 	mu.Lock()
 	if counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"] != snap1Reviews ||
 		counts["GET /api/v1/repos/acme/looper/issues/42/comments"] != snap1Comments ||
-		counts["GET /api/v1/repos/acme/looper/statuses/sha-1"] != snap1Statuses {
+		counts["GET /api/v1/repos/acme/looper/commits/sha-1/status"] != snap1Statuses {
 		t.Fatalf("tick 2 made redundant subresource calls: %#v", counts)
 	}
 	mu.Unlock()
@@ -276,7 +278,7 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 		t.Fatalf("tick 3 after new review = (%d, %d), want (2, 3)", revs3, items3)
 	}
 	mu.Lock()
-	if counts["GET /api/v1/repos/acme/looper/statuses/sha-1"] != snap1Statuses {
+	if counts["GET /api/v1/repos/acme/looper/commits/sha-1/status"] != snap1Statuses {
 		t.Fatalf("tick 3 refetched terminal statuses for unchanged head SHA: %#v", counts)
 	}
 	mu.Unlock()
@@ -289,11 +291,11 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 	mu.Unlock()
 	_, _ = runTick()
 	mu.Lock()
-	if counts["GET /api/v1/repos/acme/looper/statuses/sha-2"] != 1 {
-		t.Fatalf("tick 4 statuses/sha-2 = %d, want 1", counts["GET /api/v1/repos/acme/looper/statuses/sha-2"])
+	if counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"] != 1 {
+		t.Fatalf("tick 4 commits/sha-2/status = %d, want 1", counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"])
 	}
 	beforeTTLComments := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]
-	beforeTTLStatuses := counts["GET /api/v1/repos/acme/looper/statuses/sha-2"]
+	beforeTTLStatuses := counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"]
 	mu.Unlock()
 
 	// Tick 5 (+6m): safety-net TTL expires even though updated_at/head.sha are unchanged.
@@ -306,7 +308,7 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 	if counts["GET /api/v1/repos/acme/looper/issues/42/comments"] <= beforeTTLComments {
 		t.Fatalf("tick 5 did not refresh comments after safety-net TTL")
 	}
-	if counts["GET /api/v1/repos/acme/looper/statuses/sha-2"] <= beforeTTLStatuses {
+	if counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"] <= beforeTTLStatuses {
 		t.Fatalf("tick 5 did not refresh statuses after safety-net TTL")
 	}
 	mu.Unlock()
@@ -358,8 +360,9 @@ func TestForgejoPollCacheGuardrailsPendingCISameSecondWriteInvalidationAndIdenti
 				return
 			}
 			_ = json.NewEncoder(w).Encode([]map[string]any{})
-		case r.URL.Path == "/api/v1/repos/acme/looper/statuses/sha-guard":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "context": "ci", "status": curCheckStatus}})
+		case r.URL.Path == "/api/v1/repos/acme/looper/commits/sha-guard/status":
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": curCheckStatus, "total_count": 1, "statuses": []map[string]any{{"id": 1, "context": "ci", "status": curCheckStatus}}})
 		case r.URL.Path == "/api/v1/repos/acme/looper/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}, "total_count": 0})
 		default:
@@ -398,7 +401,7 @@ func TestForgejoPollCacheGuardrailsPendingCISameSecondWriteInvalidationAndIdenti
 	if got := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]; got != 2 {
 		t.Fatalf("comments count within 2s stability window = %d, want 2", got)
 	}
-	if got := counts["GET /api/v1/repos/acme/looper/statuses/sha-guard"]; got != 2 {
+	if got := counts["GET /api/v1/repos/acme/looper/commits/sha-guard/status"]; got != 2 {
 		t.Fatalf("pending CI statuses count = %d, want 2", got)
 	}
 
@@ -413,7 +416,7 @@ func TestForgejoPollCacheGuardrailsPendingCISameSecondWriteInvalidationAndIdenti
 	if got := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]; got != 3 {
 		t.Fatalf("comments count after stabilize = %d, want 3 (cached on 4th call)", got)
 	}
-	if got := counts["GET /api/v1/repos/acme/looper/statuses/sha-guard"]; got != 3 {
+	if got := counts["GET /api/v1/repos/acme/looper/commits/sha-guard/status"]; got != 3 {
 		t.Fatalf("terminal statuses count = %d, want 3 (cached on 4th call)", got)
 	}
 	mu.Unlock()

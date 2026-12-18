@@ -66,6 +66,8 @@ func TestForgejoConflictAdapterFailuresKeepOperationBoundary(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": 42, "state": "open", "mergeable": false, "head": map[string]any{"sha": strings.Repeat("a", 40)}, "base": map[string]any{"sha": strings.Repeat("b", 40)}})
 		case strings.HasSuffix(r.URL.Path, ".diff"):
 			_, _ = w.Write([]byte("diff --git a/app.go b/app.go\n"))
+		case strings.Contains(r.URL.Path, "/commits/") && strings.HasSuffix(r.URL.Path, "/status"):
+			_, _ = w.Write([]byte(`{"state":"","total_count":0,"statuses":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/actions/runs"):
 			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
 		default:

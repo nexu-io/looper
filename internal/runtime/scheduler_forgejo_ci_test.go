@@ -77,8 +77,9 @@ func testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T
 		case r.URL.Path == "/api/v1/repos/acme/looper/pulls/42/reviews/8/comments":
 			inlineReads++
 			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 101, "body": "Fix discount", "path": "app.go", "diff_hunk": "@@ -1 +1 @@", "updated_at": "2026-09-06T00:00:00Z", "user": map[string]any{"login": "reviewer"}, "resolver": nil}})
-		case strings.HasPrefix(r.URL.Path, "/api/v1/repos/acme/looper/statuses/"):
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "context": "unit", "status": "failure", "description": "price expected 80, got 20", "target_url": "https://ci.test/unit"}})
+		case strings.HasPrefix(r.URL.Path, "/api/v1/repos/acme/looper/commits/") && strings.HasSuffix(r.URL.Path, "/status"):
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "failure", "total_count": 1, "statuses": []map[string]any{{"id": 1, "context": "unit", "status": "failure", "description": "price expected 80, got 20", "target_url": "https://ci.test/unit"}}})
 		case r.URL.Path == "/api/v1/repos/acme/looper/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/acme/looper/pulls/42/requested_reviewers":

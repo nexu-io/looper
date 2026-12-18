@@ -190,8 +190,10 @@ func (f *forgejoWebhookFixture) serve(w http.ResponseWriter, r *http.Request) {
 		encode([]any{map[string]any{"id": 8, "state": "REQUEST_CHANGES", "body": "fix the bug", "commit_id": "head-42", "user": map[string]any{"login": "alice"}}})
 	case path == "/repos/acme/app/pulls/43/reviews/8/comments":
 		encode([]any{map[string]any{"id": 31, "body": "[P1] Handle empty input", "path": "app.go", "new_position": 1, "original_commit_id": "head-42", "commit_id": "head-42", "user": map[string]any{"login": "alice"}, "created_at": "2026-09-14T00:00:00Z", "updated_at": "2026-09-14T00:00:00Z"}})
-	case strings.HasSuffix(path, "/reviews"), strings.HasSuffix(path, "/comments"), strings.Contains(path, "/statuses/"):
+	case strings.HasSuffix(path, "/reviews"), strings.HasSuffix(path, "/comments"):
 		encode([]any{})
+	case strings.Contains(path, "/commits/") && strings.HasSuffix(path, "/status"):
+		encode(map[string]any{"state": "", "total_count": 0, "statuses": []any{}})
 	case strings.HasSuffix(path, "/actions/runs"):
 		encode(map[string]any{"workflow_runs": []any{}})
 	case strings.HasSuffix(path, ".diff"):
