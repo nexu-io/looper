@@ -682,7 +682,13 @@ func webhookTunnelListenerURL(cfg config.Config) string {
 func webhookTunnelManagedURL(cfg config.Config, repo string) string {
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Webhook.PublicBaseURL), "/")
 	if project, ok := config.WebhookProject(cfg, repo); ok {
-		if callbackBase := project.Webhook.CallbackBaseURL; callbackBase != "" {
+		callbackBase := project.Webhook.CallbackBaseURL
+		if callbackBase == "" {
+			if provider, ok := forgejoProviderByID(cfg, project.Provider); ok && provider.Kind == config.ProviderKindForgejo {
+				callbackBase = provider.WebhookCallbackBaseURL
+			}
+		}
+		if callbackBase != "" {
 			// Include the origin's path after the relay's own mount path.
 			if origin, err := url.Parse(baseURL); err == nil {
 				baseURL = strings.TrimRight(callbackBase, "/") + origin.EscapedPath()

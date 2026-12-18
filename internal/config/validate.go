@@ -320,6 +320,13 @@ func ValidateWithOptions(config Config, options ValidateOptions) error {
 			}
 			validateForgejoProviderAuth(config, provider, prefix, &issues)
 		}
+		if provider.WebhookCallbackBaseURL != "" {
+			path := prefix + ".webhookCallbackBaseUrl"
+			if provider.Kind != ProviderKindForgejo {
+				issues = append(issues, ValidationIssue{Path: path, Message: "is only supported for Forgejo providers"})
+			}
+			validateWebhookCallbackBaseURL(provider.WebhookCallbackBaseURL, path, &issues)
+		}
 		if provider.Kind == ProviderKindPlane {
 			// baseUrl is optional (a default Plane host is used when omitted); if
 			// provided it must be an absolute http(s) URL.
@@ -414,11 +421,7 @@ func ValidateWithOptions(config Config, options ValidateOptions) error {
 			if ProjectWebhookMode(config, project) != WebhookModeTunnel {
 				issues = append(issues, ValidationIssue{Path: path, Message: "requires tunnel mode"})
 			}
-			parsed, err := url.Parse(baseURL)
-			if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-				parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(baseURL, "#") {
-				issues = append(issues, ValidationIssue{Path: path, Message: "must be an HTTPS URL without credentials, a query, or a fragment"})
-			}
+			validateWebhookCallbackBaseURL(baseURL, path, &issues)
 		}
 		if !isValidNetworkMode(project.Network.Mode) {
 			issues = append(issues, ValidationIssue{Path: prefix + ".network.mode", Message: fmt.Sprintf("must be one of: %s, %s", NetworkModeOff, NetworkModeRouted)})
@@ -512,6 +515,14 @@ func validateRoutedProjectPrerequisites(config Config, roles RoleConfigs, prefix
 
 func isValidNetworkMode(mode NetworkMode) bool {
 	return normalizeNetworkMode(mode) == NetworkModeOff || normalizeNetworkMode(mode) == NetworkModeRouted
+}
+
+func validateWebhookCallbackBaseURL(baseURL, path string, issues *[]ValidationIssue) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+		parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(baseURL, "#") {
+		*issues = append(*issues, ValidationIssue{Path: path, Message: "must be an HTTPS URL without credentials, a query, or a fragment"})
+	}
 }
 
 func validateForgejoProviderAuth(cfg Config, provider ProviderConfig, prefix string, issues *[]ValidationIssue) {

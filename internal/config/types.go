@@ -215,6 +215,9 @@ type ProviderConfig struct {
 	// its work-items from. Ignored for github/forgejo providers.
 	Workspace *string `json:"workspace,omitempty"`
 	ProjectID *string `json:"projectId,omitempty"`
+
+	// WebhookCallbackBaseURL is the default advertised base for this Forgejo provider's tunnel hooks.
+	WebhookCallbackBaseURL string `json:"webhookCallbackBaseUrl,omitempty"`
 }
 
 // AgentBindingConfig is vendor+model only (profiles).
@@ -723,6 +726,8 @@ type PartialProviderConfig struct {
 	TeaPath   *string           `json:"teaPath,omitempty"`
 	Workspace *string           `json:"workspace,omitempty"`
 	ProjectID *string           `json:"projectId,omitempty"`
+
+	WebhookCallbackBaseURL string `json:"webhookCallbackBaseUrl,omitempty"`
 }
 
 type Config struct {
