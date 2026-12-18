@@ -8429,6 +8429,249 @@ func TestEnhancedTransientClassificationHonorsExtraPatterns(t *testing.T) {
 	}
 }
 
+func TestEnhancedTransientFailureIgnoresTruncatedCommandOutput(t *testing.T) {
+	t.Parallel()
+
+	policy := config.ReviewerRetryConfig{
+		EnhancedTransientClassification: true,
+		RecoverExistingMatchedFailures:  true,
+		ExtraTransientErrorPatterns:     []string{"stream error", "custom pattern", "output truncated"},
+	}
+	runner := New(Options{RetryPolicy: policy})
+
+	truncatedWithText := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result: shell.Result{
+			Stdout:          `{"reviews":[{"body":"https://api.github.com/graphql: stream error and custom pattern"}]}`,
+			StdoutTruncated: true,
+		},
+	}
+	truncatedWrappedFlag := fmt.Errorf("wrapped discovery error: %w", &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result: shell.Result{
+			ExitCode:        1,
+			Stdout:          "stream error; custom pattern",
+			StdoutTruncated: true,
+		},
+	})
+	truncatedWrappedTransient := &githubinfra.TransientError{Err: truncatedWithText}
+	truncatedStderr := &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result: shell.Result{
+			ExitCode:        1,
+			Stderr:          "custom pattern",
+			StderrTruncated: true,
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "stdout truncated with message", err: truncatedWithText},
+		{name: "wrapped structural stdout truncation", err: truncatedWrappedFlag},
+		{name: "wrapped in TransientError", err: truncatedWrappedTransient},
+		{name: "stderr truncation flag", err: truncatedStderr},
+	} {
+		if runner.isEnhancedTransientFailureForPolicy(policy, tc.err) {
+			t.Fatalf("%s: isEnhancedTransientFailureForPolicy() = true, want false", tc.name)
+		}
+		if runner.isTransientExternalFailureForProject("", tc.err) {
+			t.Fatalf("%s: isTransientExternalFailureForProject() = true, want false", tc.name)
+		}
+		if got := runner.classifyFailureForProjectAndBoundary("", tc.err, failureclass.BoundaryGitHubAPI); got == nil || got.kind != FailureNonRetryable {
+			t.Fatalf("%s: classifyFailureForProjectAndBoundary(BoundaryGitHubAPI) = %#v, want FailureNonRetryable", tc.name, got)
+		}
+	}
+	if runner.isEnhancedTransientMessageForPolicy(policy, truncatedWithText.Error()) {
+		t.Fatal("isEnhancedTransientMessageForPolicy(truncated message) = true, want false")
+	}
+	classified := runner.classifyFailureForProject("", truncatedWithText)
+	if classified == nil || classified.kind != FailureNonRetryable || strings.Contains(classified.message, "custom pattern") {
+		t.Fatalf("classifyFailureForProject(truncated) = %#v, must stay FailureNonRetryable without copying truncated stdout", classified)
+	}
+
+	nonTruncated := &shell.CommandExecutionError{
+		Message: "Command exited with code 1",
+		Result: shell.Result{
+			ExitCode: 1,
+			Stderr:   "custom pattern",
+		},
+	}
+	if !runner.isEnhancedTransientFailureForPolicy(policy, nonTruncated) {
+		t.Fatal("isEnhancedTransientFailureForPolicy(non-truncated custom pattern) = false, want true")
+	}
+}
+
+func TestClassifyTruncationPrecedesRetryableLoopErrorAndPreservesCause(t *testing.T) {
+	t.Parallel()
+
+	truncErr := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result: shell.Result{
+			Stdout:          `{"message":"stream error custom pattern"}`,
+			StdoutTruncated: true,
+		},
+	}
+	runner := New(Options{
+		RetryPolicy: config.ReviewerRetryConfig{
+			EnhancedTransientClassification: true,
+			RecoverExistingMatchedFailures:  true,
+			ExtraTransientErrorPatterns:     []string{"stream error", "custom pattern", "output truncated"},
+		},
+	})
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "direct truncation", err: truncErr},
+		{name: "formatted wrap", err: fmt.Errorf("wrapped marker lookup: %w", truncErr)},
+		{name: "pre-wrapped retryable after resume loopError", err: &loopError{message: "marker failed: " + truncErr.Error(), kind: FailureRetryableAfterResume, err: truncErr}},
+		{name: "pre-wrapped retryable transient loopError", err: &loopError{message: truncErr.Error(), kind: FailureRetryableTransient, err: truncErr}},
+		{name: "joined with context.DeadlineExceeded", err: errors.Join(truncErr, context.DeadlineExceeded)},
+		{name: "joined with context.Canceled in retryable loopError", err: &loopError{message: truncErr.Error(), kind: FailureRetryableAfterResume, err: errors.Join(truncErr, context.Canceled)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			classified := runner.classifyFailureForProjectAndBoundary("", tc.err, reviewerFailureBoundaryForStep(stepPublish))
+			if classified == nil || classified.kind != FailureNonRetryable {
+				t.Fatalf("classifyFailureForProjectAndBoundary() = %#v, want FailureNonRetryable", classified)
+			}
+			if !errors.Is(classified, truncErr) {
+				t.Fatalf("errors.Is(classified, truncErr) = false, want preserved unwrap cause")
+			}
+			if runner.isTransientExternalFailureForProject("", tc.err) {
+				t.Fatal("isTransientExternalFailureForProject() = true, want false on truncated error")
+			}
+		})
+	}
+
+	nonTruncatedLoop := &loopError{message: "temporary network hiccup", kind: FailureRetryableAfterResume, err: errors.New("temporary network hiccup")}
+	if got := runner.classifyFailureForProjectAndBoundary("", nonTruncatedLoop, reviewerFailureBoundaryForStep(stepPublish)); got == nil || got.kind != FailureRetryableAfterResume {
+		t.Fatalf("non-truncated retryable loopError = %#v, want FailureRetryableAfterResume", got)
+	}
+}
+
+func TestPublishStepDoesNotDowngradeTruncatedMarkerLookupToRetryable(t *testing.T) {
+	t.Parallel()
+
+	fixture := newRunnerFixture(t)
+	truncErr := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result: shell.Result{
+			Stdout:          `[{"body":"stream error custom pattern"}]`,
+			StdoutTruncated: true,
+		},
+	}
+	github := &fakeGitHubGateway{
+		currentLogin:    "looper-bot",
+		viewHeadSHA:     "abc123",
+		viewState:       "OPEN",
+		reviewMarkerErr: truncErr,
+	}
+	runner := New(Options{
+		DB:               fixture.coordinator.DB(),
+		Repos:            fixture.repos,
+		GitHub:           github,
+		Logger:           fixture.logger,
+		Now:              fixture.now,
+		RetryBaseDelay:   time.Nanosecond,
+		RetryMaxAttempts: 3,
+		RetryPolicy: config.ReviewerRetryConfig{
+			EnhancedTransientClassification: true,
+			RecoverExistingMatchedFailures:  true,
+			ExtraTransientErrorPatterns:     []string{"stream error", "custom pattern"},
+		},
+	})
+	project, err := fixture.repos.Projects.GetByID(context.Background(), "project_1")
+	if err != nil || project == nil {
+		t.Fatalf("Projects.GetByID() = (%#v, %v), want project", project, err)
+	}
+
+	_, err = runner.executeStep(context.Background(), stepPublish, stepInput{
+		Project:   *project,
+		Loop:      storage.LoopRecord{ID: "loop_1"},
+		Run:       storage.RunRecord{ID: "run_1"},
+		QueueItem: storage.QueueItemRecord{ID: "queue_1"},
+		Repo:      "acme/looper",
+		PRNumber:  42,
+		Checkpoint: reviewerCheckpoint{
+			Snapshot: &checkpointSnapshot{HeadSHA: "abc123"},
+			PendingReview: &pendingReviewCheckpoint{
+				HeadSHA:        "abc123",
+				IdempotencyKey: "k1",
+				Event:          reviewEventAgentNative,
+				Outcome:        "actionable",
+				Summary:        "Found issue",
+			},
+		},
+	})
+	if !errors.Is(err, truncErr) {
+		t.Fatalf("executeStep(publish) error = %v, want %v via loopError.Unwrap", err, truncErr)
+	}
+	if github.reviewMarkerCalls != 1 {
+		t.Fatalf("reviewMarkerCalls = %d, want 1 (no transient retries on truncated marker lookup)", github.reviewMarkerCalls)
+	}
+	classified := runner.classifyFailureForProjectAndBoundary(project.ID, err, reviewerFailureBoundaryForStep(stepPublish))
+	if classified == nil || classified.kind != FailureNonRetryable {
+		t.Fatalf("classified publish failure = %#v, want FailureNonRetryable", classified)
+	}
+	if fixture.logger.hasMessage("reviewer transient external failure retrying") {
+		t.Fatal("unexpected transient retry log during truncated publish step")
+	}
+}
+
+func TestExecuteStepDoesNotRetryTruncatedDiscoverFailureWithCustomRetryPattern(t *testing.T) {
+	t.Parallel()
+
+	fixture := newRunnerFixture(t)
+	truncErr := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result: shell.Result{
+			Stdout:          `{"reviews":[{"body":"discussing https://api.github.com/graphql stream error and custom pattern"}]}`,
+			StdoutTruncated: true,
+		},
+	}
+	github := &fakeGitHubGateway{viewErrs: []error{truncErr}}
+	runner := New(Options{
+		DB:               fixture.coordinator.DB(),
+		Repos:            fixture.repos,
+		GitHub:           github,
+		Logger:           fixture.logger,
+		Now:              fixture.now,
+		RetryBaseDelay:   time.Nanosecond,
+		RetryMaxAttempts: 3,
+		RetryPolicy: config.ReviewerRetryConfig{
+			EnhancedTransientClassification: true,
+			RecoverExistingMatchedFailures:  true,
+			ExtraTransientErrorPatterns:     []string{"stream error", "custom pattern", "output truncated"},
+		},
+	})
+	project, err := fixture.repos.Projects.GetByID(context.Background(), "project_1")
+	if err != nil || project == nil {
+		t.Fatalf("Projects.GetByID() = (%#v, %v), want project", project, err)
+	}
+
+	_, err = runner.executeStep(context.Background(), stepDiscover, stepInput{
+		Project:   *project,
+		Loop:      storage.LoopRecord{ID: "loop_1"},
+		Run:       storage.RunRecord{ID: "run_1"},
+		QueueItem: storage.QueueItemRecord{ID: "queue_1"},
+		Repo:      "acme/looper",
+		PRNumber:  42,
+	})
+	if !errors.Is(err, truncErr) {
+		t.Fatalf("executeStep(discover) error = %v, want %v", err, truncErr)
+	}
+	if github.viewCalls != 1 {
+		t.Fatalf("viewCalls = %d, want 1 (no transient retries on truncated output)", github.viewCalls)
+	}
+	if fixture.logger.hasMessage("reviewer transient external failure retrying") {
+		t.Fatal("unexpected transient retry log during truncated discover step")
+	}
+}
+
 func TestReviewerSkillResolutionFailureIsNonRetryable(t *testing.T) {
 	runner := New(Options{})
 	err := failureclass.WithBoundary(fmt.Errorf(`resolve reviewer skills: reviewer skill "missing" not found`), failureclass.BoundaryConfig)

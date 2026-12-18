@@ -17,6 +17,8 @@ import (
 	"github.com/nexu-io/looper/internal/domain"
 	"github.com/nexu-io/looper/internal/eventlog"
 	"github.com/nexu-io/looper/internal/forge"
+	githubinfra "github.com/nexu-io/looper/internal/infra/github"
+	"github.com/nexu-io/looper/internal/infra/shell"
 	"github.com/nexu-io/looper/internal/infra/specpr"
 	"github.com/nexu-io/looper/internal/lifecycle"
 	"github.com/nexu-io/looper/internal/loops"
@@ -8993,5 +8995,34 @@ func TestApplyReviewDismissals(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".looper", "dismiss.json")); !os.IsNotExist(err) {
 		t.Fatal("dismiss.json must be consumed (removed) after processing")
+	}
+}
+
+func TestClassifyFailureTruncationPrecedesRetryableLoopErrorAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	truncErr := &shell.CommandExecutionError{
+		Message: "GitHub command output truncated: stdout after 262144 bytes",
+		Result:  shell.Result{StdoutTruncated: true},
+	}
+	runner := New(Options{})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "direct truncation", err: truncErr},
+		{name: "wrapped in retryable loopError", err: &loopError{message: "fixer lookup failed: " + truncErr.Error(), kind: FailureRetryableAfterResume, err: truncErr}},
+		{name: "wrapped in TransientError", err: &githubinfra.TransientError{Err: truncErr}},
+		{name: "joined with context.DeadlineExceeded", err: errors.Join(truncErr, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runner.classifyFailureWithBoundary(tc.err, failureclass.BoundaryGitHubAPI)
+			if got == nil || got.kind != FailureNonRetryable {
+				t.Fatalf("classifyFailureWithBoundary() = %#v, want FailureNonRetryable", got)
+			}
+			if !errors.Is(got, truncErr) {
+				t.Fatalf("errors.Is(got, truncErr) = false, want preserved unwrap cause")
+			}
+		})
 	}
 }

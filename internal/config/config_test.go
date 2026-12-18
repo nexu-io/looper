@@ -813,6 +813,19 @@ func TestReviewerRetryMessageMatchesOnlyWhenEnhancedClassificationEnabled(t *tes
 	if !ReviewerRetryMessageMatches(custom, "custom provider temporarily unavailable") {
 		t.Fatal("ReviewerRetryMessageMatches(extra pattern) = false, want true")
 	}
+	truncatedPolicy := ReviewerRetryConfig{
+		EnhancedTransientClassification: true,
+		RecoverExistingMatchedFailures:  true,
+		ExtraTransientErrorPatterns:     []string{"stream error", "output truncated"},
+	}
+	for _, msg := range []string{
+		"GitHub command output truncated: stdout after 262144 bytes; stream error",
+		"transient GitHub error: command output truncated after 262144 bytes",
+	} {
+		if ReviewerRetryMessageMatches(truncatedPolicy, msg) {
+			t.Fatalf("ReviewerRetryMessageMatches(%q) = true, want false for truncated command output", msg)
+		}
+	}
 }
 
 func TestValidateRejectsInvalidReviewerRetryConfig(t *testing.T) {

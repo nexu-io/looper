@@ -790,6 +790,7 @@ type loopError struct {
 	kind                QueueFailureKind
 	interrupted         bool
 	headChangeInterrupt bool
+	err                 error
 }
 
 type holdSkipError struct{ summary string }
@@ -797,6 +798,13 @@ type holdSkipError struct{ summary string }
 func (e *holdSkipError) Error() string { return e.summary }
 
 func (e *loopError) Error() string { return e.message }
+
+func (e *loopError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
 
 func New(options Options) *Runner {
 	now := options.Now
@@ -1403,7 +1411,7 @@ func (r *Runner) sameHeadDiscoveryDecision(ctx context.Context, project storage.
 	if err != nil {
 		// Fail closed on listing errors: retryable, do not advance or invent a signal.
 		r.logWarn("reviewer same-head signal listing failed", map[string]any{"repo": repo, "prNumber": pr.Number, "error": err.Error()})
-		return sameHeadDiscoveryResult{}, &loopError{message: "same-head signal listing failed: " + err.Error(), kind: FailureRetryableTransient}
+		return sameHeadDiscoveryResult{}, &loopError{message: "same-head signal listing failed: " + err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	signal := ComputeReviewSignalFingerprintForLogin(pr.HeadSHA, threads, looperLogin)
 	lastSignal, _ := stringFromAny(meta[metadataLastReviewedSignalFingerprintKey])
@@ -1432,7 +1440,7 @@ func (r *Runner) requireCurrentUserLogin(ctx context.Context, cwd string) (strin
 	}
 	login, err := r.github.GetCurrentUserLogin(ctx, cwd)
 	if err != nil {
-		return "", &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return "", &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	login = normalizeLogin(login)
 	if login == "" {
@@ -2509,7 +2517,7 @@ func (r *Runner) finalizeSuccessfulReviewerQueue(ctx context.Context, project st
 	// Fail closed on live read — do not Complete against a blind/stale snapshot.
 	liveItem, liveErr := r.repos.Queue.GetByID(ctx, queueItem.ID)
 	if liveErr != nil {
-		return ProcessResult{}, &loopError{message: "live queue read before complete failed: " + liveErr.Error(), kind: FailureRetryableTransient}
+		return ProcessResult{}, &loopError{message: "live queue read before complete failed: " + liveErr.Error(), kind: FailureRetryableTransient, err: liveErr}
 	}
 	priorForContinuation := queueItem
 	if liveItem != nil {
@@ -2742,7 +2750,7 @@ func (r *Runner) revalidateRoutedReviewerClaim(ctx context.Context, project stor
 	if !decision.Allowed && policy.EnableSelfReview && decision.Reason == "local GitHub identity is not requested for review" {
 		currentLogin, lookupErr := r.github.GetCurrentUserLogin(ctx, project.RepoPath)
 		if lookupErr != nil {
-			return &loopError{message: lookupErr.Error(), kind: FailureRetryableTransient}
+			return &loopError{message: lookupErr.Error(), kind: FailureRetryableTransient, err: lookupErr}
 		}
 		decision = routedReviewerClaimDecision(policy, currentLogin, detail.Author, detail.Labels, detail.ReviewRequestUsers)
 	}
@@ -2921,7 +2929,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	}
 	if !isManualReviewerLoop(input.Loop) && !policy.EnableSelfReview {
 		if err := ensureCurrentLogin(); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		if isSelfAuthoredPR(checkpoint.Detail.Author, currentLogin, policy) {
 			checkpoint.SkipReason = fmt.Sprintf("Skipped self-authored pull request %s#%d for reviewer %s", input.Repo, input.PRNumber, currentLogin)
@@ -2932,7 +2940,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	}
 	if !isManualReviewerLoop(input.Loop) && len(checkpoint.Detail.Reviews) > 0 && r.loopConfig.StopOnApproved {
 		if err := ensureCurrentLogin(); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		if r.loopConfig.StopOnApproved && hasApprovedReviewByAuthorForHead(checkpoint.Detail.Reviews, currentLogin, checkpoint.Detail.HeadSHA) {
 			checkpoint.SkipReason = fmt.Sprintf("Terminated reviewer loop for approved pull request %s#%d", input.Repo, input.PRNumber)
@@ -2951,7 +2959,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	alreadyReviewedHead := false
 	if !isManualReviewerLoop(input.Loop) && len(checkpoint.Detail.Reviews) > 0 {
 		if err := ensureCurrentLogin(); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		if hasReviewByAuthorForHead(checkpoint.Detail.Reviews, currentLogin, checkpoint.Detail.HeadSHA) {
 			alreadyReviewedHead = true
@@ -2959,7 +2967,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	}
 	if requestID := forgejoRereviewIDFromQueue(input.QueueItem.PayloadJSON); requestID > 0 {
 		if err := ensureCurrentLogin(); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		head := checkpoint.Detail.HeadSHA
 		if !r.supportsForgejoRereview(input.Project.ID, input.Loop) ||
@@ -2970,7 +2978,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 			id := forgejoRereviewPublicationID(input.Loop.ID, head, requestID)
 			marker, err := r.verifyAgentNativeReviewMarker(ctx, input, head, id, checkpoint.Detail.Author)
 			if err != nil {
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			}
 			if !marker.Found {
 				return skipInvalidForgejoRereview(checkpoint), nil
@@ -3049,7 +3057,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	if !isManualReviewerLoop(input.Loop) && networkpolicy.IsRouted(policy.RoutedClaimPolicy) {
 		decision, resolvedLogin, err := r.routedReviewerClaimDecisionWithCurrentLogin(ctx, input.Project.RepoPath, policy, currentLogin, checkpoint.Detail.Author, checkpoint.Detail.Labels, checkpoint.Detail.ReviewRequestUsers)
 		if err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		currentLogin = resolvedLogin
 		checkpoint.Detail.CurrentLogin = currentLogin
@@ -3062,7 +3070,7 @@ func (r *Runner) runFilterStep(ctx context.Context, input stepInput) (reviewerCh
 	}
 	if requireReviewRequest && !networkpolicy.IsRouted(policy.RoutedClaimPolicy) {
 		if err := ensureCurrentLogin(); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		if reviewRequestsKnownAbsent(checkpoint.Detail.ReviewRequests, currentLogin) {
 			// Disposition-only work is targeted intent and may proceed without a
@@ -3215,11 +3223,11 @@ func (r *Runner) dispositionOnlyStillActionable(ctx context.Context, project sto
 	}
 	detail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: *loop.Repo, PRNumber: *loop.PRNumber, CWD: project.RepoPath})
 	if err != nil {
-		return false, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return false, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	threads, err := r.listReviewThreadsForSignal(ctx, project.RepoPath, *loop.Repo, *loop.PRNumber)
 	if err != nil {
-		return false, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return false, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	if ThreadsHaveChangedDispositionSignalForLogin(threads, detail.Author, looperLogin) {
 		return true, nil
@@ -3255,7 +3263,7 @@ func (r *Runner) admitSameHeadDisposition(ctx context.Context, input stepInput, 
 	}
 	threads, err := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 	if err != nil {
-		return false, "", &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return false, "", &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	signal := ComputeReviewSignalFingerprintForLogin(checkpoint.Detail.HeadSHA, threads, looperLogin)
 	lastSignal, _ := stringFromAny(meta[metadataLastReviewedSignalFingerprintKey])
@@ -3291,7 +3299,7 @@ func (r *Runner) hasNarrowDispositionCandidate(ctx context.Context, cwd, repo st
 	threads, err := r.listReviewThreadsForSignal(ctx, cwd, repo, prNumber)
 	if err != nil {
 		r.logWarn("reviewer disposition candidate lookup failed", map[string]any{"repo": repo, "prNumber": prNumber, "error": err.Error()})
-		return false, &loopError{message: "disposition candidate listing failed: " + err.Error(), kind: FailureRetryableTransient}
+		return false, &loopError{message: "disposition candidate listing failed: " + err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	for _, thread := range threads {
 		if ThreadHasChangedDispositionSignalForLogin(thread, prAuthor, looperLogin) {
@@ -3664,7 +3672,7 @@ func (r *Runner) runThreadResolutionStep(ctx context.Context, input stepInput) (
 	}
 	threads, err := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 	if err != nil {
-		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	threadFeedbackFP := ThreadFeedbackFingerprintForLogin(threads, currentLogin)
 	reviewSignalFP := ReviewSignalFingerprint(checkpoint.Snapshot.HeadSHA, threadFeedbackFP)
@@ -4010,7 +4018,7 @@ func (r *Runner) runThreadResolutionStep(ctx context.Context, input stepInput) (
 			disclosureAgent, disclosureModel := r.disclosureIdentity(input.Run)
 			if err := r.github.AddReviewThreadReply(ctx, AddReviewThreadReplyInput{Repo: input.Repo, ThreadID: thread.ID, Body: body, CWD: input.Project.RepoPath, DisclosureAgent: disclosureAgent, DisclosureModel: disclosureModel}); err != nil {
 				checkpoint.ThreadResolution = result
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 			}
 			result.Commented++
 			commented = true
@@ -4046,7 +4054,7 @@ func (r *Runner) runThreadResolutionStep(ctx context.Context, input stepInput) (
 			}
 			if err := r.github.ResolveReviewThread(ctx, ResolveReviewThreadInput{Repo: input.Repo, ThreadID: thread.ID, CWD: input.Project.RepoPath}); err != nil {
 				checkpoint.ThreadResolution = result
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 			}
 			result.Resolved++
 			resolved = true
@@ -4079,7 +4087,7 @@ func (r *Runner) runThreadResolutionStep(ctx context.Context, input stepInput) (
 		liveThreads, listErr := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 		if listErr != nil {
 			checkpoint.ThreadResolution = result
-			return checkpoint, &loopError{message: "partial-batch signal refetch failed: " + listErr.Error(), kind: FailureRetryableTransient}
+			return checkpoint, &loopError{message: "partial-batch signal refetch failed: " + listErr.Error(), kind: FailureRetryableTransient, err: listErr}
 		}
 		liveFP := ThreadFeedbackFingerprintForLogin(liveThreads, currentLogin)
 		liveSignal := ReviewSignalFingerprint(checkpoint.Snapshot.HeadSHA, liveFP)
@@ -4185,7 +4193,7 @@ func (r *Runner) shouldScheduleDispositionConvergence(ctx context.Context, input
 	}
 	threads, err := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 	if err != nil {
-		return false, &loopError{message: "disposition convergence listing failed: " + err.Error(), kind: FailureRetryableTransient}
+		return false, &loopError{message: "disposition convergence listing failed: " + err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	return !hasUnresolvedLooperAuthoredThreadsForLogin(threads, login), nil
 }
@@ -4230,7 +4238,7 @@ func (r *Runner) revalidateSameHeadConvergence(ctx context.Context, input stepIn
 	}
 	threads, err := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 	if err != nil {
-		return checkpoint, &loopError{message: "convergence revalidation listing failed: " + err.Error(), kind: FailureRetryableTransient}
+		return checkpoint, &loopError{message: "convergence revalidation listing failed: " + err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	head := ""
 	if checkpoint.Detail != nil {
@@ -4276,7 +4284,7 @@ func (r *Runner) commitPostMutationThreadResolution(ctx context.Context, input s
 		result.PostMutationCommitPending = true
 		result.PartialBatch = false
 		checkpoint.ThreadResolution = result
-		return checkpoint, &loopError{message: "post-mutation thread refetch failed: " + err.Error(), kind: FailureRetryableTransient}
+		return checkpoint, &loopError{message: "post-mutation thread refetch failed: " + err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	postFeedback := ThreadFeedbackFingerprintForLogin(refetched, currentLogin)
 	head := result.HeadSHA
@@ -4535,14 +4543,14 @@ func (r *Runner) refreshThreadResolutionCandidateForPath(ctx context.Context, in
 		// Bypass RequireCurrentReviewRequest and RequireNewHeadSinceThread.
 		detail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 		if err != nil {
-			return nil, PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return nil, PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		if normalizePRState(detail.State) != "open" || detail.HeadSHA != headSHA {
 			return nil, PullRequestDetail{}, &loopError{message: "PR changed during thread reconciliation", kind: FailureRetryableAfterResume}
 		}
 		latest, err := r.listReviewThreadsForSignal(ctx, input.Project.RepoPath, input.Repo, input.PRNumber)
 		if err != nil {
-			return nil, detail, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+			return nil, detail, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 		}
 		for i := range latest {
 			if latest[i].ID != threadID {
@@ -4641,7 +4649,7 @@ func (r *Runner) threadResolutionCandidate(thread ReviewThread, headSHA, current
 func (r *Runner) refreshThreadResolutionCandidate(ctx context.Context, input stepInput, headSHA, currentLogin string, policy config.ReviewerThreadResolutionConfig, threadID string, limit int) (*ReviewThread, PullRequestDetail, error) {
 	detail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return nil, PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return nil, PullRequestDetail{}, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	if normalizePRState(detail.State) != "open" || detail.HeadSHA != headSHA {
 		return nil, PullRequestDetail{}, &loopError{message: "PR changed during thread reconciliation", kind: FailureRetryableAfterResume}
@@ -4651,7 +4659,7 @@ func (r *Runner) refreshThreadResolutionCandidate(ctx context.Context, input ste
 	}
 	latest, err := r.github.ListReviewThreads(ctx, ListReviewThreadsInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath, Limit: limit})
 	if err != nil {
-		return nil, detail, &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return nil, detail, &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	for i := range latest {
 		if latest[i].ID == threadID {
@@ -5205,7 +5213,7 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 		}
 	}
 	if freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath}); err != nil {
-		return checkpoint, &loopError{message: fmt.Sprintf("Failed to refresh pull request before starting reviewer agent: %v", err), kind: FailureRetryableAfterResume}
+		return checkpoint, &loopError{message: fmt.Sprintf("Failed to refresh pull request before starting reviewer agent: %v", err), kind: FailureRetryableAfterResume, err: err}
 	} else {
 		checkpoint.Detail.Labels = cloneStrings(freshDetail.Labels)
 		if domain.IsAutomaticLoopHeld(domain.LoopTypeReviewer, isManualReviewerLoop(input.Loop), freshDetail.Labels) {
@@ -5318,7 +5326,7 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 			}
 		}
 		if found, err := r.verifyAgentNativeReviewMarker(ctx, input, checkpoint.Snapshot.HeadSHA, idempotencyKey, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		} else if found.Found {
 			checkpoint.PendingReview = &pendingReviewCheckpoint{HeadSHA: checkpoint.Snapshot.HeadSHA, IdempotencyKey: idempotencyKey, Event: reviewEventAgentNative, Summary: result.Summary, Outcome: normalizeCommentOnlyOutcome(found.Outcome), ContentFingerprint: reviewMarkerFingerprint(found), ReviewerSummaryJSON: recoveredReviewerSummaryJSON(result)}
 			checkpoint.ResumePolicy = "advance_from_checkpoint"
@@ -5341,7 +5349,7 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 	}
 	if result.ParseStatus != "parsed" {
 		if found, err := r.verifyAgentNativeReviewMarker(ctx, input, checkpoint.Snapshot.HeadSHA, idempotencyKey, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})); err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		} else if found.Found {
 			checkpoint.PendingReview = &pendingReviewCheckpoint{HeadSHA: checkpoint.Snapshot.HeadSHA, IdempotencyKey: idempotencyKey, Event: reviewEventAgentNative, Summary: result.Summary, Outcome: normalizeCommentOnlyOutcome(found.Outcome), ContentFingerprint: reviewMarkerFingerprint(found), ReviewerSummaryJSON: recoveredReviewerSummaryJSON(result)}
 			checkpoint.ResumePolicy = "advance_from_checkpoint"
@@ -5411,14 +5419,14 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 	if err != nil {
 		if !pairActive || nativeCompletionAllowsPairMarkerRecovery(result) {
 			if found, markerErr := r.verifyAgentNativeReviewMarker(ctx, input, checkpoint.Snapshot.HeadSHA, idempotencyKey, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})); markerErr != nil {
-				return checkpoint, &loopError{message: markerErr.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: markerErr.Error(), kind: FailureRetryableAfterResume, err: markerErr}
 			} else if found.Found {
 				checkpoint.PendingReview = &pendingReviewCheckpoint{HeadSHA: checkpoint.Snapshot.HeadSHA, IdempotencyKey: idempotencyKey, Event: reviewEventAgentNative, Summary: result.Summary, Outcome: normalizeCommentOnlyOutcome(found.Outcome), ContentFingerprint: reviewMarkerFingerprint(found), ReviewerSummaryJSON: recoveredReviewerSummaryJSON(result)}
 				checkpoint.ResumePolicy = "advance_from_checkpoint"
 				return checkpoint, nil
 			}
 		}
-		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if commentOnlyCompletionHasNeedsHuman(nativeCompletion) && pairActive {
 		return r.finishNativeNeedsHumanCompletion(ctx, input, checkpoint, result, nativeCompletion, idempotencyKey)
@@ -5441,7 +5449,7 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 		}
 		if reviewEvents.Clean == config.ReviewerReviewEventApprove {
 			if found, err := r.verifyAgentNativeReviewMarker(ctx, input, checkpoint.Snapshot.HeadSHA, idempotencyKey, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})); err != nil {
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			} else if cleanReviewMarkerSatisfiesCleanPolicy(found, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})) {
 				if err := validateCleanApprovedReviewMarkerBody(found, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{})); err != nil {
 					return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
@@ -5518,7 +5526,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 			if checkpoint, skipped, skipErr := r.skipMissingPullRequest(ctx, input, checkpoint, err); skipped || skipErr != nil {
 				return checkpoint, skipErr
 			}
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		if detail.HeadSHA != "" && pending.HeadSHA != "" && detail.HeadSHA != pending.HeadSHA {
 			return markReviewerRunStale(checkpoint, fmt.Sprintf("PR head changed before publish: expected %s, got %s", pending.HeadSHA, detail.HeadSHA)), nil
@@ -5534,7 +5542,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 		if requireReviewRequest {
 			currentLogin, err := r.github.GetCurrentUserLogin(ctx, input.Project.RepoPath)
 			if err != nil {
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			}
 			if reviewRequestsKnownAbsent(detail.ReviewRequests, normalizeLogin(currentLogin)) {
 				approvedPendingMerge := false
@@ -5544,7 +5552,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 					// without admitting a new review or rerunning the agent.
 					marker, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(checkpoint, detail))
 					if err != nil {
-						return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+						return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 					}
 					if cleanApprovedReviewMarker(marker) {
 						if err := validateCleanApprovedReviewMarkerBody(marker, cleanReviewAuthorLogin(checkpoint, detail)); err != nil {
@@ -5583,7 +5591,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 		if reviewEvents.Clean == config.ReviewerReviewEventApprove {
 			found, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(checkpoint, detail))
 			if err != nil {
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			}
 			if !cleanReviewMarkerSatisfiesCleanPolicy(found, cleanReviewAuthorLogin(checkpoint, detail)) {
 				return checkpoint, &loopError{message: "Reviewer agent reported a clean summary-only result, but clean review policy requires an APPROVED review marker or a self-authored clean COMMENT fallback with a valid human approval body; submit the APPROVE review through the trusted wrapper or exit non-zero", kind: FailureRetryableAfterResume}
@@ -5620,7 +5628,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 		if checkpoint, skipped, skipErr := r.skipMissingPullRequest(ctx, input, checkpoint, err); skipped || skipErr != nil {
 			return checkpoint, skipErr
 		}
-		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if detail.HeadSHA != "" && pending.HeadSHA != "" && detail.HeadSHA != pending.HeadSHA {
 		reviewEvents := r.effectiveReviewEvents(input.Project.ID, input.Loop.MetadataJSON)
@@ -5636,7 +5644,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 			if r.headAdvanceIsAncestor(ctx, cwd, pending.HeadSHA, detail.HeadSHA, headRef) {
 				found, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(checkpoint, detail))
 				if err != nil {
-					return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+					return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 				}
 				if found.Found && found.Event != ReviewEventApprove && normalizeCommentOnlyOutcome(found.Outcome) != "clean" {
 					pairActive, pairErr := r.isReviewFixPairActive(ctx, input.Loop)
@@ -5686,7 +5694,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 		if requireReviewRequest {
 			currentLogin, err := r.github.GetCurrentUserLogin(ctx, input.Project.RepoPath)
 			if err != nil {
-				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			}
 			if reviewRequestsKnownAbsent(detail.ReviewRequests, normalizeLogin(currentLogin)) {
 				checkpoint.SkipReason = fmt.Sprintf("Skipped pull request %s#%d because current user is not requested for review", repo, prNumber)
@@ -5705,7 +5713,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 	if pending.Event == reviewEventAgentNative {
 		found, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(checkpoint, detail))
 		if err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		markerResult = found
 	} else {
@@ -5739,7 +5747,7 @@ func (r *Runner) runPublishStep(ctx context.Context, input stepInput) (reviewerC
 		}
 		currentLogin, err := r.github.GetCurrentUserLogin(ctx, input.Project.RepoPath)
 		if err != nil {
-			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		if reviewRequestsKnownAbsent(detail.ReviewRequests, normalizeLogin(currentLogin)) {
 			checkpoint.SkipReason = fmt.Sprintf("Skipped pull request %s#%d because current user is not requested for review", repo, prNumber)
@@ -5872,7 +5880,7 @@ func (r *Runner) skipThreadResolutionFollowUpReview(ctx context.Context, input s
 	if currentLogin == "" {
 		lookupLogin, err := r.github.GetCurrentUserLogin(ctx, input.Project.RepoPath)
 		if err != nil {
-			return false, checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return false, checkpoint, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		currentLogin = normalizeLogin(lookupLogin)
 		checkpoint.Detail.CurrentLogin = currentLogin
@@ -5943,7 +5951,7 @@ func (r *Runner) finishNativeNeedsHumanCompletion(ctx context.Context, input ste
 	}
 	found, markerErr := r.verifyAgentNativeReviewMarker(ctx, input, checkpoint.Snapshot.HeadSHA, idempotencyKey, cleanReviewAuthorLogin(checkpoint, PullRequestDetail{}))
 	if markerErr != nil {
-		return checkpoint, &loopError{message: markerErr.Error(), kind: FailureRetryableAfterResume}
+		return checkpoint, &loopError{message: markerErr.Error(), kind: FailureRetryableAfterResume, err: markerErr}
 	}
 	mustFixCount := len(publishableCommentOnlyFindings(nativeCompletion.Findings))
 	if mustFixCount > 0 && !nativeMustFixReviewMarkerActionable(found, mustFixCount) {
@@ -6219,7 +6227,7 @@ func (r *Runner) applyVerifiedReviewSideEffects(ctx context.Context, input stepI
 	}
 	freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return &loopError{message: fmt.Sprintf("Failed to refresh pull request before applying review side effects: %v", err), kind: FailureRetryableAfterResume}
+		return &loopError{message: fmt.Sprintf("Failed to refresh pull request before applying review side effects: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	if !isManualReviewerLoop(input.Loop) && domain.IsAutoLaneHeld(domain.LoopTypeReviewer, freshDetail.Labels) {
 		return &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", input.Repo, input.PRNumber)}
@@ -6229,7 +6237,7 @@ func (r *Runner) applyVerifiedReviewSideEffects(ctx context.Context, input stepI
 	switch outcome {
 	case "clean":
 		if err := r.github.AddPullRequestReaction(ctx, reaction); err != nil {
-			return &loopError{message: fmt.Sprintf("Failed to add clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume}
+			return &loopError{message: fmt.Sprintf("Failed to add clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume, err: err}
 		}
 		policy := r.effectiveReviewEvents(input.Project.ID, input.Loop.MetadataJSON)
 		shouldTransitionSpecLabels := cleanSpecLabelTransitionAllowed(policy, marker.Event, outcome)
@@ -6238,7 +6246,7 @@ func (r *Runner) applyVerifiedReviewSideEffects(ctx context.Context, input stepI
 		}
 	case "actionable", "non_blocking", "blocking":
 		if err := r.github.RemovePullRequestReaction(ctx, reaction); err != nil {
-			return &loopError{message: fmt.Sprintf("Failed to remove stale clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume}
+			return &loopError{message: fmt.Sprintf("Failed to remove stale clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume, err: err}
 		}
 	default:
 		return &loopError{message: "Verified review marker is missing outcome=clean|non_blocking|blocking|actionable; cannot validate review side effects", kind: FailureRetryableAfterResume}
@@ -6249,14 +6257,14 @@ func (r *Runner) applyVerifiedReviewSideEffects(ctx context.Context, input stepI
 func (r *Runner) applyCleanNoopReviewSideEffects(ctx context.Context, input stepInput, checkpoint reviewerCheckpoint, detail PullRequestDetail) error {
 	freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return &loopError{message: fmt.Sprintf("Failed to refresh pull request before applying clean review side effects: %v", err), kind: FailureRetryableAfterResume}
+		return &loopError{message: fmt.Sprintf("Failed to refresh pull request before applying clean review side effects: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	if !isManualReviewerLoop(input.Loop) && domain.IsAutoLaneHeld(domain.LoopTypeReviewer, freshDetail.Labels) {
 		return &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", input.Repo, input.PRNumber)}
 	}
 	reaction := PullRequestReactionInput{Repo: input.Repo, PRNumber: input.PRNumber, Content: "+1", CWD: input.Project.RepoPath}
 	if err := r.github.AddPullRequestReaction(ctx, reaction); err != nil {
-		return &loopError{message: fmt.Sprintf("Failed to add clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume}
+		return &loopError{message: fmt.Sprintf("Failed to add clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	policy := r.effectiveReviewEvents(input.Project.ID, input.Loop.MetadataJSON)
 	shouldTransitionSpecLabels := cleanSpecLabelTransitionAllowed(policy, cleanReviewEventForPolicy(policy), "clean")
@@ -6320,7 +6328,7 @@ func (r *Runner) applyCleanSpecLabelTransition(ctx context.Context, input stepIn
 	}
 	freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return &loopError{message: fmt.Sprintf("Failed to refresh pull request review state before spec-ready transition: %v", err), kind: FailureRetryableAfterResume}
+		return &loopError{message: fmt.Sprintf("Failed to refresh pull request review state before spec-ready transition: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	if !isManualReviewerLoop(input.Loop) && domain.IsAutoLaneHeld(domain.LoopTypeReviewer, freshDetail.Labels) {
 		return &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", input.Repo, input.PRNumber)}
@@ -6333,12 +6341,12 @@ func (r *Runner) applyCleanSpecLabelTransition(ctx context.Context, input stepIn
 	}
 	if specpr.HasLabel(freshDetail.Labels, specReviewingLabel) {
 		if err := r.github.RemovePullRequestLabels(ctx, PullRequestLabelsInput{Repo: input.Repo, PRNumber: input.PRNumber, Labels: []string{specReviewingLabel}, CWD: input.Project.RepoPath}); err != nil {
-			return &loopError{message: fmt.Sprintf("Failed to remove spec-reviewing label before marking publish success: %v", err), kind: FailureRetryableAfterResume}
+			return &loopError{message: fmt.Sprintf("Failed to remove spec-reviewing label before marking publish success: %v", err), kind: FailureRetryableAfterResume, err: err}
 		}
 	}
 	if !specpr.HasLabel(freshDetail.Labels, specpr.ReadyLabel) {
 		if err := r.github.AddPullRequestLabels(ctx, PullRequestLabelsInput{Repo: input.Repo, PRNumber: input.PRNumber, Labels: []string{specpr.ReadyLabel}, CWD: input.Project.RepoPath}); err != nil {
-			return &loopError{message: fmt.Sprintf("Failed to add spec-ready label before marking publish success: %v", err), kind: FailureRetryableAfterResume}
+			return &loopError{message: fmt.Sprintf("Failed to add spec-ready label before marking publish success: %v", err), kind: FailureRetryableAfterResume, err: err}
 		}
 	}
 	return nil
@@ -6347,7 +6355,7 @@ func (r *Runner) applyCleanSpecLabelTransition(ctx context.Context, input stepIn
 func (r *Runner) reviewerPublishFreshDetailForMutation(ctx context.Context, input stepInput, action string) (PullRequestDetail, error) {
 	freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return PullRequestDetail{}, &loopError{message: fmt.Sprintf("Failed to refresh pull request before %s: %v", action, err), kind: FailureRetryableAfterResume}
+		return PullRequestDetail{}, &loopError{message: fmt.Sprintf("Failed to refresh pull request before %s: %v", action, err), kind: FailureRetryableAfterResume, err: err}
 	}
 	if !isManualReviewerLoop(input.Loop) && domain.IsAutoLaneHeld(domain.LoopTypeReviewer, freshDetail.Labels) {
 		return PullRequestDetail{}, &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", input.Repo, input.PRNumber)}
@@ -6405,7 +6413,7 @@ func (r *Runner) maybePublishCriteriaAnchoredCleanReview(ctx context.Context, in
 	}
 	rawDiff, err := r.git.ReadPullRequestDiff(ctx, cwd, detail.BaseSHA, detail.HeadSHA)
 	if err != nil {
-		return nil, &loopError{message: fmt.Sprintf("Read local PR diff for acceptance criteria: %v", err), kind: FailureRetryableAfterResume}
+		return nil, &loopError{message: fmt.Sprintf("Read local PR diff for acceptance criteria: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	verification, err := r.verifyAcceptanceCriteria(rawDiff, extracted)
 	if err != nil {
@@ -6460,7 +6468,7 @@ func (r *Runner) publishCriteriaApprovedReview(ctx context.Context, input stepIn
 			// Forgejo uses immediate, head-bound merge. It cannot treat a
 			// server-side scheduled/"already enabled" response as completion.
 			if r.forgejoProject(input.Project.ID) || !isAlreadyEnabledAutoMergeError(err) {
-				return nil, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+				return nil, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 			}
 		}
 		return &criteriaPublishResult{reviewEvent: marker.Event, marker: marker}, nil
@@ -6488,7 +6496,7 @@ func (r *Runner) publishCriteriaFailureReview(ctx context.Context, input stepInp
 		return nil, &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", issueRef.Repo, issueRef.Number)}
 	}
 	if err := r.github.RemoveIssueLabels(ctx, githubinfra.IssueLabelsInput{Repo: issueRef.Repo, IssueNumber: issueRef.Number, Labels: criteriaFailureLabels(freshIssue.Labels), CWD: input.Project.RepoPath}); err != nil {
-		return nil, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return nil, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if err := r.github.RemovePullRequestReaction(ctx, PullRequestReactionInput{Repo: input.Repo, PRNumber: input.PRNumber, Content: "+1", CWD: input.Project.RepoPath}); err != nil {
 		return nil, &loopError{message: fmt.Sprintf("Failed to remove stale clean-review reaction before marking publish success: %v", err), kind: FailureRetryableAfterResume}
@@ -6503,7 +6511,7 @@ func (r *Runner) resolveLinkedIssueForCriteria(ctx context.Context, input stepIn
 			if linkedIssueLookupUnavailable(err) {
 				return linkedIssueReference{}, githubinfra.IssueDetail{}, false, nil
 			}
-			return linkedIssueReference{}, githubinfra.IssueDetail{}, false, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return linkedIssueReference{}, githubinfra.IssueDetail{}, false, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		if issue.IsPullRequest {
 			return linkedIssueReference{}, githubinfra.IssueDetail{}, false, nil
@@ -6545,13 +6553,13 @@ func (r *Runner) decideAutoMerge(ctx context.Context, input stepInput, detail Pu
 	}
 	settings, err := r.github.GetRepositorySettings(ctx, githubinfra.RepositorySettingsInput{Repo: input.Repo, CWD: input.Project.RepoPath})
 	if err != nil {
-		return automerge.AutoMergeDecision{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return automerge.AutoMergeDecision{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	protection := githubinfra.BranchProtection{}
 	if autoMergeCfg.RequireBranchProtection {
 		protection, err = r.github.GetBranchProtection(ctx, githubinfra.BranchProtectionInput{Repo: input.Repo, Branch: firstNonEmpty(detail.BaseRefName, "main"), CWD: input.Project.RepoPath})
 		if err != nil {
-			return automerge.AutoMergeDecision{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return automerge.AutoMergeDecision{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 	}
 	return automerge.Decide(
@@ -6566,12 +6574,12 @@ func (r *Runner) submitOrReuseReview(ctx context.Context, input stepInput, detai
 	body = appendReviewMarker(body, agentNativeReviewMarker(input.Loop.ID, pending.HeadSHA, pending.IdempotencyKey), outcome)
 	currentLogin, err := r.github.GetCurrentUserLogin(ctx, input.Project.RepoPath)
 	if err != nil {
-		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	selfApprovalFallback := event == ReviewEventApprove && sameReviewAuthorLogin(detail.Author, currentLogin)
 	found, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(reviewerCheckpoint{Detail: checkpointDetailFromDetail(detail)}, detail))
 	if err != nil {
-		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if found.Found && strings.EqualFold(strings.TrimSpace(found.Outcome), strings.TrimSpace(outcome)) && (found.Event == event || (selfApprovalFallback && found.Event == ReviewEventComment)) {
 		return found, nil
@@ -6585,11 +6593,11 @@ func (r *Runner) submitOrReuseReview(ctx context.Context, input stepInput, detai
 	}
 	disclosureAgent, disclosureModel := r.disclosureIdentity(input.Run)
 	if err := r.github.SubmitReview(ctx, githubinfra.SubmitReviewInput{Repo: input.Repo, PRNumber: input.PRNumber, Event: string(submitEvent), Body: body, CommitID: pending.HeadSHA, Disclosure: r.disclosure, DisclosureAgent: disclosureAgent, DisclosureModel: disclosureModel, CWD: input.Project.RepoPath}); err != nil {
-		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	marker, err := r.verifyAgentNativeReviewMarker(ctx, input, pending.HeadSHA, pending.IdempotencyKey, cleanReviewAuthorLogin(reviewerCheckpoint{Detail: checkpointDetailFromDetail(detail)}, detail))
 	if err != nil {
-		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return ReviewMarkerResult{}, &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if !marker.Found || !strings.EqualFold(strings.TrimSpace(marker.Outcome), strings.TrimSpace(outcome)) || (marker.Event != submitEvent && !(submitEvent == ReviewEventComment && event == ReviewEventApprove && sameReviewAuthorLogin(detail.Author, currentLogin))) {
 		return ReviewMarkerResult{}, &loopError{message: fmt.Sprintf("Reviewer submitted %s review for outcome=%s but could not verify the idempotency marker", submitEvent, outcome), kind: FailureRetryableAfterResume}
@@ -6619,7 +6627,7 @@ func (r *Runner) postStampedPRCommentIfMissing(ctx context.Context, input stepIn
 	body := stampIssueComment(r.disclosure, visible+"\n\n"+marker, "reviewer")
 	disclosureAgent, disclosureModel := r.disclosureIdentity(input.Run)
 	if _, err := r.github.CreateIssueComment(ctx, IssueCommentInput{Repo: input.Repo, IssueNumber: input.PRNumber, Body: body, CWD: input.Project.RepoPath, DisclosureAgent: disclosureAgent, DisclosureModel: disclosureModel}); err != nil {
-		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	return nil
 }
@@ -6647,7 +6655,7 @@ func (r *Runner) publishCommentOnlyReview(ctx context.Context, input stepInput, 
 	}
 	comments, err := r.github.ListIssueComments(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	forgeComments := make([]forge.Comment, 0, len(comments))
 	for _, comment := range comments {
@@ -6672,7 +6680,7 @@ func (r *Runner) publishCommentOnlyReview(ctx context.Context, input stepInput, 
 			return err
 		}
 		if err := r.github.UpdateIssueComment(ctx, UpdateIssueCommentInput{Repo: input.Repo, CommentID: existingComment.ID, Body: body, CWD: input.Project.RepoPath, DisclosureAgent: disclosureAgent, DisclosureModel: disclosureModel}); err != nil {
-			return &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+			return &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 		}
 		return nil
 	}
@@ -6680,7 +6688,7 @@ func (r *Runner) publishCommentOnlyReview(ctx context.Context, input stepInput, 
 		return err
 	}
 	if _, err := r.github.CreateIssueComment(ctx, IssueCommentInput{Repo: input.Repo, IssueNumber: input.PRNumber, Body: body, CWD: input.Project.RepoPath, DisclosureAgent: disclosureAgent, DisclosureModel: disclosureModel}); err != nil {
-		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	return nil
 }
@@ -8609,28 +8617,31 @@ func (r *Runner) classifyFailureForProject(projectID string, err error) *loopErr
 }
 
 func (r *Runner) classifyFailureForProjectAndBoundary(projectID string, err error, boundary failureclass.Boundary) *loopError {
+	if githubinfra.IsCommandOutputTruncated(err) {
+		return &loopError{message: err.Error(), kind: FailureNonRetryable, err: err}
+	}
 	var typed *loopError
 	if errors.As(err, &typed) {
 		return typed
 	}
 	var remoteHeadChanged *gitinfra.RemoteHeadChangedError
 	if errors.As(err, &remoteHeadChanged) {
-		return &loopError{message: remoteHeadChanged.Error(), kind: FailureRetryableAfterResume}
+		return &loopError{message: remoteHeadChanged.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	var transient transientFailure
 	if errors.As(err, &transient) && transient.Temporary() {
-		return &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	if githubinfra.IsTransientError(err) {
-		return &loopError{message: githubinfra.ErrorMessage(err), kind: FailureRetryableTransient}
+		return &loopError{message: githubinfra.ErrorMessage(err), kind: FailureRetryableTransient, err: err}
 	}
 	if isTransientModelProviderError(err) {
-		return &loopError{message: err.Error(), kind: FailureRetryableTransient}
+		return &loopError{message: err.Error(), kind: FailureRetryableTransient, err: err}
 	}
 	if r.isEnhancedTransientFailureForPolicy(r.retryPolicyForProject(projectID), err) {
-		return &loopError{message: githubinfra.ErrorMessage(err), kind: FailureRetryableTransient}
+		return &loopError{message: githubinfra.ErrorMessage(err), kind: FailureRetryableTransient, err: err}
 	}
-	return &loopError{message: err.Error(), kind: reviewerFailureKind(failureclass.Classify(err, failureclass.Context{Runner: failureclass.RunnerReviewer, Boundary: boundary}))}
+	return &loopError{message: err.Error(), kind: reviewerFailureKind(failureclass.Classify(err, failureclass.Context{Runner: failureclass.RunnerReviewer, Boundary: boundary})), err: err}
 }
 
 func reviewerFailureBoundaryForStep(step ReviewerStep) failureclass.Boundary {
@@ -8664,7 +8675,7 @@ func (r *Runner) isTransientExternalFailure(err error) bool {
 }
 
 func (r *Runner) isTransientExternalFailureForProject(projectID string, err error) bool {
-	if err == nil {
+	if err == nil || githubinfra.IsCommandOutputTruncated(err) {
 		return false
 	}
 	retryPolicy := r.retryPolicyForProject(projectID)
@@ -8686,7 +8697,7 @@ func (r *Runner) isEnhancedTransientFailure(err error) bool {
 }
 
 func (r *Runner) isEnhancedTransientFailureForPolicy(policy config.ReviewerRetryConfig, err error) bool {
-	if err == nil {
+	if err == nil || githubinfra.IsCommandOutputTruncated(err) {
 		return false
 	}
 	return r.isEnhancedTransientMessageForPolicy(policy, err.Error()) || config.ReviewerRetryMessageMatches(policy, githubinfra.ErrorMessage(err))
@@ -8798,7 +8809,7 @@ func (r *Runner) refreshGroupedReview(ctx context.Context, input stepInput, expe
 	}
 	freshDetail, err := r.github.ViewPullRequest(ctx, ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.Project.RepoPath})
 	if err != nil {
-		return freshDetail, &loopError{message: fmt.Sprintf("Failed to refresh pull request before starting reviewer agent: %v", err), kind: FailureRetryableAfterResume}
+		return freshDetail, &loopError{message: fmt.Sprintf("Failed to refresh pull request before starting reviewer agent: %v", err), kind: FailureRetryableAfterResume, err: err}
 	}
 	if domain.IsAutomaticLoopHeld(domain.LoopTypeReviewer, isManualReviewerLoop(input.Loop), freshDetail.Labels) {
 		return freshDetail, &holdSkipError{summary: fmt.Sprintf("Reviewer stopped because %s#%d is currently held", input.Repo, input.PRNumber)}
@@ -9707,7 +9718,7 @@ func (r *Runner) isReviewFixPairActive(ctx context.Context, loop storage.LoopRec
 	}
 	all, err := r.repos.Loops.List(ctx)
 	if err != nil {
-		return true, &loopError{message: fmt.Sprintf("check review-fix pair state: %v", err), kind: FailureRetryableTransient}
+		return true, &loopError{message: fmt.Sprintf("check review-fix pair state: %v", err), kind: FailureRetryableTransient, err: err}
 	}
 	return loops.HasActiveFixerLoopForPR(all, loop.ProjectID, derefString(loop.Repo), derefInt64(loop.PRNumber)), nil
 }
@@ -10075,7 +10086,7 @@ func (r *Runner) scopeParkRecoveryFreshnessBlockReason(ctx context.Context, proj
 		if githubinfra.IsPullRequestNotFoundError(err) {
 			return fmt.Sprintf("PR drift detected before publish: expected PR state OPEN, observed missing for %s#%d", repo, prNumber), nil
 		}
-		return "", &loopError{message: err.Error(), kind: FailureRetryableAfterResume}
+		return "", &loopError{message: err.Error(), kind: FailureRetryableAfterResume, err: err}
 	}
 	if detail.HeadSHA != "" && pending.HeadSHA != "" && detail.HeadSHA != pending.HeadSHA {
 		return fmt.Sprintf("PR head changed before publish: expected %s, got %s", pending.HeadSHA, detail.HeadSHA), nil

@@ -20,11 +20,37 @@ func (e *TransientError) Unwrap() error {
 	return e.Err
 }
 
+// IsCommandOutputTruncated reports whether err failed because the local shell
+// capture buffer truncated stdout or stderr before the full payload could be read.
+func IsCommandOutputTruncated(err error) bool {
+	if err == nil {
+		return false
+	}
+	var commandErr *shell.CommandExecutionError
+	if errors.As(err, &commandErr) {
+		if commandErr.Result.StdoutTruncated || commandErr.Result.StderrTruncated {
+			return true
+		}
+		if isCommandOutputTruncatedMessage(commandErr.Message) {
+			return true
+		}
+	}
+	return isCommandOutputTruncatedMessage(err.Error())
+}
+
+func isCommandOutputTruncatedMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "github command output truncated") || strings.Contains(lower, "command output truncated")
+}
+
 // IsTransientError reports whether a GitHub CLI/API failure is likely caused by
 // network or service flakiness and should be retried instead of treated as a
 // terminal loop failure.
 func IsTransientError(err error) bool {
-	if err == nil {
+	if err == nil || IsCommandOutputTruncated(err) {
 		return false
 	}
 	var transientErr *TransientError

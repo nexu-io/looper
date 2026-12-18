@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/nexu-io/looper/internal/disclosure"
 	"github.com/nexu-io/looper/internal/e2e/harness"
 	githubinfra "github.com/nexu-io/looper/internal/infra/github"
+	"github.com/nexu-io/looper/internal/infra/shell"
 	"github.com/nexu-io/looper/internal/reviewer/criteria"
 	"github.com/nexu-io/looper/internal/storage"
 )
@@ -526,4 +530,172 @@ func githubArgvHasMethod(argv []string, method string) bool {
 		}
 	}
 	return false
+}
+
+func TestReviewerTakeoverDiscoverStepSucceedsWithOversizedReviews(t *testing.T) {
+	t.Parallel()
+
+	fixture := newRunnerFixture(t)
+	ctx := context.Background()
+	repoPath := t.TempDir()
+	baseBranch := "main"
+	if err := fixture.repos.Projects.Upsert(ctx, storage.ProjectRecord{
+		ID:         "openwisp-wifi-login-pages",
+		Name:       "openwisp-wifi-login-pages",
+		RepoPath:   repoPath,
+		BaseBranch: &baseBranch,
+		CreatedAt:  fixture.nowISO(),
+		UpdatedAt:  fixture.nowISO(),
+	}); err != nil {
+		t.Fatalf("Projects.Upsert() error = %v", err)
+	}
+
+	reviews := make([]map[string]any, 0, 45)
+	for i := 0; i < 45; i++ {
+		reviews = append(reviews, map[string]any{
+			"id":     fmt.Sprintf("PRR_%d", i),
+			"author": map[string]any{"login": "coderabbitai[bot]"},
+			"state":  "CHANGES_REQUESTED",
+			"commit": map[string]any{"oid": "old-head"},
+			"body":   "Review details mentioning stream error: " + strings.Repeat("a", 7500),
+		})
+	}
+	checks := make([]map[string]any, 0, 20)
+	for i := 0; i < 20; i++ {
+		checks = append(checks, map[string]any{
+			"name":       fmt.Sprintf("ci-%d", i),
+			"conclusion": "SUCCESS",
+			"detailsUrl": fmt.Sprintf("https://example.test/checks/%d", i),
+		})
+	}
+	rawPR, err := json.Marshal(map[string]any{
+		"number":            1146,
+		"title":             "Enhance captive portal",
+		"body":              "Implements feature",
+		"url":               "https://github.com/openwisp/openwisp-wifi-login-pages/pull/1146",
+		"state":             "OPEN",
+		"isDraft":           false,
+		"reviewDecision":    "CHANGES_REQUESTED",
+		"labels":            []map[string]any{},
+		"headRefName":       "feature",
+		"baseRefName":       "main",
+		"headRefOid":        "head-1146",
+		"baseRefOid":        "base-1146",
+		"author":            map[string]any{"login": "pandafy"},
+		"reviewRequests":    []any{},
+		"mergeStateStatus":  "CLEAN",
+		"reviews":           reviews,
+		"statusCheckRollup": checks,
+	})
+	if err != nil {
+		t.Fatalf("marshal oversized PR: %v", err)
+	}
+	if len(rawPR) <= 256*1024 {
+		t.Fatalf("rawPR bytes = %d, want > 262144", len(rawPR))
+	}
+
+	ghPath := filepath.Join(repoPath, "gh")
+	var gw *githubinfra.Gateway
+	if jqPath, err := exec.LookPath("jq"); err == nil {
+		rawPath := filepath.Join(repoPath, "pr.json")
+		if err := os.WriteFile(rawPath, rawPR, 0o600); err != nil {
+			t.Fatalf("write raw PR: %v", err)
+		}
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+cmd="$1 $2"
+if [ "$cmd" = "pr view" ]; then
+  jq_expr=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--jq" ]; then
+      jq_expr="$2"
+      break
+    fi
+    shift
+  done
+  if [ -n "$jq_expr" ]; then
+    exec %q -c "$jq_expr" %q
+  fi
+  exec cat %q
+fi
+if [ "$cmd" = "api user" ]; then
+  printf 'looper-bot\n'
+  exit 0
+fi
+if [ "$cmd" = "api graphql" ]; then
+  printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}\n'
+  exit 0
+fi
+exit 0
+`, jqPath, rawPath, rawPath)
+		if err := os.WriteFile(ghPath, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake gh script: %v", err)
+		}
+		gw = githubinfra.New(githubinfra.Options{GHPath: ghPath, CWD: repoPath, Now: fixture.now})
+	} else {
+		gw = githubinfra.New(githubinfra.Options{
+			GHPath: "gh",
+			CWD:    repoPath,
+			Now:    fixture.now,
+			GHRun: func(_ context.Context, options shell.Options) (shell.Result, error) {
+				args := strings.Join(options.Args, " ")
+				switch {
+				case strings.HasPrefix(args, "pr view 1146 "):
+					if !strings.Contains(args, "--jq ") {
+						return shell.Result{Stdout: string(rawPR[:256*1024]), StdoutTruncated: true}, nil
+					}
+					return shell.Result{Stdout: `{"number":1146,"title":"Enhance captive portal","body":"Implements feature","url":"https://github.com/openwisp/openwisp-wifi-login-pages/pull/1146","state":"OPEN","isDraft":false,"reviewDecision":"CHANGES_REQUESTED","labels":[],"headRefName":"feature","baseRefName":"main","headRefOid":"head-1146","baseRefOid":"base-1146","author":{"login":"pandafy"},"reviewRequests":[],"mergeStateStatus":"CLEAN","reviews":[{"state":"CHANGES_REQUESTED","author":{"login":"coderabbitai[bot]"},"commit":{"oid":"old-head"}}],"statusCheckRollup":[{"conclusion":"SUCCESS"}]}`}, nil
+				case strings.HasPrefix(args, "api user"):
+					return shell.Result{Stdout: "looper-bot\n"}, nil
+				case strings.Contains(args, "reviewThreads"):
+					return shell.Result{Stdout: `{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}}`}, nil
+				default:
+					return shell.Result{}, nil
+				}
+			},
+		})
+	}
+
+	runner := New(Options{
+		DB:            fixture.coordinator.DB(),
+		Repos:         fixture.repos,
+		GitHub:        reviewerIntegrationGatewayAdapter{Gateway: gw},
+		Git:           &fakeGitGateway{},
+		AgentExecutor: &fakeAgentExecutor{},
+		Logger:        fixture.logger,
+		Now:           fixture.now,
+		LoopConfig:    testReviewerLoopConfig(),
+	})
+
+	repo := "openwisp/openwisp-wifi-login-pages"
+	prNumber := int64(1146)
+	metadata := `{"manual":true,"followUpdates":true}`
+	loop := storage.LoopRecord{
+		ID:           "loop_takeover_685",
+		Seq:          1,
+		ProjectID:    "openwisp-wifi-login-pages",
+		Type:         "reviewer",
+		TargetType:   "pull_request",
+		Repo:         &repo,
+		PRNumber:     &prNumber,
+		Status:       "running",
+		MetadataJSON: &metadata,
+		CreatedAt:    fixture.nowISO(),
+		UpdatedAt:    fixture.nowISO(),
+	}
+	checkpoint, err := runner.runDiscoverStep(ctx, stepInput{
+		Project:  storage.ProjectRecord{ID: "openwisp-wifi-login-pages", RepoPath: repoPath},
+		Loop:     loop,
+		Repo:     repo,
+		PRNumber: prNumber,
+	})
+	if err != nil {
+		t.Fatalf("runDiscoverStep() error = %v", err)
+	}
+	if checkpoint.Detail == nil || checkpoint.Detail.HeadSHA != "head-1146" || len(checkpoint.Detail.Reviews) == 0 {
+		t.Fatalf("checkpoint.Detail = %#v, want discovered PR detail with projected reviews", checkpoint.Detail)
+	}
+	if fixture.logger.hasMessage("reviewer transient external failure retrying") {
+		t.Fatal("unexpected transient retry warning during oversized PR discovery")
+	}
 }
