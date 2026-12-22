@@ -754,8 +754,18 @@ func (r *Runtime) AdmitModelProbe() (func(), error) {
 // already-running operations or producer loop contexts. Idempotent when already
 // draining.
 func (r *Runtime) BeginDrain(reason string) (DrainStatus, error) {
+	return r.BeginDrainForPID(reason, 0)
+}
+
+// BeginDrainForPID enters drain mode only after confirming expectedPID matches
+// the current process (when expectedPID > 0), preventing a misdirected CLI from
+// draining an unrelated daemon.
+func (r *Runtime) BeginDrainForPID(reason string, expectedPID int) (DrainStatus, error) {
 	if r == nil || r.admission == nil {
 		return DrainStatus{AdmissionState: AdmissionStopping, PID: os.Getpid()}, ErrAdmissionStopping
+	}
+	if expectedPID > 0 && expectedPID != os.Getpid() {
+		return r.DrainStatus(), fmt.Errorf("daemon PID mismatch before drain (expected pid %d, actual pid %d)", expectedPID, os.Getpid())
 	}
 	if err := r.admission.BeginDrainAt(strings.TrimSpace(reason), r.now().UTC()); err != nil {
 		return r.DrainStatus(), err
@@ -1854,12 +1864,14 @@ func (r *Runtime) startDeferredReviewerRecovery(githubGateway *githubinfra.Gatew
 	done := make(chan struct{})
 	r.mu.Lock()
 	// Refuse to arm recovery once shutdown has begun or admission is no longer
-	// ready. BeginShutdown may already have observed recoveryCancel==nil; starting
-	// a live goroutine afterward would let requeue persist work while stopping
-	// (and stopDeferredReviewerRecovery may already have passed). If draining
-	// raced right after MarkReady, mark pending so ResumeFromDrain replays it.
-	if r.stopped || r.admission == nil || r.admission.State() != AdmissionReady {
-		if !r.stopped && r.admission != nil && r.admission.State() == AdmissionDraining {
+	// ready. Capture admission state once per decision so a concurrent undrain
+	// cannot fall between two state reads and drop deferredRecoveryPending.
+	initialState := AdmissionStopping
+	if !r.stopped && r.admission != nil {
+		initialState = r.admission.State()
+	}
+	if initialState != AdmissionReady {
+		if initialState == AdmissionDraining {
 			r.deferredRecoveryPending = true
 		}
 		r.mu.Unlock()
@@ -1871,18 +1883,19 @@ func (r *Runtime) startDeferredReviewerRecovery(githubGateway *githubinfra.Gatew
 	r.mu.Unlock()
 
 	// Publish-then-recheck: if BeginShutdown raced between the ready check and
-	// assigning recoveryCancel, it missed cancel. If admission is no longer
-	// ready, cancel immediately so the goroutine is born canceled (rechecking
-	// under r.mu so ResumeFromDrain cannot miss a pending flag).
+	// assigning recoveryCancel, it missed cancel. Capture state once under r.mu
+	// so ResumeFromDrain cannot miss a newly published pending flag.
 	if err := r.AllowClaim(); err != nil {
 		r.mu.Lock()
-		stillDraining := !r.stopped && r.admission != nil && r.admission.State() == AdmissionDraining
-		stillClosed := r.stopped || r.admission == nil || r.admission.State() != AdmissionReady
-		if stillDraining {
+		recheckState := AdmissionStopping
+		if !r.stopped && r.admission != nil {
+			recheckState = r.admission.State()
+		}
+		if recheckState == AdmissionDraining {
 			r.deferredRecoveryPending = true
 		}
 		r.mu.Unlock()
-		if stillClosed {
+		if recheckState != AdmissionReady {
 			cancel()
 		}
 	}

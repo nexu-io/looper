@@ -138,12 +138,15 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 	}
 	done := make(chan struct{})
 	r.mu.Lock()
-	// Refuse once shutdown has begun or admission is no longer ready.
-	// Checking only Stopping/stopped is insufficient: BeginShutdown may race
-	// after MarkReady and before cancel is published; stop may already have
-	// waited on a nil cancel/empty WaitGroup.
-	if r.stopped || r.admission == nil || r.admission.State() != AdmissionReady {
-		if !r.stopped && r.admission != nil && r.admission.State() == AdmissionDraining {
+	// Refuse once shutdown has begun or admission is no longer ready. Capture
+	// admission state once under r.mu so a concurrent undrain cannot slip
+	// between two reads and drop humanAttentionRecoveryPending.
+	initialState := AdmissionStopping
+	if !r.stopped && r.admission != nil {
+		initialState = r.admission.State()
+	}
+	if initialState != AdmissionReady {
+		if initialState == AdmissionDraining {
 			r.humanAttentionRecoveryPending = true
 		}
 		r.mu.Unlock()

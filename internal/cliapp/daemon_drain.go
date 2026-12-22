@@ -95,6 +95,24 @@ func explicitConfigFlagValue(argv []string) string {
 	return ""
 }
 
+func shellQuoteArg(value string) string {
+	if value == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '_' || r == '-' || r == ':' || r == '@' || r == '~') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return value
+	}
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
 func (r *commandRuntime) recoveryHintCommands(loaded config.LoadedFileConfig, client *DaemonAPIClient, localTarget bool) (drainCmd string, undrainCmd string) {
 	suffix := ""
 	if localTarget && client != nil && loaded.Config.Server.BaseURL != nil {
@@ -104,7 +122,7 @@ func (r *commandRuntime) recoveryHintCommands(loaded config.LoadedFileConfig, cl
 		}
 	}
 	if cfgArg := explicitConfigFlagValue(r.argv); cfgArg != "" {
-		suffix += " --config " + cfgArg
+		suffix += " --config " + shellQuoteArg(cfgArg)
 	}
 	return "looper daemon drain" + suffix, "looper daemon undrain" + suffix
 }
@@ -257,6 +275,9 @@ func (r *commandRuntime) resolveLocalDaemonStopTarget(ctx context.Context, loade
 		target.launchdLoaded = loadedInLaunchd
 		target.livePID = pid
 		if loadedInLaunchd {
+			if pid <= 0 {
+				return target, fmt.Errorf("launchd service %s is loaded but did not report a running PID; cannot verify daemon identity before --drain", label)
+			}
 			target.running = true
 			return target, nil
 		}
@@ -415,9 +436,13 @@ func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer,
 }
 
 func (r *commandRuntime) drainAndSealDaemon(waitCtx context.Context, out io.Writer, client *DaemonAPIClient, reason string, expectedPID int, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
-	// Step 1: enter drain mode (without sealing yet) so we can verify daemon PID
-	// identity and capture the drain generation epoch before any terminal move.
-	status, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{Reason: reason})
+	// Step 1: enter drain mode with expectedPID (without sealing yet) so the
+	// daemon verifies identity BEFORE mutating admission state and returns the
+	// drain generation epoch for conditional sealing.
+	status, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{
+		Reason:      reason,
+		ExpectedPID: expectedPID,
+	})
 	if err != nil {
 		if timeout > 0 && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 			return daemonDrainStatus{}, fmt.Errorf("timed out after %s starting daemon drain; daemon may remain in drain mode (run `%s` to keep waiting or `%s` to resume): %w", timeout, drainCmd, undrainCmd, err)

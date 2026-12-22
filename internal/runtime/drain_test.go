@@ -305,6 +305,14 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 		t.Fatalf("SealDrain() while ready = %v, want ErrAdmissionIllegalMove", err)
 	}
 
+	// Wrong expectedPID on initial BeginDrainForPID must fail without mutating admission.
+	if _, err := rt.BeginDrainForPID("wrong pid", os.Getpid()+99999); err == nil {
+		t.Fatal("BeginDrainForPID() with wrong PID succeeded")
+	}
+	if got := rt.AdmissionState(); got != AdmissionReady {
+		t.Fatalf("AdmissionState() after wrong-PID BeginDrainForPID = %q, want still ready", got)
+	}
+
 	// Re-enter drain, verify wrong expectedPID is rejected without mutating state,
 	// verify stale epoch is rejected, then seal at current epoch + PID and confirm OnDrainSealed fires.
 	redrained, err := rt.BeginDrain("final restart")

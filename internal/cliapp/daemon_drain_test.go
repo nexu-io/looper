@@ -1026,7 +1026,11 @@ func TestDaemonDrainStrictTimeoutAndLocalFlag(t *testing.T) {
 
 	parsedURL, _ := url.Parse(localServer.URL)
 	port, _ := strconv.Atoi(parsedURL.Port())
-	configPath := filepath.Join(t.TempDir(), "config.json")
+	spacedDir := filepath.Join(t.TempDir(), "Looper Config")
+	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
+		t.Fatalf("mkdir spacedDir error = %v", err)
+	}
+	configPath := filepath.Join(spacedDir, "config.json")
 	rawCfg, _ := json.Marshal(map[string]any{
 		"server": map[string]any{
 			"host":    "127.0.0.1",
@@ -1074,9 +1078,9 @@ func TestDaemonDrainStrictTimeoutAndLocalFlag(t *testing.T) {
 	if sigtermCalled.Load() {
 		t.Fatal("SIGTERM was sent despite timeout expiring during poll")
 	}
-	wantHint := "looper daemon undrain --local --config " + configPath
+	wantHint := "looper daemon undrain --local --config '" + configPath + "'"
 	if !strings.Contains(stderr.String(), wantHint) {
-		t.Fatalf("stderr = %q, want %q when baseUrl differs and --config is explicit", stderr.String(), wantHint)
+		t.Fatalf("stderr = %q, want %q when baseUrl differs and --config has spaces", stderr.String(), wantHint)
 	}
 
 	// Verify `looper daemon undrain --local` hits localServer rather than baseUrl.
@@ -1200,6 +1204,61 @@ func TestDaemonStopWithDrainPreventsFallbackAndLaunchdMismatch(t *testing.T) {
 		}
 		if bootoutCalled.Load() {
 			t.Fatal("launchctl bootout was called despite launchd PID mismatch")
+		}
+	})
+
+	t.Run("loaded launchd without running pid fails closed without draining or bootout", func(t *testing.T) {
+		t.Parallel()
+		var drainCalled, bootoutCalled atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			drainCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "launchd"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir:  t.TempDir(),
+			Platform: "darwin",
+			Stdout:   stdout,
+			Stderr:   stderr,
+			LookPath: func(file string) (string, error) {
+				if file == "launchctl" {
+					return "/bin/launchctl", nil
+				}
+				return "", os.ErrNotExist
+			},
+			ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if len(args) > 0 && args[0] == "print" {
+					return commandExecutionResult{Stdout: "state = waiting\n", ExitCode: 0}, nil
+				}
+				if len(args) > 0 && args[0] == "bootout" {
+					bootoutCalled.Store(true)
+				}
+				return commandExecutionResult{ExitCode: 0}, nil
+			},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode == 0 {
+			t.Fatal("expected error when loaded launchd service reports no running PID")
+		}
+		if drainCalled.Load() || bootoutCalled.Load() {
+			t.Fatalf("drainCalled=%v bootoutCalled=%v, want both false", drainCalled.Load(), bootoutCalled.Load())
+		}
+		if !strings.Contains(stderr.String(), "did not report a running PID") {
+			t.Fatalf("stderr = %q, want missing running PID message", stderr.String())
 		}
 	})
 

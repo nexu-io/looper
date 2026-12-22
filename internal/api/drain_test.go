@@ -360,6 +360,17 @@ func TestDaemonDrainSealInFlightHTTPMutationAndModelProbeSuppression(t *testing.
 		t.Fatalf("AdmissionState after rejected seal = %q, want still ready", got)
 	}
 
+	// Wrong expectedPid on initial POST /api/v1/daemon/drain fails with 503 without entering drain.
+	rec = httptest.NewRecorder()
+	wrongInitialBody := fmt.Sprintf(`{"reason":"wrong","expectedPid":%d}`, os.Getpid()+99999)
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(wrongInitialBody)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("initial drain with wrong expectedPid status = %d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+	if got := rt.AdmissionState(); got != looperdruntime.AdmissionReady {
+		t.Fatalf("AdmissionState after wrong-PID initial drain = %q, want still ready", got)
+	}
+
 	// Re-drain and conditionally seal with matching epoch and PID.
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(`{"reason":"restart"}`)))

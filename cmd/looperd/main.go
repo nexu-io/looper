@@ -181,27 +181,31 @@ func startRuntimeWithAPI(ctx context.Context, deps bootstrap.RuntimeDependencies
 		shutdownTimeout = time.Second
 	}
 
+	d := &daemonRuntime{
+		runtime:         rt,
+		server:          server,
+		shutdownTimeout: shutdownTimeout,
+	}
+	// Register the foreground drain-seal shutdown fallback BEFORE opening
+	// admission in CompleteStartup so there is no startup registration window.
+	// Launchd-supervised daemons intentionally leave shutdown authority to
+	// `launchctl bootout` so KeepAlive=always cannot respawn a replacement
+	// daemon before a delayed bootout runs.
+	if deps.Config.Daemon.Mode != config.DaemonModeLaunchd {
+		rt.SetOnDrainSealed(func(reason string) {
+			go func() {
+				time.Sleep(2 * time.Second)
+				d.Stop(reason)
+			}()
+		})
+	}
+
 	if err := rt.CompleteStartup(ctx); err != nil {
 		_ = stopServerWithTimeout(server.Stop, shutdownTimeout)
 		rt.Stop("runtime startup failed after api server ownership")
 		rt.WaitForShutdown()
 		return nil, err
 	}
-
-	d := &daemonRuntime{
-		runtime:         rt,
-		server:          server,
-		shutdownTimeout: shutdownTimeout,
-	}
-	// If drain sealing completes (draining → stopping) and the CLI fails before
-	// sending SIGTERM/bootout, shut down cleanly after a short grace window so
-	// looperd is never permanently stranded in stopping.
-	rt.SetOnDrainSealed(func(reason string) {
-		go func() {
-			time.Sleep(2 * time.Second)
-			d.Stop(reason)
-		}()
-	})
 
 	return d, nil
 }

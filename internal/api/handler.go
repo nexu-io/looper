@@ -335,23 +335,12 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// Feishu url_verification is a non-mutating challenge echo and is gated
 	// inside handleFeishuCardActionRoute after the handshake branch.
 	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) && path != apiBasePath+"/hitl/feishu" {
-		if admitter, ok := any(h.context.Runtime).(interface {
-			AdmitHTTPMutation(allowDuringDrain bool) (func(), error)
-		}); ok {
-			releaseMutation, err := admitter.AdmitHTTPMutation(isDrainingAllowedMutationPath(path))
-			if err != nil {
-				h.writeError(w, requestID, apiError{
-					code:    pkgapi.ErrorCodeServiceUnavailable,
-					status:  http.StatusServiceUnavailable,
-					message: err.Error(),
-				})
-				return
-			}
-			defer releaseMutation()
-		} else if typed, denied := h.admissionMutationDenialForPath(path); denied {
+		releaseMutation, typed, denied := h.admitHTTPMutation(isDrainingAllowedMutationPath(path))
+		if denied {
 			h.writeError(w, requestID, typed)
 			return
 		}
+		defer releaseMutation()
 	}
 
 	switch path {
@@ -856,6 +845,32 @@ func isDrainingAllowedMutationPath(path string) bool {
 	return false
 }
 
+func (h *Handler) admitHTTPMutation(allowDuringDrain bool) (func(), apiError, bool) {
+	runtimeValue := h.context.Runtime
+	if runtimeValue == nil {
+		return func() {}, apiError{}, false
+	}
+	if admitter, ok := any(runtimeValue).(interface {
+		AdmitHTTPMutation(allowDuringDrain bool) (func(), error)
+	}); ok {
+		release, err := admitter.AdmitHTTPMutation(allowDuringDrain)
+		if err != nil {
+			return func() {}, apiError{
+				code:    pkgapi.ErrorCodeServiceUnavailable,
+				status:  http.StatusServiceUnavailable,
+				message: err.Error(),
+			}, true
+		}
+		return release, apiError{}, false
+	}
+	path := ""
+	if allowDuringDrain {
+		path = apiBasePath + "/runs/active/stop-all"
+	}
+	typed, denied := h.admissionMutationDenialForPath(path)
+	return func() {}, typed, denied
+}
+
 func (h *Handler) admissionMutationDenial() (apiError, bool) {
 	return h.admissionMutationDenialForPath("")
 }
@@ -884,7 +899,7 @@ func (h *Handler) admissionMutationDenialForPath(path string) (apiError, bool) {
 }
 
 type runtimeDrainController interface {
-	BeginDrain(reason string) (looperdruntime.DrainStatus, error)
+	BeginDrainForPID(reason string, expectedPID int) (looperdruntime.DrainStatus, error)
 	SealDrain(reason string, expectedEpoch uint64, expectedPID int) (looperdruntime.DrainStatus, error)
 	ResumeFromDrain(reason string) (looperdruntime.DrainStatus, error)
 	DrainStatus() looperdruntime.DrainStatus
@@ -974,7 +989,7 @@ func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request,
 		if req.Seal {
 			status, err = controller.SealDrain(req.Reason, req.ExpectedEpoch, req.ExpectedPID)
 		} else {
-			status, err = controller.BeginDrain(req.Reason)
+			status, err = controller.BeginDrainForPID(req.Reason, req.ExpectedPID)
 		}
 		if err != nil {
 			h.writeError(w, requestID, apiError{
@@ -6714,11 +6729,15 @@ func (h *Handler) handleFeishuCardActionRoute(w http.ResponseWriter, r *http.Req
 		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": envelope.Challenge})
 		return
 	}
-	// Real card actions and thread replies mutate HITL state; require admission.
-	if typed, denied := h.admissionMutationDenial(); denied {
+	// Real card actions and thread replies mutate HITL state; atomically check
+	// admission and reserve an in-flight HTTP mutation slot so callbacks cannot
+	// slip past drain idle/seal.
+	releaseMutation, typed, denied := h.admitHTTPMutation(false)
+	if denied {
 		h.writeError(w, requestID, typed)
 		return
 	}
+	defer releaseMutation()
 	if !h.context.Config.HITL.Enabled {
 		h.writeError(w, requestID, apiError{code: pkgapi.ErrorCodeValidationFailed, status: http.StatusForbidden, message: "hitl.enabled is false"})
 		return
