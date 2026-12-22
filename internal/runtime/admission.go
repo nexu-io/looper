@@ -80,6 +80,7 @@ type Admission struct {
 	reason         string
 	drainStartedAt *time.Time
 	epoch          uint64
+	sealedByDrain  bool
 }
 
 // NewAdmission starts in starting; recovery/CompleteStartup must move it to ready.
@@ -105,6 +106,17 @@ func (a *Admission) Reason() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.reason
+}
+
+// IsSealedByDrain reports whether admission transitioned to stopping via
+// SealDrainForShutdownIf (rather than an external SIGTERM/BeginShutdown).
+func (a *Admission) IsSealedByDrain() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state == AdmissionStopping && a.sealedByDrain
 }
 
 // DrainSnapshot atomically returns admission state, reason, drain start time,
@@ -281,6 +293,7 @@ func (a *Admission) SealDrainForShutdownIf(expectedEpoch uint64, reason string, 
 		reason = "drain sealed for shutdown"
 	}
 	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
+	a.sealedByDrain = true
 	return true, nil
 }
 

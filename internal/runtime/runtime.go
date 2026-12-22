@@ -767,6 +767,18 @@ func (r *Runtime) BeginDrainForPID(reason string, expectedPID int) (DrainStatus,
 	if expectedPID > 0 && expectedPID != os.Getpid() {
 		return r.DrainStatus(), fmt.Errorf("daemon PID mismatch before drain (expected pid %d, actual pid %d)", expectedPID, os.Getpid())
 	}
+	// Make retrying `daemon stop/restart --drain` recoverable if an earlier
+	// launchctl bootout or CLI handoff failed after sealing: an idle daemon
+	// already sealed by drain returns its sealed status instead of failing 503.
+	if r.admission.IsSealedByDrain() {
+		status := r.DrainStatus()
+		if status.ContainmentError != "" {
+			return status, fmt.Errorf("cannot complete drain: containment failure recorded: %s", status.ContainmentError)
+		}
+		if status.Sealed {
+			return status, nil
+		}
+	}
 	if err := r.admission.BeginDrainAt(strings.TrimSpace(reason), r.now().UTC()); err != nil {
 		return r.DrainStatus(), err
 	}
@@ -922,9 +934,11 @@ func (r *Runtime) drainStatusSnapshot() (DrainStatus, uint64, bool) {
 		}
 
 		draining := state == AdmissionDraining
+		sealed := state == AdmissionStopping && r.admission.IsSealedByDrain() && stable && inFlight.IsIdle() && !cleanupActive && containmentErr == nil
 		status := DrainStatus{
 			Draining:              draining,
-			Drained:               draining && stable && inFlight.IsIdle() && !cleanupActive && containmentErr == nil,
+			Drained:               (draining && stable && inFlight.IsIdle() && !cleanupActive && containmentErr == nil) || sealed,
+			Sealed:                sealed,
 			PID:                   os.Getpid(),
 			Epoch:                 epochBefore,
 			AdmissionState:        state,

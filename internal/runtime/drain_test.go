@@ -351,6 +351,12 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	if _, err := rt.ResumeFromDrain("too late"); !errors.Is(err, ErrAdmissionIllegalMove) {
 		t.Fatalf("ResumeFromDrain() after SealDrain = %v, want ErrAdmissionIllegalMove", err)
 	}
+	// Retrying BeginDrainForPID on an already drain-sealed idle daemon is
+	// idempotent so a failed launchctl bootout can be retried with --drain.
+	retrySealed, err := rt.BeginDrainForPID("retry stop --drain", os.Getpid())
+	if err != nil || !retrySealed.Sealed || !retrySealed.Drained || retrySealed.AdmissionState != AdmissionStopping {
+		t.Fatalf("BeginDrainForPID() retry after seal = (%#v, %v), want sealed=true drained=true stopping", retrySealed, err)
+	}
 }
 
 // Contract (review P1 #4): a recorded non-agent containment failure must never

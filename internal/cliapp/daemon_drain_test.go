@@ -1262,6 +1262,106 @@ func TestDaemonStopWithDrainPreventsFallbackAndLaunchdMismatch(t *testing.T) {
 		}
 	})
 
+	t.Run("launchd bootout failure after seal is recoverable by retrying --drain", func(t *testing.T) {
+		t.Parallel()
+		var sealedState atomic.Bool
+		var bootoutAttempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req daemonDrainRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if sealedState.Load() {
+				// Daemon is already drain-sealed: BeginDrainForPID returns sealed=true idempotently.
+				writeEnvelope(t, w, pkgapi.Success("req_already_sealed", daemonDrainStatus{
+					Draining:       false,
+					Drained:        true,
+					Sealed:         true,
+					PID:            555,
+					Epoch:          3,
+					AdmissionState: "stopping",
+				}))
+				return
+			}
+			if req.Seal {
+				sealedState.Store(true)
+				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+					Draining:       false,
+					Drained:        true,
+					Sealed:         true,
+					PID:            555,
+					Epoch:          3,
+					AdmissionState: "stopping",
+				}))
+				return
+			}
+			writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+				Draining:       true,
+				Drained:        true,
+				PID:            555,
+				Epoch:          2,
+				AdmissionState: "draining",
+			}))
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "launchd"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir:  t.TempDir(),
+			Platform: "darwin",
+			Stdout:   stdout,
+			Stderr:   stderr,
+			LookPath: func(file string) (string, error) {
+				if file == "launchctl" {
+					return "/bin/launchctl", nil
+				}
+				return "", os.ErrNotExist
+			},
+			ReadFile:   func(string) ([]byte, error) { return nil, os.ErrNotExist },
+			RemoveFile: func(string) error { return nil },
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if len(args) > 0 && args[0] == "print" {
+					return commandExecutionResult{Stdout: "pid = 555\n", ExitCode: 0}, nil
+				}
+				if len(args) > 0 && args[0] == "bootout" {
+					if bootoutAttempts.Add(1) == 1 {
+						return commandExecutionResult{ExitCode: 5, Stderr: "transient bootout error"}, nil
+					}
+					return commandExecutionResult{ExitCode: 0}, nil
+				}
+				return commandExecutionResult{ExitCode: 0}, nil
+			},
+		})
+
+		// Attempt 1: seals daemon, bootout fails with actionable retry guidance.
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode == 0 {
+			t.Fatal("expected error when first launchctl bootout fails")
+		}
+		if !strings.Contains(stderr.String(), "daemon is drained and sealed for shutdown; retry `looper daemon stop --drain") {
+			t.Fatalf("stderr = %q, want sealed retry guidance", stderr.String())
+		}
+
+		// Attempt 2: retrying `daemon stop --drain` recovers the already-sealed launchd daemon.
+		stdout.Reset()
+		stderr.Reset()
+		exitCode = app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode != 0 {
+			t.Fatalf("retry daemon stop --drain exitCode = %d, want 0; stderr=%q", exitCode, stderr.String())
+		}
+		if bootoutAttempts.Load() != 2 {
+			t.Fatalf("bootoutAttempts = %d, want 2", bootoutAttempts.Load())
+		}
+	})
+
 	t.Run("unloaded launchd with live unmanaged local daemon refuses without sealing or bootout", func(t *testing.T) {
 		t.Parallel()
 		var drainCalled, bootoutCalled atomic.Bool

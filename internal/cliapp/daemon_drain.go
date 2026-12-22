@@ -432,7 +432,18 @@ func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer,
 		_, _ = fmt.Fprintln(out, "looperd drained (0 active tasks).")
 	}
 
-	return r.stopResolvedLocalDaemonTarget(ctx, out, loaded, target, startIfMissing)
+	stopped, err := r.stopResolvedLocalDaemonTarget(ctx, out, loaded, target, startIfMissing)
+	if err != nil {
+		retryCmd := "looper daemon stop --drain"
+		if startIfMissing {
+			retryCmd = "looper daemon restart --drain"
+		}
+		if cfgArg := explicitConfigFlagValue(r.argv); cfgArg != "" {
+			retryCmd += " --config " + shellQuoteArg(cfgArg)
+		}
+		return false, fmt.Errorf("%w (daemon is drained and sealed for shutdown; retry `%s` to complete shutdown)", err, retryCmd)
+	}
+	return stopped, nil
 }
 
 func (r *commandRuntime) drainAndSealDaemon(waitCtx context.Context, out io.Writer, client *DaemonAPIClient, reason string, expectedPID int, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
@@ -454,6 +465,11 @@ func (r *commandRuntime) drainAndSealDaemon(waitCtx context.Context, out io.Writ
 	}
 	if status.ContainmentError != "" {
 		return status, formatContainmentDrainError(status.ContainmentError)
+	}
+	// Idempotent recovery: if an earlier attempt sealed this daemon before
+	// launchctl bootout or SIGTERM failed, proceed directly to stopping it.
+	if status.Sealed {
+		return status, nil
 	}
 	drainEpoch := status.Epoch
 
