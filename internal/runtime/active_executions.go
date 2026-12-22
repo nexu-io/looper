@@ -1289,17 +1289,26 @@ type InFlightSummary struct {
 	LiveExecutions    int `json:"liveExecutions"`
 	NonAgentTracked   int `json:"nonAgentTracked"`
 	WebhookPending    int `json:"webhookPending,omitempty"`
+	SchedulerPasses   int `json:"schedulerPasses,omitempty"`
+	HTTPMutations     int `json:"httpMutations,omitempty"`
+	DeferredRecovery  int `json:"deferredRecovery,omitempty"`
+	HumanAttention    int `json:"humanAttention,omitempty"`
 }
 
 // IsIdle reports whether no tracked operations, agent executions, non-agent
-// handles, or accepted webhook work remain in flight.
+// handles, accepted webhook work, producer passes, or admitted HTTP mutations
+// remain in flight.
 func (s InFlightSummary) IsIdle() bool {
 	return s.PendingOperations == 0 &&
 		s.BoundOperations == 0 &&
 		s.PendingSpawns == 0 &&
 		s.LiveExecutions == 0 &&
 		s.NonAgentTracked == 0 &&
-		s.WebhookPending == 0
+		s.WebhookPending == 0 &&
+		s.SchedulerPasses == 0 &&
+		s.HTTPMutations == 0 &&
+		s.DeferredRecovery == 0 &&
+		s.HumanAttention == 0
 }
 
 // ActiveTasks returns the number of active tasks currently running or claiming.

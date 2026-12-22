@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -212,8 +213,14 @@ type Runtime struct {
 	// ownershipAcquired remains true after CompleteStartup succeeds so stop
 	// still writes looperd.stopped. Admission is the sole ready Authority;
 	// this flag is not a mutation/claim gate.
-	ownershipAcquired bool
-	admission         *Admission
+	ownershipAcquired             bool
+	admission                     *Admission
+	deferredRecoveryPending       bool
+	humanAttentionRecoveryPending bool
+	schedulerPassInFlight         atomic.Int32
+	httpMutationsInFlight         atomic.Int32
+	deferredRecoveryInFlight      atomic.Int32
+	humanAttentionInFlight        atomic.Int32
 
 	// shutdownDrainErr is set by BeginShutdown when producer/handle drain fails.
 	// Stop retains SQLite when non-nil (ADR-0015 / #577).
@@ -661,12 +668,32 @@ func (r *Runtime) AllowSpawn() error {
 type DrainStatus struct {
 	Draining              bool            `json:"draining"`
 	Drained               bool            `json:"drained"`
+	Sealed                bool            `json:"sealed,omitempty"`
+	PID                   int             `json:"pid,omitempty"`
 	AdmissionState        AdmissionState  `json:"admissionState"`
 	Reason                string          `json:"reason,omitempty"`
 	StartedAt             *string         `json:"startedAt,omitempty"`
+	ContainmentError      string          `json:"containmentError,omitempty"`
 	ActiveTasks           int             `json:"activeTasks"`
 	WorktreeCleanupActive bool            `json:"worktreeCleanupActive,omitempty"`
 	InFlight              InFlightSummary `json:"inFlight"`
+}
+
+// TrackInFlightMutation accounts for an in-progress mutating HTTP request so
+// DrainStatus does not report idle while an already-admitted HTTP mutation
+// (e.g. destructive retry/worktree reset) is still running. Call before checking
+// AllowMutations and defer the returned release function.
+func (r *Runtime) TrackInFlightMutation() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.httpMutationsInFlight.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.httpMutationsInFlight.Add(-1)
+		})
+	}
 }
 
 // BeginDrain stops accepting new work (ready → draining) without canceling
@@ -674,7 +701,7 @@ type DrainStatus struct {
 // draining.
 func (r *Runtime) BeginDrain(reason string) (DrainStatus, error) {
 	if r == nil || r.admission == nil {
-		return DrainStatus{AdmissionState: AdmissionStopping}, ErrAdmissionStopping
+		return DrainStatus{AdmissionState: AdmissionStopping, PID: os.Getpid()}, ErrAdmissionStopping
 	}
 	if err := r.admission.BeginDrainAt(strings.TrimSpace(reason), r.now().UTC()); err != nil {
 		return r.DrainStatus(), err
@@ -691,11 +718,67 @@ func (r *Runtime) BeginDrain(reason string) (DrainStatus, error) {
 	return status, nil
 }
 
-// ResumeFromDrain reopens admission (draining → ready) and wakes the scheduler
+// SealDrain ensures the daemon is draining and, once confirmed idle with no
+// recorded containment failure, atomically transitions draining → stopping so a
+// concurrent ResumeFromDrain cannot reopen admission before SIGTERM/bootout.
+// When work is still in flight, returns (status, nil) with Sealed=false so the
+// caller can keep waiting.
+func (r *Runtime) SealDrain(reason string) (DrainStatus, error) {
+	if r == nil || r.admission == nil {
+		return DrainStatus{AdmissionState: AdmissionStopping, PID: os.Getpid()}, ErrAdmissionStopping
+	}
+	trimmed := strings.TrimSpace(reason)
+	if state, _, _, _ := r.admission.DrainSnapshot(); state == AdmissionReady {
+		if err := r.admission.BeginDrainAt(trimmed, r.now().UTC()); err != nil {
+			return r.DrainStatus(), err
+		}
+	}
+
+	status, epochBefore, stable := r.drainStatusSnapshot()
+	if status.ContainmentError != "" {
+		return status, fmt.Errorf("cannot complete drain: containment failure recorded: %s", status.ContainmentError)
+	}
+	if status.AdmissionState == AdmissionStopping {
+		if status.InFlight.IsIdle() && !status.WorktreeCleanupActive {
+			status.Drained = true
+			status.Sealed = true
+			return status, nil
+		}
+		return status, ErrAdmissionStopping
+	}
+	if !status.Draining {
+		return status, fmt.Errorf("%w: cannot seal drain from %s", ErrAdmissionIllegalMove, status.AdmissionState)
+	}
+	if !stable || !status.Drained {
+		return status, nil
+	}
+
+	sealReason := trimmed
+	if sealReason == "" {
+		sealReason = status.Reason
+	}
+	if err := r.admission.SealDrainForShutdown(epochBefore, sealReason); err != nil {
+		return r.DrainStatus(), err
+	}
+	status.AdmissionState = AdmissionStopping
+	status.Draining = false
+	status.Drained = true
+	status.Sealed = true
+	if r.logger != nil {
+		r.logger.Info("looperd runtime drain sealed for shutdown", map[string]any{
+			"reason": sealReason,
+			"pid":    status.PID,
+		})
+	}
+	return status, nil
+}
+
+// ResumeFromDrain reopens admission (draining → ready), replays any startup
+// recovery passes that were deferred while draining, and wakes the scheduler
 // so queued work resumes immediately. Idempotent when already ready.
 func (r *Runtime) ResumeFromDrain(reason string) (DrainStatus, error) {
 	if r == nil || r.admission == nil {
-		return DrainStatus{AdmissionState: AdmissionStopping}, ErrAdmissionStopping
+		return DrainStatus{AdmissionState: AdmissionStopping, PID: os.Getpid()}, ErrAdmissionStopping
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -703,6 +786,22 @@ func (r *Runtime) ResumeFromDrain(reason string) (DrainStatus, error) {
 	}
 	if err := r.admission.ResumeFromDrain(reason); err != nil {
 		return r.DrainStatus(), err
+	}
+
+	r.mu.Lock()
+	runDeferredRecovery := r.deferredRecoveryPending
+	r.deferredRecoveryPending = false
+	gateway := r.githubGateway
+	runHumanAttentionRecovery := r.humanAttentionRecoveryPending
+	r.humanAttentionRecoveryPending = false
+	repos := r.services.Repositories
+	r.mu.Unlock()
+
+	if runDeferredRecovery && gateway != nil {
+		r.startDeferredReviewerRecovery(gateway)
+	}
+	if runHumanAttentionRecovery && repos != nil {
+		r.scheduleHumanAttentionRecoveryNotify(repos)
 	}
 
 	r.TriggerSchedulerTick()
@@ -717,39 +816,62 @@ func (r *Runtime) ResumeFromDrain(reason string) (DrainStatus, error) {
 
 // DrainStatus returns the current drain status and in-flight work counts.
 func (r *Runtime) DrainStatus() DrainStatus {
-	if r == nil || r.admission == nil {
-		return DrainStatus{AdmissionState: AdmissionStopping}
-	}
-	state, reason, startedAt := r.admission.DrainSnapshot()
-	inFlight := r.activeExecutions.InFlightSummary()
-
-	r.mu.RLock()
-	cleanupActive := r.worktreeCleanupRunning
-	forwarder := r.webhookForwarder
-	r.mu.RUnlock()
-
-	if forwarder != nil {
-		stats := forwarder.Stats()
-		inFlight.WebhookPending = stats.InFlight + stats.Queued
-	}
-
-	draining := state == AdmissionDraining
-	status := DrainStatus{
-		Draining:              draining,
-		Drained:               draining && inFlight.IsIdle() && !cleanupActive,
-		AdmissionState:        state,
-		ActiveTasks:           inFlight.ActiveTasks(),
-		WorktreeCleanupActive: cleanupActive,
-		InFlight:              inFlight,
-	}
-	if draining {
-		status.Reason = reason
-		if startedAt != nil {
-			formatted := formatJavaScriptISOString(startedAt.UTC())
-			status.StartedAt = &formatted
-		}
-	}
+	status, _, _ := r.drainStatusSnapshot()
 	return status
+}
+
+func (r *Runtime) drainStatusSnapshot() (DrainStatus, uint64, bool) {
+	if r == nil || r.admission == nil {
+		return DrainStatus{AdmissionState: AdmissionStopping, PID: os.Getpid()}, 0, false
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		state, reason, startedAt, epochBefore := r.admission.DrainSnapshot()
+		inFlight := r.activeExecutions.InFlightSummary()
+		inFlight.SchedulerPasses = int(r.schedulerPassInFlight.Load())
+		inFlight.HTTPMutations = int(r.httpMutationsInFlight.Load())
+		inFlight.DeferredRecovery = int(r.deferredRecoveryInFlight.Load())
+		inFlight.HumanAttention = int(r.humanAttentionInFlight.Load())
+
+		r.mu.RLock()
+		cleanupActive := r.worktreeCleanupRunning
+		forwarder := r.webhookForwarder
+		r.mu.RUnlock()
+
+		if forwarder != nil {
+			stats := forwarder.Stats()
+			inFlight.WebhookPending = stats.InFlight + stats.Queued
+		}
+
+		containmentErr := r.activeExecutions.NonAgentDrainErr()
+		stateAfter, _, _, epochAfter := r.admission.DrainSnapshot()
+		stable := state == stateAfter && epochBefore == epochAfter
+		if !stable && attempt == 0 {
+			continue
+		}
+
+		draining := state == AdmissionDraining
+		status := DrainStatus{
+			Draining:              draining,
+			Drained:               draining && stable && inFlight.IsIdle() && !cleanupActive && containmentErr == nil,
+			PID:                   os.Getpid(),
+			AdmissionState:        state,
+			ActiveTasks:           inFlight.ActiveTasks(),
+			WorktreeCleanupActive: cleanupActive,
+			InFlight:              inFlight,
+		}
+		if containmentErr != nil {
+			status.ContainmentError = containmentErr.Error()
+		}
+		if draining {
+			status.Reason = reason
+			if startedAt != nil {
+				formatted := formatJavaScriptISOString(startedAt.UTC())
+				status.StartedAt = &formatted
+			}
+		}
+		return status, epochBefore, stable
+	}
+	return DrainStatus{AdmissionState: r.AdmissionState(), PID: os.Getpid()}, 0, false
 }
 
 // WithAllowClaim runs fn only while claim admission is open, holding the
@@ -1671,8 +1793,12 @@ func (r *Runtime) startDeferredReviewerRecovery(githubGateway *githubinfra.Gatew
 	// Refuse to arm recovery once shutdown has begun or admission is no longer
 	// ready. BeginShutdown may already have observed recoveryCancel==nil; starting
 	// a live goroutine afterward would let requeue persist work while stopping
-	// (and stopDeferredReviewerRecovery may already have passed).
+	// (and stopDeferredReviewerRecovery may already have passed). If draining
+	// raced right after MarkReady, mark pending so ResumeFromDrain replays it.
 	if r.stopped || r.admission == nil || r.admission.State() != AdmissionReady {
+		if !r.stopped && r.admission != nil && r.admission.State() == AdmissionDraining {
+			r.deferredRecoveryPending = true
+		}
 		r.mu.Unlock()
 		cancel()
 		return
@@ -1685,10 +1811,17 @@ func (r *Runtime) startDeferredReviewerRecovery(githubGateway *githubinfra.Gatew
 	// assigning recoveryCancel, it missed cancel. If admission is no longer
 	// ready, cancel immediately so the goroutine is born canceled.
 	if err := r.AllowClaim(); err != nil {
+		if errors.Is(err, ErrAdmissionDraining) {
+			r.mu.Lock()
+			r.deferredRecoveryPending = true
+			r.mu.Unlock()
+		}
 		cancel()
 	}
 
+	r.deferredRecoveryInFlight.Add(1)
 	go func(repositories *storage.Repositories) {
+		defer r.deferredRecoveryInFlight.Add(-1)
 		defer close(done)
 		if err := ctx.Err(); err != nil {
 			return
@@ -1696,6 +1829,11 @@ func (r *Runtime) startDeferredReviewerRecovery(githubGateway *githubinfra.Gatew
 		// Deferred recovery requeues without AllowClaim on the scheduler path;
 		// refuse when admission already closed after MarkReady/shutdown race.
 		if err := r.AllowClaim(); err != nil {
+			if errors.Is(err, ErrAdmissionDraining) {
+				r.mu.Lock()
+				r.deferredRecoveryPending = true
+				r.mu.Unlock()
+			}
 			return
 		}
 		requeued, err := r.runDeferredReviewerRecovery(ctx, repositories, githubGateway, r.now().UTC())
@@ -1741,14 +1879,14 @@ func (r *Runtime) stopDeferredReviewerRecovery() {
 
 // admissionRefusesDeferredRequeue reports whether deferred recovery must not
 // persist queue/loop requeues. Stopping and degraded are hard refusals;
-// starting is allowed only for direct unit-test helpers (production arms
-// deferred recovery only after MarkReady via startDeferredReviewerRecovery).
+// already-started deferred recovery is allowed to finish during draining under
+// deferredRecoveryInFlight accounting (new claims remain blocked by AllowClaim).
 func (r *Runtime) admissionRefusesDeferredRequeue() bool {
 	if r == nil || r.admission == nil {
 		return true
 	}
 	switch r.admission.State() {
-	case AdmissionDraining, AdmissionStopping, AdmissionDegraded:
+	case AdmissionStopping, AdmissionDegraded:
 		return true
 	default:
 		return false
@@ -1817,6 +1955,11 @@ func (r *Runtime) TriggerSchedulerClaim() {
 }
 
 func (r *Runtime) executeSchedulerTick(ctx context.Context) {
+	// Track before consulting AllowClaim so an already-admitted tick (discovery
+	// or HITL poll) is always visible to DrainStatus without a check-then-track gap.
+	r.schedulerPassInFlight.Add(1)
+	defer r.schedulerPassInFlight.Add(-1)
+
 	r.mu.RLock()
 	services := r.services
 	tick := r.runSchedulerTick
@@ -1844,6 +1987,9 @@ func (r *Runtime) executeDefaultSchedulerTick(ctx context.Context, services Serv
 }
 
 func (r *Runtime) executeSchedulerClaimPass(ctx context.Context) {
+	r.schedulerPassInFlight.Add(1)
+	defer r.schedulerPassInFlight.Add(-1)
+
 	// Claim is a projection of admission — refuse before any durable claim.
 	if err := r.AllowClaim(); err != nil {
 		return

@@ -79,6 +79,7 @@ type Admission struct {
 	state          AdmissionState
 	reason         string
 	drainStartedAt *time.Time
+	epoch          uint64
 }
 
 // NewAdmission starts in starting; recovery/CompleteStartup must move it to ready.
@@ -106,20 +107,13 @@ func (a *Admission) Reason() string {
 	return a.reason
 }
 
-// StateAndReason atomically returns the current admission state and reason.
-func (a *Admission) StateAndReason() (AdmissionState, string) {
+// DrainSnapshot atomically returns admission state, reason, drain start time,
+// and the transition epoch. Callers comparing epochs before and after reading
+// external counters can detect concurrent state changes without holding a.mu
+// across other locks.
+func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time, uint64) {
 	if a == nil {
-		return AdmissionStopping, ""
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.state, a.reason
-}
-
-// DrainSnapshot atomically returns admission state, reason, and drain start time.
-func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time) {
-	if a == nil {
-		return AdmissionStopping, "", nil
+		return AdmissionStopping, "", nil, 0
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -128,7 +122,7 @@ func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time) {
 		ts := *a.drainStartedAt
 		startedCopy = &ts
 	}
-	return a.state, a.reason, startedCopy
+	return a.state, a.reason, startedCopy, a.epoch
 }
 
 // legalAdmissionTransition documents the allowed graph in code.
@@ -153,6 +147,31 @@ func legalAdmissionTransition(from, to AdmissionState) bool {
 	}
 }
 
+// applyTransitionLocked applies a validated transition while holding a.mu.
+func (a *Admission) applyTransitionLocked(to AdmissionState, reason string, now time.Time) {
+	changed := a.state != to
+	a.state = to
+	if changed {
+		a.epoch++
+	}
+	if to == AdmissionDraining {
+		if a.drainStartedAt == nil {
+			ts := now.UTC()
+			a.drainStartedAt = &ts
+		}
+		if reason != "" {
+			a.reason = reason
+		} else if changed && a.reason == "" {
+			a.reason = "operator drain requested"
+		}
+		return
+	}
+	a.drainStartedAt = nil
+	if reason != "" {
+		a.reason = reason
+	}
+}
+
 // Transition applies a legal state change. Illegal moves return
 // ErrAdmissionIllegalMove without changing state.
 func (a *Admission) Transition(to AdmissionState, reason string) error {
@@ -164,19 +183,30 @@ func (a *Admission) Transition(to AdmissionState, reason string) error {
 	if !legalAdmissionTransition(a.state, to) {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, to)
 	}
-	a.state = to
-	if to != AdmissionDraining {
-		a.drainStartedAt = nil
-	}
-	if reason != "" {
-		a.reason = reason
-	}
+	a.applyTransitionLocked(to, reason, time.Now().UTC())
 	return nil
 }
 
-// MarkReady is starting → ready after CompleteStartup recovery finishes.
+// MarkReady is strictly starting → ready after CompleteStartup recovery
+// finishes (idempotent when already ready). Reopening from draining must use
+// ResumeFromDrain.
 func (a *Admission) MarkReady(reason string) error {
-	return a.Transition(AdmissionReady, reason)
+	if a == nil {
+		return ErrAdmissionStopping
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == AdmissionReady {
+		if reason != "" {
+			a.reason = reason
+		}
+		return nil
+	}
+	if a.state != AdmissionStarting {
+		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionReady)
+	}
+	a.applyTransitionLocked(AdmissionReady, reason, time.Now().UTC())
+	return nil
 }
 
 // BeginDrain transitions ready → draining (idempotent when already draining).
@@ -204,14 +234,10 @@ func (a *Admission) BeginDrainAt(reason string, now time.Time) error {
 	if a.state != AdmissionReady {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionDraining)
 	}
-	a.state = AdmissionDraining
-	ts := now.UTC()
-	a.drainStartedAt = &ts
-	if reason != "" {
-		a.reason = reason
-	} else {
-		a.reason = "operator drain requested"
+	if reason == "" {
+		reason = "operator drain requested"
 	}
+	a.applyTransitionLocked(AdmissionDraining, reason, now)
 	return nil
 }
 
@@ -230,11 +256,27 @@ func (a *Admission) ResumeFromDrain(reason string) error {
 	if a.state != AdmissionDraining {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionReady)
 	}
-	a.state = AdmissionReady
-	a.drainStartedAt = nil
-	if reason != "" {
-		a.reason = reason
+	a.applyTransitionLocked(AdmissionReady, reason, time.Now().UTC())
+	return nil
+}
+
+// SealDrainForShutdown atomically transitions draining → stopping only if the
+// admission state is still draining at expectedEpoch. This prevents a
+// concurrent ResumeFromDrain between drain-idle observation and SIGTERM/bootout
+// from reopening work admission.
+func (a *Admission) SealDrainForShutdown(expectedEpoch uint64, reason string) error {
+	if a == nil {
+		return ErrAdmissionStopping
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state != AdmissionDraining || a.epoch != expectedEpoch {
+		return fmt.Errorf("%w: cannot seal drain from %s (epoch %d != %d)", ErrAdmissionIllegalMove, a.state, a.epoch, expectedEpoch)
+	}
+	if reason == "" {
+		reason = "drain sealed for shutdown"
+	}
+	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
 	return nil
 }
 
@@ -254,11 +296,7 @@ func (a *Admission) BeginShutdown(reason string) error {
 	if !legalAdmissionTransition(a.state, AdmissionStopping) {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionStopping)
 	}
-	a.state = AdmissionStopping
-	a.drainStartedAt = nil
-	if reason != "" {
-		a.reason = reason
-	}
+	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
 	return nil
 }
 
@@ -283,13 +321,7 @@ func (a *Admission) TransitionThen(to AdmissionState, reason string, then func()
 	if !legalAdmissionTransition(a.state, to) {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, to)
 	}
-	a.state = to
-	if to != AdmissionDraining {
-		a.drainStartedAt = nil
-	}
-	if reason != "" {
-		a.reason = reason
-	}
+	a.applyTransitionLocked(to, reason, time.Now().UTC())
 	if then != nil {
 		then()
 	}
@@ -319,11 +351,7 @@ func (a *Admission) BeginShutdownThen(reason string, then func()) error {
 	if !legalAdmissionTransition(a.state, AdmissionStopping) {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionStopping)
 	}
-	a.state = AdmissionStopping
-	a.drainStartedAt = nil
-	if reason != "" {
-		a.reason = reason
-	}
+	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
 	if then != nil {
 		then()
 	}

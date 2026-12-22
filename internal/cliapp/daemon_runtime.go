@@ -497,22 +497,17 @@ func daemonSpawnEnvNeedsCWD(env []string) bool {
 func (r *commandRuntime) daemonRestart(cmd *cobra.Command, args []string) error {
 	_ = args
 
-	drain := getBoolFlag(cmd, "drain")
-	timeoutRaw := strings.TrimSpace(getStringFlag(cmd, "timeout"))
-	if !drain && timeoutRaw != "" {
-		return fmt.Errorf("--timeout requires --drain")
-	}
-	timeout, err := parseOptionalDrainTimeout(timeoutRaw)
+	opts, err := parseDrainStopFlags(cmd)
 	if err != nil {
 		return err
 	}
-	if drain {
-		if err := r.drainBeforeStop(cmd.Context(), cmd.OutOrStdout(), "daemon restart --drain", timeout); err != nil {
-			return err
-		}
-	}
 
-	stopped, err := r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), true)
+	var stopped bool
+	if opts.drain {
+		stopped, err = r.stopDaemonWithDrain(cmd.Context(), cmd.OutOrStdout(), true, "daemon restart --drain", opts.timeout)
+	} else {
+		stopped, err = r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), true)
+	}
 	if err != nil {
 		return err
 	}
@@ -528,19 +523,13 @@ func (r *commandRuntime) daemonRestart(cmd *cobra.Command, args []string) error 
 func (r *commandRuntime) daemonStop(cmd *cobra.Command, args []string) error {
 	_ = args
 
-	drain := getBoolFlag(cmd, "drain")
-	timeoutRaw := strings.TrimSpace(getStringFlag(cmd, "timeout"))
-	if !drain && timeoutRaw != "" {
-		return fmt.Errorf("--timeout requires --drain")
-	}
-	timeout, err := parseOptionalDrainTimeout(timeoutRaw)
+	opts, err := parseDrainStopFlags(cmd)
 	if err != nil {
 		return err
 	}
-	if drain {
-		if err := r.drainBeforeStop(cmd.Context(), cmd.OutOrStdout(), "daemon stop --drain", timeout); err != nil {
-			return err
-		}
+	if opts.drain {
+		_, err = r.stopDaemonWithDrain(cmd.Context(), cmd.OutOrStdout(), false, "daemon stop --drain", opts.timeout)
+		return err
 	}
 
 	_, err = r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), false)
@@ -617,23 +606,8 @@ func (r *commandRuntime) stopDaemonProcess(ctx context.Context, out io.Writer, s
 		return false, nil
 	}
 
-	if err := r.killProcess(existingPID, int(syscall.SIGTERM)); err != nil {
-		return false, fmt.Errorf("stop looperd pid %d: %w", existingPID, err)
-	}
-	if err := r.waitForProcessExit(existingPID, 2*time.Second, 100*time.Millisecond); err != nil {
-		return false, err
-	}
-	r.removePIDFile(pidFilePath)
-	if state != nil {
-		now := time.Now().UTC()
-		state.LastExit = &daemonLifecycleExitState{At: now, Reason: "stopped by looper daemon stop", LogPath: state.Logs.Main}
-		state.PID = 0
-		_ = r.writeDaemonLifecycleState(statePath, *state)
-	}
-	if _, err := fmt.Fprintf(out, "Stopped looperd pid %d\n", existingPID); err != nil {
-		return false, err
-	}
-	return true, nil
+	loaded, _ := r.loadConfig()
+	return r.stopForegroundDaemonPID(out, loaded, existingPID, pidFilePath, statePath, state, false)
 }
 
 func (r *commandRuntime) daemonLogs(cmd *cobra.Command, args []string) error {

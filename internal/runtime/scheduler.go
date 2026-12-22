@@ -5144,10 +5144,11 @@ func runOwnedQueueClaims(ctx context.Context, owned []ownedQueueClaim, input def
 					// Retain ownership — do not Release.
 					return
 				}
-				lease.Release()
 			}
 			// Best-effort operator notify for durable human-attention parks.
-			// Never affects claim finalization or recovery.
+			// Never affects claim finalization or recovery. Dispatch before
+			// lease.Release() so humanAttentionInFlight increments before
+			// boundOps can drop to zero during drain.
 			//
 			// The dispatch ctx is WithoutCancel so finalize survives shutdown;
 			// do not keep notification transports on that detached lifetime.
@@ -5157,6 +5158,9 @@ func runOwnedQueueClaims(ctx context.Context, owned []ownedQueueClaim, input def
 			// callback that uses the provided ctx.
 			if input.NotifyHumanAttention != nil && item.LoopID != nil {
 				input.NotifyHumanAttention(ctx, *item.LoopID)
+			}
+			if lease != nil {
+				lease.Release()
 			}
 			if runErr != nil && input.Logger != nil {
 				input.Logger.Warn("scheduler queue item failed", map[string]any{"type": item.Type, "queueItemId": item.ID, "error": runErr.Error()})

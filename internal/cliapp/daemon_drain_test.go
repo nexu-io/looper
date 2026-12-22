@@ -298,10 +298,25 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain":
+			var req daemonDrainRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if drainPolls.Load() >= 2 && req.Seal {
+				recordEvent("drain:seal")
+				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+					Draining:       false,
+					Drained:        true,
+					Sealed:         true,
+					PID:            1234,
+					AdmissionState: "stopping",
+					ActiveTasks:    0,
+				}))
+				return
+			}
 			recordEvent("drain:start")
 			writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
 				Draining:       true,
 				Drained:        false,
+				PID:            1234,
 				AdmissionState: "draining",
 				ActiveTasks:    1,
 			}))
@@ -432,7 +447,7 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 		t.Fatalf("Run([daemon restart --drain]) exitCode = %d, want 0; stderr=%q stdout=%q", exitCode, stderr.String(), stdout.String())
 	}
 
-	wantOrder := []string{"drain:start", "drain:poll:active", "drain:poll:done", "sigterm:1234", "spawn:2233"}
+	wantOrder := []string{"drain:start", "drain:poll:active", "drain:poll:done", "drain:seal", "sigterm:1234", "spawn:2233"}
 	if strings.Join(events, ",") != strings.Join(wantOrder, ",") {
 		t.Fatalf("event order = %v, want %v", events, wantOrder)
 	}
@@ -575,5 +590,449 @@ func TestStatusHumanShowsDrainingDetails(t *testing.T) {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("status stdout missing %q:\n%s", want, stdout)
 		}
+	}
+}
+
+// Regression (review P1 #1): stale lifecycle state PID 100 + live PID file PID 200
+// must STILL drain PID 200 before sending SIGTERM, and live state PID 200 with a
+// missing PID file must STILL drain AND stop PID 200.
+func TestDaemonStopWithDrainResolvesStateAndPIDFileMismatches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stale state pid with live pidfile drains before SIGTERM", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		managedPath := filepath.Join(homeDir, ".looper", "bin", "looperd")
+		var drained, sigtermed atomic.Bool
+		alive200 := true
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain" {
+				drained.Store(true)
+				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+					Drained:        true,
+					Sealed:         true,
+					PID:            200,
+					AdmissionState: "stopping",
+				}))
+				return
+			}
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "foreground"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir: homeDir,
+			Stdout:  stdout,
+			Stderr:  stderr,
+			ReadFile: func(path string) ([]byte, error) {
+				if strings.HasSuffix(path, "looperd.state.json") {
+					return []byte(`{"schemaVersion":1,"mode":"foreground","pid":100}`), nil
+				}
+				if strings.HasSuffix(path, "looperd.pid") {
+					return []byte("200\n"), nil
+				}
+				return nil, os.ErrNotExist
+			},
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if command == "ps" && len(args) >= 2 && args[1] == "200" {
+					return commandExecutionResult{Stdout: managedPath + "\n", ExitCode: 0}, nil
+				}
+				return commandExecutionResult{ExitCode: 1}, nil
+			},
+			KillProcess: func(pid int, signal int) error {
+				if pid == 100 {
+					return os.ErrProcessDone
+				}
+				if pid == 200 && signal == 0 {
+					if !alive200 {
+						return os.ErrProcessDone
+					}
+					return nil
+				}
+				if pid == 200 && signal == 15 {
+					if !drained.Load() {
+						t.Error("SIGTERM sent to PID 200 before drain!")
+					}
+					sigtermed.Store(true)
+					alive200 = false
+					return nil
+				}
+				return nil
+			},
+			WriteFile:  func(string, []byte, os.FileMode) error { return nil },
+			MkdirAll:   func(string, os.FileMode) error { return nil },
+			RemoveFile: func(string) error { return nil },
+			Sleep:      func(time.Duration) {},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode != 0 {
+			t.Fatalf("exitCode = %d, want 0; stderr=%q", exitCode, stderr.String())
+		}
+		if !drained.Load() || !sigtermed.Load() {
+			t.Fatalf("drained=%v sigtermed=%v, want both true", drained.Load(), sigtermed.Load())
+		}
+	})
+
+	t.Run("live state pid with missing pidfile drains and stops that pid", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		managedPath := filepath.Join(homeDir, ".looper", "bin", "looperd")
+		var drained, sigtermed atomic.Bool
+		alive200 := true
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain" {
+				drained.Store(true)
+				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+					Drained:        true,
+					Sealed:         true,
+					PID:            200,
+					AdmissionState: "stopping",
+				}))
+				return
+			}
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "foreground"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir: homeDir,
+			Stdout:  stdout,
+			Stderr:  stderr,
+			ReadFile: func(path string) ([]byte, error) {
+				if strings.HasSuffix(path, "looperd.state.json") {
+					return []byte(`{"schemaVersion":1,"mode":"foreground","pid":200}`), nil
+				}
+				return nil, os.ErrNotExist
+			},
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if command == "ps" && len(args) >= 2 && args[1] == "200" {
+					return commandExecutionResult{Stdout: managedPath + "\n", ExitCode: 0}, nil
+				}
+				return commandExecutionResult{ExitCode: 1}, nil
+			},
+			KillProcess: func(pid int, signal int) error {
+				if pid == 200 && signal == 0 {
+					if !alive200 {
+						return os.ErrProcessDone
+					}
+					return nil
+				}
+				if pid == 200 && signal == 15 {
+					sigtermed.Store(true)
+					alive200 = false
+					return nil
+				}
+				return nil
+			},
+			WriteFile:  func(string, []byte, os.FileMode) error { return nil },
+			MkdirAll:   func(string, os.FileMode) error { return nil },
+			RemoveFile: func(string) error { return nil },
+			Sleep:      func(time.Duration) {},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode != 0 {
+			t.Fatalf("exitCode = %d, want 0; stderr=%q", exitCode, stderr.String())
+		}
+		if !drained.Load() || !sigtermed.Load() {
+			t.Fatalf("drained=%v sigtermed=%v, want both true", drained.Load(), sigtermed.Load())
+		}
+	})
+}
+
+// Regression (review P1 #2): launchctl inspection failure must fail closed and
+// never proceed to launchctl bootout under --drain.
+func TestDaemonStopWithDrainLaunchdInspectionFailureNeverBootsOut(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	var bootoutCalled atomic.Bool
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"server": map[string]any{"host": "127.0.0.1", "port": 1},
+		"daemon": map[string]any{"mode": "launchd"},
+	})
+	_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	app := New(Deps{
+		HomeDir:  homeDir,
+		Platform: "darwin",
+		Stdout:   stdout,
+		Stderr:   stderr,
+		LookPath: func(file string) (string, error) {
+			if file == "launchctl" {
+				return "/bin/launchctl", nil
+			}
+			return "", os.ErrNotExist
+		},
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+			if len(args) > 0 && args[0] == "print" {
+				return commandExecutionResult{ExitCode: 113, Stderr: "temporary IPC error"}, nil
+			}
+			if len(args) > 0 && args[0] == "bootout" {
+				bootoutCalled.Store(true)
+			}
+			return commandExecutionResult{ExitCode: 0}, nil
+		},
+	})
+
+	exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+	if exitCode == 0 {
+		t.Fatal("expected non-zero exit when launchd inspection fails under --drain")
+	}
+	if bootoutCalled.Load() {
+		t.Fatal("launchctl bootout was called after launchd inspection failed")
+	}
+}
+
+// Regression (review P1 #3 & #4):
+// - Concurrent undrain before seal aborts stop without sending SIGTERM.
+// - Containment failure aborts stop immediately without waiting or sending SIGTERM.
+// - PID mismatch between resolved target and drained daemon aborts without SIGTERM.
+func TestDaemonStopWithDrainSealGuardsAbortBeforeSIGTERM(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		handler   http.HandlerFunc
+		wantError string
+	}{
+		{
+			name: "concurrent undrain before seal",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					var req daemonDrainRequestBody
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					if req.Seal {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_ = json.NewEncoder(w).Encode(pkgapi.Failure("req_err", pkgapi.ErrorCodeServiceUnavailable, "illegal admission state transition: ready → stopping", nil))
+						return
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			wantError: "illegal admission state transition",
+		},
+		{
+			name: "containment failure recorded",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+					Draining:         true,
+					Drained:          false,
+					PID:              1234,
+					AdmissionState:   "draining",
+					ContainmentError: "pgid 9999 survived SIGKILL",
+				}))
+			},
+			wantError: "containment failure recorded",
+		},
+		{
+			name: "daemon pid changed during drain",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+					Drained:        true,
+					Sealed:         true,
+					PID:            9999,
+					AdmissionState: "stopping",
+				}))
+			},
+			wantError: "daemon PID changed during drain",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			homeDir := t.TempDir()
+			managedPath := filepath.Join(homeDir, ".looper", "bin", "looperd")
+			var sigtermCalled atomic.Bool
+
+			server := httptest.NewServer(tc.handler)
+			defer server.Close()
+
+			parsedURL, _ := url.Parse(server.URL)
+			port, _ := strconv.Atoi(parsedURL.Port())
+			configPath := filepath.Join(t.TempDir(), "config.json")
+			rawCfg, _ := json.Marshal(map[string]any{
+				"server": map[string]any{"host": "127.0.0.1", "port": port},
+				"daemon": map[string]any{"mode": "foreground"},
+			})
+			_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+			stdout := &bytes.Buffer{}
+			stderr := &bytes.Buffer{}
+			app := New(Deps{
+				HomeDir: homeDir,
+				Stdout:  stdout,
+				Stderr:  stderr,
+				ReadFile: func(path string) ([]byte, error) {
+					if strings.HasSuffix(path, "looperd.pid") {
+						return []byte("1234\n"), nil
+					}
+					return nil, os.ErrNotExist
+				},
+				RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+					if command == "ps" && len(args) >= 2 && args[1] == "1234" {
+						return commandExecutionResult{Stdout: managedPath + "\n", ExitCode: 0}, nil
+					}
+					return commandExecutionResult{ExitCode: 1}, nil
+				},
+				KillProcess: func(pid int, signal int) error {
+					if pid == 1234 && signal == 0 {
+						return nil
+					}
+					if signal == 15 {
+						sigtermCalled.Store(true)
+					}
+					return nil
+				},
+				Sleep: func(time.Duration) {},
+			})
+
+			exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+			if exitCode == 0 {
+				t.Fatalf("expected non-zero exit for %s", tc.name)
+			}
+			if sigtermCalled.Load() {
+				t.Fatalf("SIGTERM was sent during %s", tc.name)
+			}
+			if !strings.Contains(stderr.String(), tc.wantError) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), tc.wantError)
+			}
+		})
+	}
+}
+
+// Regression (review P2 #10 & #11):
+//   - Late HTTP response after --timeout expires does not proceed to SIGTERM.
+//   - When server.baseUrl points elsewhere, timeout guidance names --local, and
+//     `looper daemon undrain --local` hits the local host:port.
+func TestDaemonDrainStrictTimeoutAndLocalFlag(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	managedPath := filepath.Join(homeDir, ".looper", "bin", "looperd")
+	var sigtermCalled atomic.Bool
+	var localUndrainCalled atomic.Bool
+
+	localServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/daemon/undrain" {
+			localUndrainCalled.Store(true)
+			writeEnvelope(t, w, pkgapi.Success("req_undrain", daemonDrainStatus{
+				Draining:       false,
+				AdmissionState: "ready",
+			}))
+			return
+		}
+		if r.Method == http.MethodPost {
+			writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+				Draining:       true,
+				Drained:        false,
+				PID:            1234,
+				AdmissionState: "draining",
+				ActiveTasks:    1,
+			}))
+			return
+		}
+		// Simulate a late GET response arriving after timeout has expired.
+		time.Sleep(80 * time.Millisecond)
+		writeEnvelope(t, w, pkgapi.Success("req_late", daemonDrainStatus{
+			Draining:       true,
+			Drained:        true,
+			PID:            1234,
+			AdmissionState: "draining",
+			ActiveTasks:    0,
+		}))
+	}))
+	defer localServer.Close()
+
+	parsedURL, _ := url.Parse(localServer.URL)
+	port, _ := strconv.Atoi(parsedURL.Port())
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"server": map[string]any{
+			"host":    "127.0.0.1",
+			"port":    port,
+			"baseUrl": "http://127.0.0.1:1", // distinct remote/proxy baseUrl
+		},
+		"daemon": map[string]any{"mode": "foreground"},
+	})
+	_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+	stdout := &bytes.Buffer{}
+	stderr := &bytes.Buffer{}
+	app := New(Deps{
+		HomeDir: homeDir,
+		Stdout:  stdout,
+		Stderr:  stderr,
+		ReadFile: func(path string) ([]byte, error) {
+			if strings.HasSuffix(path, "looperd.pid") {
+				return []byte("1234\n"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+			if command == "ps" && len(args) >= 2 && args[1] == "1234" {
+				return commandExecutionResult{Stdout: managedPath + "\n", ExitCode: 0}, nil
+			}
+			return commandExecutionResult{ExitCode: 1}, nil
+		},
+		KillProcess: func(pid int, signal int) error {
+			if pid == 1234 && signal == 0 {
+				return nil
+			}
+			if signal == 15 {
+				sigtermCalled.Store(true)
+			}
+			return nil
+		},
+		Sleep: func(time.Duration) {},
+	})
+
+	exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--timeout", "30ms", "--config", configPath})
+	if exitCode == 0 {
+		t.Fatal("expected timeout error on late response")
+	}
+	if sigtermCalled.Load() {
+		t.Fatal("SIGTERM was sent despite timeout expiring during poll")
+	}
+	if !strings.Contains(stderr.String(), "looper daemon undrain --local") {
+		t.Fatalf("stderr = %q, want --local recovery guidance when baseUrl differs", stderr.String())
+	}
+
+	// Verify `looper daemon undrain --local` hits localServer rather than baseUrl.
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = app.Run(context.Background(), []string{"daemon", "undrain", "--local", "--config", configPath})
+	if exitCode != 0 || !localUndrainCalled.Load() {
+		t.Fatalf("daemon undrain --local exitCode=%d localCalled=%v stderr=%q", exitCode, localUndrainCalled.Load(), stderr.String())
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nexu-io/looper/internal/config"
 	looperdruntime "github.com/nexu-io/looper/internal/runtime"
@@ -56,6 +57,8 @@ func TestDaemonDrainHTTPContract(t *testing.T) {
 	if err := rt.CompleteStartup(context.Background()); err != nil {
 		t.Fatalf("CompleteStartup() error = %v", err)
 	}
+	_ = rt.WaitForDeferredReviewerRecovery(context.Background())
+	_ = rt.WaitForHumanAttentionRecoveryNotify(context.Background())
 
 	// GET /api/v1/daemon/drain while ready reports draining=false.
 	rec = httptest.NewRecorder()
@@ -71,11 +74,12 @@ func TestDaemonDrainHTTPContract(t *testing.T) {
 		t.Fatalf("initial drain status = %#v, want draining=false ready", *drainEnv.Data)
 	}
 
-	// Hold an active operation lease so drain initially reports activeTasks=1, drained=false.
+	// Hold an active operation lease so drain initially reports activeTasks>=1, drained=false.
 	opLease, err := rt.Services().ActiveExecutions.AdmitOperation(context.Background(), looperdruntime.OperationMeta{ClaimedBy: "scheduler"})
 	if err != nil {
 		t.Fatalf("AdmitOperation() error = %v", err)
 	}
+	defer opLease.Release()
 	loopID := "loop_http_drain"
 	if _, err := opLease.BindClaim(storage.QueueItemRecord{ID: "qi_http_drain", LoopID: &loopID}); err != nil {
 		t.Fatalf("BindClaim() error = %v", err)
@@ -98,8 +102,8 @@ func TestDaemonDrainHTTPContract(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &drainEnv); err != nil || drainEnv.Data == nil {
 		t.Fatalf("decode drain response failed: err=%v body=%s", err, rec.Body.String())
 	}
-	if !drainEnv.Data.Draining || drainEnv.Data.Drained || drainEnv.Data.ActiveTasks != 1 || drainEnv.Data.Reason != "planned restart" {
-		t.Fatalf("drain response = %#v, want draining=true drained=false activeTasks=1", *drainEnv.Data)
+	if !drainEnv.Data.Draining || drainEnv.Data.Drained || drainEnv.Data.InFlight.BoundOperations != 1 || drainEnv.Data.ActiveTasks < 1 || drainEnv.Data.Reason != "planned restart" {
+		t.Fatalf("drain response = %#v, want draining=true drained=false boundOperations=1 activeTasks>=1", *drainEnv.Data)
 	}
 
 	// Idempotent second POST /api/v1/daemon/drain succeeds.
@@ -162,16 +166,24 @@ func TestDaemonDrainHTTPContract(t *testing.T) {
 		t.Fatalf("POST /api/v1/runs/active/stop-all while draining status=%d calls=%d body=%s, want 200 and 1 call", rec.Code, stopAllCalls, rec.Body.String())
 	}
 
-	// Releasing the active operation flips GET /api/v1/daemon/drain to drained=true.
+	// Releasing the active operation flips GET /api/v1/daemon/drain to drained=true
+	// once any background startup tick exits.
 	opLease.Release()
-	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/daemon/drain", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/daemon/drain after release status = %d, want 200", rec.Code)
-	}
-	drainEnv = pkgapi.Envelope[looperdruntime.DrainStatus]{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &drainEnv); err != nil || drainEnv.Data == nil {
-		t.Fatalf("decode drained status failed: %v", err)
+	drainDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/daemon/drain", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/daemon/drain after release status = %d, want 200", rec.Code)
+		}
+		drainEnv = pkgapi.Envelope[looperdruntime.DrainStatus]{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &drainEnv); err != nil || drainEnv.Data == nil {
+			t.Fatalf("decode drained status failed: %v", err)
+		}
+		if drainEnv.Data.Drained {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !drainEnv.Data.Draining || !drainEnv.Data.Drained || drainEnv.Data.ActiveTasks != 0 {
 		t.Fatalf("drained status = %#v, want draining=true drained=true activeTasks=0", *drainEnv.Data)
@@ -228,6 +240,117 @@ func TestDaemonDrainHTTPContract(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/runs/active/stop-all", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST /api/v1/runs/active/stop-all while degraded status = %d, want 503", rec.Code)
+	}
+}
+
+// Contract (review P1 #3, P2 #6, P2 #7):
+// - In-flight admitted HTTP mutations keep GET /api/v1/daemon/drain non-idle until complete.
+// - GET /api/v1/agent/models suppresses new vendor CLI probes while draining (returns static baseline).
+// - POST /api/v1/daemon/drain with seal=true atomically transitions draining → stopping so undrain fails.
+func TestDaemonDrainSealInFlightHTTPMutationAndModelProbeSuppression(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	cfg, err := config.DefaultConfig(workingDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig() error = %v", err)
+	}
+	cfg.Storage.DBPath = filepath.Join(workingDir, "runtime.sqlite")
+	backupDir := filepath.Join(workingDir, "backups")
+	cfg.Storage.BackupDir = &backupDir
+
+	rt := looperdruntime.New(looperdruntime.Options{Config: cfg})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() { rt.Stop("test cleanup") })
+	_ = rt.WaitForDeferredReviewerRecovery(context.Background())
+	_ = rt.WaitForHumanAttentionRecoveryNotify(context.Background())
+
+	stopEntered := make(chan struct{})
+	stopRelease := make(chan struct{})
+	handler := NewHandler(Context{
+		Config:  cfg,
+		Runtime: rt,
+		StopAll: func(ctx context.Context, reason string) (any, error) {
+			close(stopEntered)
+			<-stopRelease
+			return map[string]any{"stopped": true}, nil
+		},
+	})
+
+	// Enter drain mode, then start an in-flight HTTP mutation (stop-all is allowed during draining).
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(`{"reason":"restart"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/daemon/drain status = %d, want 200", rec.Code)
+	}
+
+	stopDone := make(chan int, 1)
+	go func() {
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, httptest.NewRequest(http.MethodPost, "/api/v1/runs/active/stop-all", nil))
+		stopDone <- r.Code
+	}()
+	<-stopEntered
+
+	// While stop-all HTTP mutation is in progress, drain reports httpMutations=1, drained=false.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/daemon/drain", nil))
+	var drainEnv pkgapi.Envelope[looperdruntime.DrainStatus]
+	if err := json.Unmarshal(rec.Body.Bytes(), &drainEnv); err != nil || drainEnv.Data == nil {
+		t.Fatalf("decode drain status failed: %v", err)
+	}
+	if drainEnv.Data.Drained || drainEnv.Data.InFlight.HTTPMutations != 1 {
+		t.Fatalf("drain status during in-flight HTTP mutation = %#v, want drained=false httpMutations=1", *drainEnv.Data)
+	}
+
+	// GET /api/v1/agent/models during draining suppresses probes and serves static suggestions.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/agent/models?vendor=codex&refresh=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/agent/models while draining status = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var modelsEnv pkgapi.Envelope[map[string]any]
+	if err := json.Unmarshal(rec.Body.Bytes(), &modelsEnv); err != nil || modelsEnv.Data == nil {
+		t.Fatalf("decode models response failed: %v", err)
+	}
+	sources, _ := (*modelsEnv.Data)["sources"].(map[string]any)
+	if sources["probe"] != "skipped" {
+		t.Fatalf("models sources.probe while draining = %#v, want skipped", sources)
+	}
+
+	// Release the in-flight HTTP mutation, then seal drain via POST /api/v1/daemon/drain {"seal":true}.
+	close(stopRelease)
+	if code := <-stopDone; code != http.StatusOK {
+		t.Fatalf("stop-all status = %d, want 200", code)
+	}
+
+	sealDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sealDeadline) {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(`{"reason":"restart","seal":true}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/daemon/drain seal status = %d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+		drainEnv = pkgapi.Envelope[looperdruntime.DrainStatus]{}
+		if err := json.Unmarshal(rec.Body.Bytes(), &drainEnv); err != nil || drainEnv.Data == nil {
+			t.Fatalf("decode sealed drain response failed: %v", err)
+		}
+		if drainEnv.Data.Sealed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !drainEnv.Data.Sealed || !drainEnv.Data.Drained || drainEnv.Data.AdmissionState != looperdruntime.AdmissionStopping || drainEnv.Data.PID <= 0 {
+		t.Fatalf("sealed drain response = %#v, want sealed=true drained=true stopping pid>0", *drainEnv.Data)
+	}
+
+	// Undrain after seal must return 503.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/undrain", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/v1/daemon/undrain after seal status = %d body=%s, want 503", rec.Code, rec.Body.String())
 	}
 }
 

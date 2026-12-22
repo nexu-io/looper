@@ -44,6 +44,10 @@ func TestAdmissionDrainTransitionsAndProjections(t *testing.T) {
 	if got := a.State(); got != AdmissionDraining {
 		t.Fatalf("State() = %q, want %q", got, AdmissionDraining)
 	}
+	// MarkReady must not bypass ResumeFromDrain.
+	if err := a.MarkReady("bypass"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("MarkReady() while draining = %v, want ErrAdmissionIllegalMove", err)
+	}
 	if err := a.AllowMutations(); !errors.Is(err, ErrAdmissionDraining) {
 		t.Fatalf("AllowMutations() while draining = %v, want ErrAdmissionDraining", err)
 	}
@@ -58,26 +62,30 @@ func TestAdmissionDrainTransitionsAndProjections(t *testing.T) {
 	}
 
 	// Idempotent BeginDrain with empty reason preserves existing reason and timestamp.
+	_, _, firstStarted, firstEpoch := a.DrainSnapshot()
+	if firstStarted == nil {
+		t.Fatal("DrainSnapshot() startedAt = nil while draining")
+	}
 	if err := a.BeginDrain(""); err != nil {
 		t.Fatalf("BeginDrain() empty reason error = %v", err)
 	}
-	if state, reason := a.StateAndReason(); state != AdmissionDraining || reason != "planned restart" {
-		t.Fatalf("StateAndReason() after empty re-drain = (%q, %q), want (draining, planned restart)", state, reason)
+	if state, reason, started, epoch := a.DrainSnapshot(); state != AdmissionDraining || reason != "planned restart" || started == nil || !started.Equal(*firstStarted) || epoch != firstEpoch {
+		t.Fatalf("DrainSnapshot() after empty re-drain = (%q, %q, %v, %d), want preserved metadata", state, reason, started, epoch)
 	}
 	// Idempotent BeginDrain with explicit reason updates reason.
 	if err := a.BeginDrain("updated reason"); err != nil {
 		t.Fatalf("BeginDrain() second call error = %v", err)
 	}
-	if state, reason := a.StateAndReason(); state != AdmissionDraining || reason != "updated reason" {
-		t.Fatalf("StateAndReason() = (%q, %q), want (draining, updated reason)", state, reason)
+	if state, reason, _, _ := a.DrainSnapshot(); state != AdmissionDraining || reason != "updated reason" {
+		t.Fatalf("DrainSnapshot() = (%q, %q), want (draining, updated reason)", state, reason)
 	}
 
-	// draining → ready reopens all admission projections.
+	// draining → ready reopens all admission projections and bumps epoch.
 	if err := a.ResumeFromDrain("cancelled"); err != nil {
 		t.Fatalf("ResumeFromDrain() error = %v", err)
 	}
-	if got := a.State(); got != AdmissionReady {
-		t.Fatalf("State() after ResumeFromDrain = %q, want ready", got)
+	if state, _, started, epoch := a.DrainSnapshot(); state != AdmissionReady || started != nil || epoch == firstEpoch {
+		t.Fatalf("DrainSnapshot() after ResumeFromDrain = (%q, %v, %d), want ready/nil/new epoch", state, started, epoch)
 	}
 	if err := a.AllowMutations(); err != nil {
 		t.Fatalf("AllowMutations() after ResumeFromDrain = %v, want nil", err)
@@ -90,38 +98,44 @@ func TestAdmissionDrainTransitionsAndProjections(t *testing.T) {
 		t.Fatalf("ResumeFromDrain() when ready error = %v", err)
 	}
 
-	// draining → degraded is legal and sticky (cannot drain or undrain after degrade).
-	if err := a.BeginDrain("restart"); err != nil {
-		t.Fatalf("BeginDrain() error = %v", err)
+	// Generic Transition(AdmissionDraining, ...) also records drainStartedAt.
+	if err := a.Transition(AdmissionDraining, "generic"); err != nil {
+		t.Fatalf("Transition(draining) error = %v", err)
 	}
-	if err := a.MarkDegraded("persist failure"); err != nil {
-		t.Fatalf("MarkDegraded() from draining error = %v", err)
-	}
-	if err := a.BeginDrain("after degrade"); !errors.Is(err, ErrAdmissionIllegalMove) {
-		t.Fatalf("BeginDrain() while degraded = %v, want ErrAdmissionIllegalMove", err)
-	}
-	if err := a.ResumeFromDrain("after degrade"); !errors.Is(err, ErrAdmissionIllegalMove) {
-		t.Fatalf("ResumeFromDrain() while degraded = %v, want ErrAdmissionIllegalMove", err)
-	}
-	if err := a.AllowSpawn(); !errors.Is(err, ErrAdmissionDegraded) {
-		t.Fatalf("AllowSpawn() while degraded = %v, want ErrAdmissionDegraded", err)
+	if _, _, started, _ := a.DrainSnapshot(); started == nil {
+		t.Fatal("Transition(draining) did not set drainStartedAt")
 	}
 
-	// draining → stopping is legal and terminal.
-	b := NewAdmission()
-	_ = b.MarkReady("ready")
-	_ = b.BeginDrain("restart")
-	if err := b.BeginShutdown("SIGTERM"); err != nil {
-		t.Fatalf("BeginShutdown() from draining error = %v", err)
+	// SealDrainForShutdown rejects stale epoch, accepts current epoch, and makes ResumeFromDrain illegal.
+	_, _, _, currentEpoch := a.DrainSnapshot()
+	if err := a.SealDrainForShutdown(currentEpoch-1, "stale"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("SealDrainForShutdown(stale) = %v, want ErrAdmissionIllegalMove", err)
 	}
-	if err := b.BeginDrain("after stop"); !errors.Is(err, ErrAdmissionIllegalMove) {
-		t.Fatalf("BeginDrain() while stopping = %v, want ErrAdmissionIllegalMove", err)
+	if err := a.SealDrainForShutdown(currentEpoch, "sealed"); err != nil {
+		t.Fatalf("SealDrainForShutdown(current) error = %v", err)
 	}
-	if err := b.ResumeFromDrain("after stop"); !errors.Is(err, ErrAdmissionIllegalMove) {
-		t.Fatalf("ResumeFromDrain() while stopping = %v, want ErrAdmissionIllegalMove", err)
+	if got := a.State(); got != AdmissionStopping {
+		t.Fatalf("State() after SealDrainForShutdown = %q, want stopping", got)
 	}
-	if err := b.AllowSpawn(); !errors.Is(err, ErrAdmissionStopping) {
-		t.Fatalf("AllowSpawn() while stopping = %v, want ErrAdmissionStopping", err)
+	if err := a.ResumeFromDrain("too late"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("ResumeFromDrain() after seal = %v, want ErrAdmissionIllegalMove", err)
+	}
+
+	// draining → degraded is legal and sticky (cannot drain or undrain after degrade).
+	c := NewAdmission()
+	_ = c.MarkReady("ready")
+	_ = c.BeginDrain("restart")
+	if err := c.MarkDegraded("persist failure"); err != nil {
+		t.Fatalf("MarkDegraded() from draining error = %v", err)
+	}
+	if err := c.BeginDrain("after degrade"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("BeginDrain() while degraded = %v, want ErrAdmissionIllegalMove", err)
+	}
+	if err := c.ResumeFromDrain("after degrade"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("ResumeFromDrain() while degraded = %v, want ErrAdmissionIllegalMove", err)
+	}
+	if err := c.AllowSpawn(); !errors.Is(err, ErrAdmissionDegraded) {
+		t.Fatalf("AllowSpawn() while degraded = %v, want ErrAdmissionDegraded", err)
 	}
 }
 
@@ -161,6 +175,12 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	if err := rt.CompleteStartup(context.Background()); err != nil {
 		t.Fatalf("CompleteStartup() error = %v", err)
 	}
+	if err := rt.WaitForDeferredReviewerRecovery(context.Background()); err != nil {
+		t.Fatalf("WaitForDeferredReviewerRecovery() error = %v", err)
+	}
+	if err := rt.WaitForHumanAttentionRecoveryNotify(context.Background()); err != nil {
+		t.Fatalf("WaitForHumanAttentionRecoveryNotify() error = %v", err)
+	}
 
 	// Simulate an already-claimed queue operation before drain begins.
 	registry := rt.Services().ActiveExecutions
@@ -168,6 +188,7 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdmitOperation() before drain error = %v", err)
 	}
+	defer opLease.Release()
 	loopID := "loop_drain_1"
 	if _, err := opLease.BindClaim(storage.QueueItemRecord{ID: "qi_drain_1", LoopID: &loopID}); err != nil {
 		t.Fatalf("BindClaim() error = %v", err)
@@ -181,11 +202,17 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	if !status.Draining || status.Drained {
 		t.Fatalf("DrainStatus() with bound op = %#v, want draining=true drained=false", status)
 	}
-	if status.ActiveTasks != 1 || status.InFlight.BoundOperations != 1 {
-		t.Fatalf("DrainStatus() counts = %#v, want activeTasks=1 boundOperations=1", status)
+	if status.ActiveTasks < 1 || status.InFlight.BoundOperations != 1 {
+		t.Fatalf("DrainStatus() counts = %#v, want activeTasks>=1 boundOperations=1", status)
 	}
-	if status.Reason != "upgrade restart" || status.StartedAt == nil {
-		t.Fatalf("DrainStatus() metadata = %#v, want reason and startedAt", status)
+	if status.Reason != "upgrade restart" || status.StartedAt == nil || status.PID <= 0 {
+		t.Fatalf("DrainStatus() metadata = %#v, want reason, startedAt, and pid", status)
+	}
+
+	// SealDrain while busy does not seal; stays draining.
+	busySeal, err := rt.SealDrain("upgrade restart")
+	if err != nil || busySeal.Sealed || !busySeal.Draining {
+		t.Fatalf("SealDrain() while busy = (%#v, %v), want draining unsealed nil err", busySeal, err)
 	}
 
 	// New operations are refused while draining.
@@ -228,19 +255,29 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdmitSpawn() for already-claimed operation while draining error = %v", err)
 	}
+	defer spawnLease.Release()
 	duringSpawn := rt.DrainStatus()
-	if duringSpawn.Drained || duringSpawn.ActiveTasks != 1 || duringSpawn.InFlight.PendingSpawns != 1 {
-		t.Fatalf("DrainStatus() during spawn = %#v, want drained=false activeTasks=1 pendingSpawns=1", duringSpawn)
+	if duringSpawn.Drained || duringSpawn.InFlight.BoundOperations != 1 || duringSpawn.InFlight.PendingSpawns != 1 || duringSpawn.ActiveTasks != duringSpawn.InFlight.BoundOperations+duringSpawn.InFlight.PendingOperations {
+		t.Fatalf("DrainStatus() during spawn = %#v, want drained=false boundOperations=1 pendingSpawns=1 without double-counting", duringSpawn)
 	}
 
 	// Complete agent execution and release operation lease → drained=true.
 	spawnLease.Release()
-	if afterSpawn := rt.DrainStatus(); afterSpawn.Drained || afterSpawn.ActiveTasks != 1 {
-		t.Fatalf("DrainStatus() before op release = %#v, want drained=false activeTasks=1", afterSpawn)
+	if afterSpawn := rt.DrainStatus(); afterSpawn.Drained || afterSpawn.ActiveTasks < 1 || afterSpawn.InFlight.BoundOperations != 1 {
+		t.Fatalf("DrainStatus() before op release = %#v, want drained=false activeTasks>=1 boundOperations=1", afterSpawn)
 	}
 	opLease.Release()
 
-	drained := rt.DrainStatus()
+	// Wait briefly for any startup scheduler tick woken during CompleteStartup to exit.
+	var drained DrainStatus
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		drained = rt.DrainStatus()
+		if drained.Drained {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if !drained.Draining || !drained.Drained || drained.ActiveTasks != 0 || !drained.InFlight.IsIdle() {
 		t.Fatalf("DrainStatus() after completion = %#v, want draining=true drained=true activeTasks=0", drained)
 	}
@@ -261,11 +298,144 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 		t.Fatalf("AdmitOperation() after ResumeFromDrain error = %v", err)
 	}
 	nextOp.Release()
+
+	// SealDrain from ready transitions ready → draining → stopping once the
+	// scheduler tick woken by ResumeFromDrain finishes.
+	var sealed DrainStatus
+	sealDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(sealDeadline) {
+		sealed, err = rt.SealDrain("final restart")
+		if err != nil {
+			t.Fatalf("SealDrain() error = %v", err)
+		}
+		if sealed.Sealed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sealed.Sealed || !sealed.Drained || sealed.AdmissionState != AdmissionStopping {
+		t.Fatalf("SealDrain() when idle = (%#v, %v), want sealed=true drained=true stopping", sealed, err)
+	}
+	// Undrain after seal is refused so SIGTERM cannot race a newly claimed task.
+	if _, err := rt.ResumeFromDrain("too late"); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("ResumeFromDrain() after SealDrain = %v, want ErrAdmissionIllegalMove", err)
+	}
 }
 
-// Contract: AdmitOperation and BeginDrain linearize on Admission.mu so once
-// BeginDrain returns drained=true, no concurrent AdmitOperation can still slip
-// into pendingOps.
+// Contract (review P1 #4): a recorded non-agent containment failure must never
+// report drained=true or allow SealDrain even after all handles and leases are released.
+func TestRuntimeDrainSurfacesContainmentFailureAndBlocksSeal(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	cfg, err := config.DefaultConfig(workingDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig() error = %v", err)
+	}
+	cfg.Storage.DBPath = filepath.Join(workingDir, "runtime.sqlite")
+	backupDir := filepath.Join(workingDir, "backups")
+	cfg.Storage.BackupDir = &backupDir
+
+	rt := New(Options{Config: cfg, Logger: &testLogger{}})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() { rt.Stop("test cleanup") })
+
+	rt.Services().ActiveExecutions.ReportDrainFailure(errors.New("validation pgid 9999 survived SIGKILL"))
+
+	status, err := rt.BeginDrain("restart")
+	if err != nil {
+		t.Fatalf("BeginDrain() error = %v", err)
+	}
+	if status.Drained {
+		t.Fatalf("DrainStatus() reported drained=true despite containment failure: %#v", status)
+	}
+	if status.ContainmentError == "" {
+		t.Fatalf("DrainStatus() missing ContainmentError: %#v", status)
+	}
+
+	if _, err := rt.SealDrain("restart"); err == nil {
+		t.Fatal("SealDrain() succeeded despite recorded containment failure")
+	}
+}
+
+// Contract (review P2 #5, #6, #9): in-flight scheduler passes, admitted HTTP
+// mutations, and dispatched human-attention notifications keep drained=false until finished.
+func TestRuntimeDrainWaitsForSchedulerPassesHTTPMutationsAndNotifications(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	cfg, err := config.DefaultConfig(workingDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig() error = %v", err)
+	}
+	cfg.Storage.DBPath = filepath.Join(workingDir, "runtime.sqlite")
+	backupDir := filepath.Join(workingDir, "backups")
+	cfg.Storage.BackupDir = &backupDir
+
+	tickStarted := make(chan struct{})
+	releaseTick := make(chan struct{})
+	var tickOnce sync.Once
+	rt := New(Options{
+		Config: cfg,
+		Logger: &testLogger{},
+		RunSchedulerTick: func(ctx context.Context, services Services) error {
+			tickOnce.Do(func() { close(tickStarted) })
+			<-releaseTick
+			return nil
+		},
+	})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseTick:
+		default:
+			close(releaseTick)
+		}
+		rt.Stop("test cleanup")
+	})
+
+	<-tickStarted
+	releaseMutation := rt.TrackInFlightMutation()
+	notifyStarted := make(chan struct{})
+	releaseNotify := make(chan struct{})
+	rt.goHumanAttentionNotify(func(ctx context.Context) {
+		close(notifyStarted)
+		<-releaseNotify
+	})
+	<-notifyStarted
+
+	status, err := rt.BeginDrain("in-flight check")
+	if err != nil {
+		t.Fatalf("BeginDrain() error = %v", err)
+	}
+	if status.Drained {
+		t.Fatalf("DrainStatus() drained=true while scheduler/http/notify active: %#v", status)
+	}
+	if status.InFlight.SchedulerPasses < 1 || status.InFlight.HTTPMutations != 1 || status.InFlight.HumanAttention < 1 {
+		t.Fatalf("unexpected inFlight counts: %#v", status.InFlight)
+	}
+
+	releaseMutation()
+	close(releaseNotify)
+	close(releaseTick)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := rt.DrainStatus(); cur.Drained {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("runtime never reached drained=true after releasing in-flight work: %#v", rt.DrainStatus())
+}
+
+// Contract (review nit #13): deterministic barrier proves that an AdmitOperation
+// entering WithAllowWork before BeginDrain is already registered in pendingOps
+// before BeginDrain can return and observe InFlightSummary().
 func TestAdmitOperationLinearizesWithBeginDrain(t *testing.T) {
 	t.Parallel()
 
@@ -275,48 +445,67 @@ func TestAdmitOperationLinearizesWithBeginDrain(t *testing.T) {
 	}
 	registry := NewActiveExecutionRegistry()
 	registry.SetAllowSpawn(admission.AllowSpawn)
-	registry.SetWithAllowOperation(admission.WithAllowWork)
 
-	const workers = 16
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	var admittedAfterDrain atomic.Int64
-	var drained atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var barrierOnce sync.Once
+	registry.SetWithAllowOperation(func(fn func()) error {
+		return admission.WithAllowWork(func() {
+			barrierOnce.Do(func() {
+				close(entered)
+				<-release
+			})
+			fn()
+		})
+	})
 
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			for j := 0; j < 50; j++ {
-				lease, err := registry.AdmitOperation(context.Background(), OperationMeta{ClaimedBy: "scheduler"})
-				if err == nil {
-					if drained.Load() {
-						admittedAfterDrain.Add(1)
-					}
-					lease.Release()
-				}
-			}
-		}()
+	admitDone := make(chan OperationLease, 1)
+	go func() {
+		lease, err := registry.AdmitOperation(context.Background(), OperationMeta{ClaimedBy: "scheduler"})
+		if err != nil {
+			t.Errorf("pre-drain AdmitOperation() error = %v", err)
+			admitDone <- nil
+			return
+		}
+		admitDone <- lease
+	}()
+
+	<-entered
+	drainDone := make(chan error, 1)
+	go func() {
+		drainDone <- admission.BeginDrain("barrier test")
+	}()
+
+	// BeginDrain must block until the in-progress AdmitOperation inserts into pendingOps.
+	select {
+	case err := <-drainDone:
+		t.Fatalf("BeginDrain() returned while AdmitOperation still held admission lock: err=%v", err)
+	case <-time.After(20 * time.Millisecond):
 	}
 
-	close(start)
-	if err := admission.BeginDrain("race test"); err != nil {
+	close(release)
+	if err := <-drainDone; err != nil {
 		t.Fatalf("BeginDrain() error = %v", err)
 	}
-	drained.Store(true)
-	wg.Wait()
 
-	// Note: a goroutine that entered WithAllowWork strictly before BeginDrain
-	// may observe drained.Load()==true after BeginDrain returned, which is legal
-	// only if it was already in pendingOps when BeginDrain finished; assert that
-	// once all pre-drain goroutines finish, no new AdmitOperation can succeed.
-	_ = admittedAfterDrain.Load()
+	// Immediately after BeginDrain returns, the pre-drain lease MUST be visible in InFlightSummary.
+	summary := registry.InFlightSummary()
+	if summary.PendingOperations != 1 || summary.IsIdle() {
+		t.Fatalf("InFlightSummary() immediately after BeginDrain = %#v, want PendingOperations=1", summary)
+	}
+
+	// Post-drain AdmitOperation is refused.
 	if _, err := registry.AdmitOperation(context.Background(), OperationMeta{ClaimedBy: "scheduler"}); !errors.Is(err, ErrAdmissionDraining) {
 		t.Fatalf("post-drain AdmitOperation() = %v, want ErrAdmissionDraining", err)
 	}
-	if summary := registry.InFlightSummary(); !summary.IsIdle() {
-		t.Fatalf("InFlightSummary() after wait = %#v, want idle", summary)
+
+	lease := <-admitDone
+	if lease == nil {
+		t.Fatal("expected pre-drain lease")
+	}
+	lease.Release()
+	if after := registry.InFlightSummary(); !after.IsIdle() {
+		t.Fatalf("InFlightSummary() after Release = %#v, want idle", after)
 	}
 }
 

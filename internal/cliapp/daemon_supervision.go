@@ -449,19 +449,37 @@ func (r *commandRuntime) waitForDaemonReadyByAPI(ctx context.Context, client *Da
 	return fmt.Errorf(message)
 }
 
-func (r *commandRuntime) launchdPID(ctx context.Context, launchctlPath string, domain string, label string) int {
+func (r *commandRuntime) inspectLaunchdService(ctx context.Context, launchctlPath string, domain string, label string) (pid int, loaded bool, err error) {
 	result, err := r.runCommand(ctx, launchctlPath, []string{"print", domain + "/" + label}, daemonCommandTimeout)
-	if err != nil || result.ExitCode != 0 {
-		return 0
+	if err != nil {
+		return 0, false, fmt.Errorf("inspect launchd service %s: %w", label, err)
+	}
+	if result.ExitCode != 0 {
+		if isLaunchdNotLoadedError(result.Stderr) {
+			return 0, false, nil
+		}
+		detail := strings.TrimSpace(result.Stderr)
+		if detail == "" {
+			detail = fmt.Sprintf("exit code %d", result.ExitCode)
+		}
+		return 0, false, fmt.Errorf("inspect launchd service %s failed: %s", label, detail)
 	}
 	for _, line := range strings.Split(result.Stdout, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "pid =") {
-			pid, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "pid =")))
-			return pid
+			parsed, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "pid =")))
+			return parsed, true, nil
 		}
 	}
-	return 0
+	return 0, true, nil
+}
+
+func (r *commandRuntime) launchdPID(ctx context.Context, launchctlPath string, domain string, label string) int {
+	pid, loaded, err := r.inspectLaunchdService(ctx, launchctlPath, domain, label)
+	if err != nil || !loaded {
+		return 0
+	}
+	return pid
 }
 
 func generateLaunchdPlist(cfg launchdPlistConfig) ([]byte, error) {

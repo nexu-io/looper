@@ -345,6 +345,7 @@ func (a *App) newRootCommand(argv []string) *cobra.Command {
 							boolFlag("no-wait", "Return immediately after entering drain mode without waiting for active tasks"),
 							stringFlag("timeout", "duration", "Maximum time to wait for active tasks to finish (for example 10m, 1h)"),
 							stringFlag("reason", "text", "Reason recorded for draining the daemon"),
+							boolFlag("local", "Target the local daemon host:port instead of server.baseUrl"),
 						},
 						exampleLines: []string{
 							"$ looper daemon drain",
@@ -359,6 +360,7 @@ func (a *App) newRootCommand(argv []string) *cobra.Command {
 						runE:  runtime.daemonUndrain,
 						localFlags: []flagSpec{
 							stringFlag("reason", "text", "Reason recorded for resuming the daemon"),
+							boolFlag("local", "Target the local daemon host:port instead of server.baseUrl"),
 						},
 						exampleLines: []string{
 							"$ looper daemon undrain",

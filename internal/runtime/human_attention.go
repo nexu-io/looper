@@ -81,7 +81,9 @@ func (r *Runtime) goHumanAttentionNotify(fn func(context.Context)) {
 		return
 	}
 	r.humanAttentionNotifyWG.Add(1)
+	r.humanAttentionInFlight.Add(1)
 	go func() {
+		defer r.humanAttentionInFlight.Add(-1)
 		defer r.humanAttentionNotifyWG.Done()
 		if ctx.Err() != nil {
 			return
@@ -141,6 +143,9 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 	// after MarkReady and before cancel is published; stop may already have
 	// waited on a nil cancel/empty WaitGroup.
 	if r.stopped || r.admission == nil || r.admission.State() != AdmissionReady {
+		if !r.stopped && r.admission != nil && r.admission.State() == AdmissionDraining {
+			r.humanAttentionRecoveryPending = true
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -164,13 +169,20 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 	// arming humanAttentionNotifyCancel, it missed cancel. If admission is no
 	// longer ready, do not launch work (stop may already have drained).
 	if r.admission == nil || r.admission.State() != AdmissionReady {
+		if r.admission != nil && r.admission.State() == AdmissionDraining {
+			r.mu.Lock()
+			r.humanAttentionRecoveryPending = true
+			r.mu.Unlock()
+		}
 		r.clearHumanAttentionNotifyDone(done)
 		close(done)
 		return
 	}
 
 	r.humanAttentionNotifyWG.Add(1)
+	r.humanAttentionInFlight.Add(1)
 	go func() {
+		defer r.humanAttentionInFlight.Add(-1)
 		defer r.humanAttentionNotifyWG.Done()
 		defer close(done)
 		if ctx.Err() != nil {
@@ -178,6 +190,11 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 		}
 		// Born-canceled / late-shutdown recheck before any SQLite or osascript.
 		if r.isStopped() || r.admission == nil || r.admission.State() != AdmissionReady {
+			if !r.isStopped() && r.admission != nil && r.admission.State() == AdmissionDraining {
+				r.mu.Lock()
+				r.humanAttentionRecoveryPending = true
+				r.mu.Unlock()
+			}
 			return
 		}
 		r.notifyDurableHumanAttentionParksBestEffort(ctx, repos)

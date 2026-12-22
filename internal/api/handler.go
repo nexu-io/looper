@@ -226,14 +226,19 @@ func NewHandler(context Context) *Handler {
 	// for shutdown drain and cancel shared probe lifetime on BeginShutdown
 	// (independent of popup/request AbortController cancel).
 	var tracker processcontainment.LiveTracker
+	var allowProbe func() error
 	if context.Runtime != nil {
 		if ae := context.Runtime.Services().ActiveExecutions; ae != nil {
 			tracker = ae
 		}
+		if gate, ok := any(context.Runtime).(interface{ AllowClaim() error }); ok {
+			allowProbe = gate.AllowClaim
+		}
 	}
 	modelCatalog := modelcatalog.NewService(modelcatalog.Options{
-		Now:     now,
-		Tracker: tracker,
+		Now:        now,
+		Tracker:    tracker,
+		AllowProbe: allowProbe,
 	})
 	if register, ok := any(context.Runtime).(interface {
 		OnBeginShutdown(func())
@@ -324,12 +329,21 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Mutation readiness is a projection of the single admission Authority
 	// (ADR-0015 / #575). Reads remain available while starting/draining/stopping/degraded.
+	// Track non-exempt mutating HTTP requests before checking admission so any
+	// already-admitted mutation (e.g. destructive retry/worktree reset) is
+	// counted in DrainStatus until its handler returns.
 	// Feishu url_verification is a non-mutating challenge echo and is gated
 	// inside handleFeishuCardActionRoute after the handshake branch.
-	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) && path != apiBasePath+"/hitl/feishu" {
-		if typed, denied := h.admissionMutationDenialForPath(path); denied {
-			h.writeError(w, requestID, typed)
-			return
+	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) {
+		if tracker, ok := any(h.context.Runtime).(interface{ TrackInFlightMutation() func() }); ok {
+			releaseMutation := tracker.TrackInFlightMutation()
+			defer releaseMutation()
+		}
+		if path != apiBasePath+"/hitl/feishu" {
+			if typed, denied := h.admissionMutationDenialForPath(path); denied {
+				h.writeError(w, requestID, typed)
+				return
+			}
 		}
 	}
 
@@ -864,12 +878,14 @@ func (h *Handler) admissionMutationDenialForPath(path string) (apiError, bool) {
 
 type runtimeDrainController interface {
 	BeginDrain(reason string) (looperdruntime.DrainStatus, error)
+	SealDrain(reason string) (looperdruntime.DrainStatus, error)
 	ResumeFromDrain(reason string) (looperdruntime.DrainStatus, error)
 	DrainStatus() looperdruntime.DrainStatus
 }
 
 type daemonDrainRequest struct {
 	Reason string `json:"reason"`
+	Seal   bool   `json:"seal"`
 }
 
 func decodeOptionalDaemonDrainRequest(r *http.Request) (daemonDrainRequest, error) {
@@ -945,7 +961,12 @@ func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request,
 			h.writeError(w, requestID, internalServerError(err))
 			return
 		}
-		status, err := controller.BeginDrain(req.Reason)
+		var status looperdruntime.DrainStatus
+		if req.Seal {
+			status, err = controller.SealDrain(req.Reason)
+		} else {
+			status, err = controller.BeginDrain(req.Reason)
+		}
 		if err != nil {
 			h.writeError(w, requestID, apiError{
 				code:    pkgapi.ErrorCodeServiceUnavailable,
@@ -957,27 +978,7 @@ func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request,
 		}
 		h.writeSuccess(w, requestID, status)
 	case http.MethodDelete:
-		req, err := decodeOptionalDaemonDrainRequest(r)
-		if err != nil {
-			var typed apiError
-			if asAPIError(err, &typed) {
-				h.writeError(w, requestID, typed)
-				return
-			}
-			h.writeError(w, requestID, internalServerError(err))
-			return
-		}
-		status, err := controller.ResumeFromDrain(req.Reason)
-		if err != nil {
-			h.writeError(w, requestID, apiError{
-				code:    pkgapi.ErrorCodeServiceUnavailable,
-				status:  http.StatusServiceUnavailable,
-				message: err.Error(),
-				details: status,
-			})
-			return
-		}
-		h.writeSuccess(w, requestID, status)
+		h.handleDaemonUndrain(w, r, requestID, controller)
 	default:
 		h.writeError(w, requestID, apiError{
 			code:    pkgapi.ErrorCodeMethodNotAllowed,
@@ -1001,6 +1002,10 @@ func (h *Handler) handleDaemonUndrainRoute(w http.ResponseWriter, r *http.Reques
 		h.writeError(w, requestID, internalServerError(err))
 		return
 	}
+	h.handleDaemonUndrain(w, r, requestID, controller)
+}
+
+func (h *Handler) handleDaemonUndrain(w http.ResponseWriter, r *http.Request, requestID string, controller runtimeDrainController) {
 	req, err := decodeOptionalDaemonDrainRequest(r)
 	if err != nil {
 		var typed apiError

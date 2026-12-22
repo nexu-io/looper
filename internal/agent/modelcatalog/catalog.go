@@ -62,18 +62,24 @@ type Options struct {
 	BaseContext context.Context
 	// Tracker registers probe containment handles with the Supervisor for
 	// shutdown drain / retain-storage (ADR-0015 / #577). Optional.
-	Tracker  processcontainment.LiveTracker
-	LookPath func(string) (string, error)
+	Tracker processcontainment.LiveTracker
+	// AllowProbe, when set, gates launching new vendor CLI probe subprocesses
+	// (e.g. suppressed while daemon admission is draining/stopping/degraded so
+	// repeated GET /agent/models requests cannot starve drain). Cached and
+	// static suggestions remain available.
+	AllowProbe func() error
+	LookPath   func(string) (string, error)
 }
 
 // Service merges static catalog entries with on-demand CLI probes.
 type Service struct {
-	ttl      time.Duration
-	timeout  time.Duration
-	now      func() time.Time
-	runner   Runner
-	lookPath func(string) (string, error)
-	static   map[config.AgentVendor][]Model
+	ttl        time.Duration
+	timeout    time.Duration
+	now        func() time.Time
+	runner     Runner
+	allowProbe func() error
+	lookPath   func(string) (string, error)
+	static     map[config.AgentVendor][]Model
 
 	// probeCtx is the daemon-owned parent for shared probes: independent of
 	// per-request cancel, canceled by Shutdown (BeginShutdown path).
@@ -131,6 +137,7 @@ func NewService(opts Options) *Service {
 		timeout:     timeout,
 		now:         now,
 		runner:      runner,
+		allowProbe:  opts.AllowProbe,
 		lookPath:    lookPath,
 		static:      loadStaticCatalog(),
 		probeCtx:    probeCtx,
@@ -201,6 +208,12 @@ func (s *Service) List(ctx context.Context, opts ListOptions) (Result, error) {
 		s.mu.Unlock()
 		return s.waitInflight(ctx, call)
 	}
+	if s.allowProbe != nil {
+		if err := s.allowProbe(); err != nil {
+			s.mu.Unlock()
+			return s.staticOnlyResult(opts.Vendor, err.Error()), nil
+		}
+	}
 	call := &inflightCall{done: make(chan struct{})}
 	s.inflight[cacheKey] = call
 	s.mu.Unlock()
@@ -258,6 +271,22 @@ func (s *Service) waitInflight(ctx context.Context, call *inflightCall) (Result,
 		default:
 			return Result{}, ctx.Err()
 		}
+	}
+}
+
+func (s *Service) staticOnlyResult(vendor config.AgentVendor, reason string) Result {
+	staticModels := append([]Model(nil), s.static[vendor]...)
+	for i := range staticModels {
+		staticModels[i].Source = SourceStatic
+	}
+	return Result{
+		Vendor: string(vendor),
+		Models: staticModels,
+		Sources: Sources{
+			Static:     true,
+			Probe:      ProbeSkipped,
+			ProbeError: reason,
+		},
 	}
 }
 
