@@ -304,9 +304,12 @@ func New(options Options) *Runtime {
 		webhook:                     newWebhookRuntime(options.Config, options.Logger, now),
 		admission:                   NewAdmission(),
 	}
-	// Project daemon Admission onto agent spawn leases so cmd.Start is refused
-	// while starting/stopping/degraded (#576 + #575).
-	rt.activeExecutions.SetAllowSpawn(rt.AllowClaim)
+	// Project daemon Admission onto agent spawn leases and queue operation leases
+	// (#576 + #575 + drain). AllowSpawn permits already-claimed operations to
+	// finish spawning agents during draining, while WithAllowClaim refuses new
+	// queue operations atomically when draining/starting/stopping/degraded.
+	rt.activeExecutions.SetAllowSpawn(rt.AllowSpawn)
+	rt.activeExecutions.SetWithAllowOperation(rt.WithAllowClaim)
 	// Hard agent_executions observation failures close admission until process
 	// restart (#578 / ADR-0015 R5). Prefer split-brain stop over silent continue.
 	rt.activeExecutions.SetOnHardPersistFailure(func(err error) {
@@ -641,6 +644,112 @@ func (r *Runtime) AllowClaim() error {
 		return ErrAdmissionStopping
 	}
 	return r.admission.AllowClaim()
+}
+
+// AllowSpawn is the agent spawn projection of admission. Already-claimed
+// operations may still spawn agents during draining; starting, stopping, and
+// degraded refuse.
+func (r *Runtime) AllowSpawn() error {
+	if r == nil || r.admission == nil {
+		return ErrAdmissionStopping
+	}
+	return r.admission.AllowSpawn()
+}
+
+// DrainStatus reports the daemon's current drain state and remaining in-flight
+// work tracked by the Execution Supervisor.
+type DrainStatus struct {
+	Draining              bool            `json:"draining"`
+	Drained               bool            `json:"drained"`
+	AdmissionState        AdmissionState  `json:"admissionState"`
+	Reason                string          `json:"reason,omitempty"`
+	StartedAt             *string         `json:"startedAt,omitempty"`
+	ActiveTasks           int             `json:"activeTasks"`
+	WorktreeCleanupActive bool            `json:"worktreeCleanupActive,omitempty"`
+	InFlight              InFlightSummary `json:"inFlight"`
+}
+
+// BeginDrain stops accepting new work (ready → draining) without canceling
+// already-running operations or producer loop contexts. Idempotent when already
+// draining.
+func (r *Runtime) BeginDrain(reason string) (DrainStatus, error) {
+	if r == nil || r.admission == nil {
+		return DrainStatus{AdmissionState: AdmissionStopping}, ErrAdmissionStopping
+	}
+	if err := r.admission.BeginDrainAt(strings.TrimSpace(reason), r.now().UTC()); err != nil {
+		return r.DrainStatus(), err
+	}
+
+	status := r.DrainStatus()
+	if r.logger != nil {
+		r.logger.Info("looperd runtime draining", map[string]any{
+			"reason":      status.Reason,
+			"activeTasks": status.ActiveTasks,
+			"drained":     status.Drained,
+		})
+	}
+	return status, nil
+}
+
+// ResumeFromDrain reopens admission (draining → ready) and wakes the scheduler
+// so queued work resumes immediately. Idempotent when already ready.
+func (r *Runtime) ResumeFromDrain(reason string) (DrainStatus, error) {
+	if r == nil || r.admission == nil {
+		return DrainStatus{AdmissionState: AdmissionStopping}, ErrAdmissionStopping
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "operator undrain requested"
+	}
+	if err := r.admission.ResumeFromDrain(reason); err != nil {
+		return r.DrainStatus(), err
+	}
+
+	r.TriggerSchedulerTick()
+	status := r.DrainStatus()
+	if r.logger != nil {
+		r.logger.Info("looperd runtime resumed from drain", map[string]any{
+			"reason": reason,
+		})
+	}
+	return status, nil
+}
+
+// DrainStatus returns the current drain status and in-flight work counts.
+func (r *Runtime) DrainStatus() DrainStatus {
+	if r == nil || r.admission == nil {
+		return DrainStatus{AdmissionState: AdmissionStopping}
+	}
+	state, reason, startedAt := r.admission.DrainSnapshot()
+	inFlight := r.activeExecutions.InFlightSummary()
+
+	r.mu.RLock()
+	cleanupActive := r.worktreeCleanupRunning
+	forwarder := r.webhookForwarder
+	r.mu.RUnlock()
+
+	if forwarder != nil {
+		stats := forwarder.Stats()
+		inFlight.WebhookPending = stats.InFlight + stats.Queued
+	}
+
+	draining := state == AdmissionDraining
+	status := DrainStatus{
+		Draining:              draining,
+		Drained:               draining && inFlight.IsIdle() && !cleanupActive,
+		AdmissionState:        state,
+		ActiveTasks:           inFlight.ActiveTasks(),
+		WorktreeCleanupActive: cleanupActive,
+		InFlight:              inFlight,
+	}
+	if draining {
+		status.Reason = reason
+		if startedAt != nil {
+			formatted := formatJavaScriptISOString(startedAt.UTC())
+			status.StartedAt = &formatted
+		}
+	}
+	return status
 }
 
 // WithAllowClaim runs fn only while claim admission is open, holding the
@@ -1639,7 +1748,7 @@ func (r *Runtime) admissionRefusesDeferredRequeue() bool {
 		return true
 	}
 	switch r.admission.State() {
-	case AdmissionStopping, AdmissionDegraded:
+	case AdmissionDraining, AdmissionStopping, AdmissionDegraded:
 		return true
 	default:
 		return false

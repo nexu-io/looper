@@ -13,10 +13,12 @@ type tableRow map[string]any
 
 type statusOutput struct {
 	Service struct {
-		Healthy    bool    `json:"healthy"`
-		Version    string  `json:"version"`
-		DaemonMode string  `json:"daemonMode"`
-		StartedAt  *string `json:"startedAt"`
+		Healthy        bool               `json:"healthy"`
+		Version        string             `json:"version"`
+		DaemonMode     string             `json:"daemonMode"`
+		AdmissionState string             `json:"admissionState"`
+		Drain          *daemonDrainStatus `json:"drain"`
+		StartedAt      *string            `json:"startedAt"`
 	} `json:"service"`
 	Storage struct {
 		DBPath            string   `json:"dbPath"`
@@ -368,7 +370,18 @@ func writeHumanStatus(w io.Writer, payload json.RawMessage) error {
 		return fmt.Errorf("decode status response: %w", err)
 	}
 
-	printSection(w, "Service", [][2]any{{"healthy", data.Service.Healthy}, {"version", data.Service.Version}, {"daemonMode", data.Service.DaemonMode}, {"startedAt", data.Service.StartedAt}})
+	serviceEntries := [][2]any{{"healthy", data.Service.Healthy}, {"version", data.Service.Version}, {"daemonMode", data.Service.DaemonMode}, {"startedAt", data.Service.StartedAt}}
+	if strings.TrimSpace(data.Service.AdmissionState) != "" {
+		serviceEntries = append(serviceEntries, [2]any{"admissionState", data.Service.AdmissionState})
+	}
+	if data.Service.Drain != nil && data.Service.Drain.Draining {
+		serviceEntries = append(serviceEntries,
+			[2]any{"draining", data.Service.Drain.Draining},
+			[2]any{"drained", data.Service.Drain.Drained},
+			[2]any{"activeTasks", data.Service.Drain.ActiveTasks},
+		)
+	}
+	printSection(w, "Service", serviceEntries)
 	fmt.Fprintln(w)
 	printSection(w, "Storage", [][2]any{{"dbPath", data.Storage.DBPath}, {"schemaVersion", data.Storage.SchemaVersion}, {"healthy", data.Storage.Healthy}, {"pendingMigrations", joinOrNone(data.Storage.PendingMigrations)}})
 	fmt.Fprintln(w)

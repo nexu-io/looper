@@ -7,6 +7,8 @@ Subcommands:
   start    Start the daemon
   stop     Stop the daemon
   restart  Restart the daemon
+  drain    Stop accepting new tasks and wait for active tasks to finish
+  undrain  Resume accepting new tasks after draining
   logs     Show daemon logs
 
 Flags:
@@ -54,6 +56,9 @@ $ looper daemon install
 $ looper daemon start
 $ looper daemon stop
 $ looper daemon restart
+$ looper daemon restart --drain
+$ looper daemon drain
+$ looper daemon undrain
 $ looper daemon status
 $ looper daemon logs --lines 50
 $ looper daemon logs --full

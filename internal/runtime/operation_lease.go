@@ -240,18 +240,43 @@ func (r *ActiveExecutionRegistry) AdmitOperation(ctx context.Context, meta Opera
 	}
 
 	r.mu.Lock()
+	withAllowOp := r.withAllowOperation
 	allow := r.allowSpawn
 	closed := r.admissionClosed
 	r.mu.Unlock()
 
-	// Project the same admission Authority as spawns/claims (starting/stopping/degraded).
+	if closed {
+		return nil, ErrOperationAdmissionClosed
+	}
+
+	// Project the same admission Authority as claims (starting/draining/stopping/degraded).
+	// When withAllowOperation is wired, hold admission.mu across pendingOps
+	// insertion so BeginDrain cannot observe an empty snapshot before this
+	// operation becomes visible (lock order: admission.mu → r.mu).
+	if withAllowOp != nil {
+		var lease *operationLease
+		var closedErr error
+		if err := withAllowOp(func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.admissionClosed {
+				closedErr = ErrOperationAdmissionClosed
+				return
+			}
+			lease = r.insertPendingOperationLocked(ctx, meta)
+		}); err != nil {
+			return nil, errors.Join(ErrOperationAdmissionClosed, err)
+		}
+		if closedErr != nil {
+			return nil, closedErr
+		}
+		return lease, nil
+	}
+
 	if allow != nil {
 		if err := allow(); err != nil {
 			return nil, errors.Join(ErrOperationAdmissionClosed, err)
 		}
-	}
-	if closed {
-		return nil, ErrOperationAdmissionClosed
 	}
 
 	r.mu.Lock()
@@ -259,6 +284,12 @@ func (r *ActiveExecutionRegistry) AdmitOperation(ctx context.Context, meta Opera
 		r.mu.Unlock()
 		return nil, ErrOperationAdmissionClosed
 	}
+	lease := r.insertPendingOperationLocked(ctx, meta)
+	r.mu.Unlock()
+	return lease, nil
+}
+
+func (r *ActiveExecutionRegistry) insertPendingOperationLocked(ctx context.Context, meta OperationMeta) *operationLease {
 	if r.pendingOps == nil {
 		r.pendingOps = make(map[uint64]*operationLease)
 	}
@@ -280,8 +311,7 @@ func (r *ActiveExecutionRegistry) AdmitOperation(ctx context.Context, meta Opera
 		pendingDone: make(chan struct{}),
 	}
 	r.pendingOps[id] = lease
-	r.mu.Unlock()
-	return lease, nil
+	return lease
 }
 
 // OwnsQueueClaim reports whether a durable queue item id is currently owned by

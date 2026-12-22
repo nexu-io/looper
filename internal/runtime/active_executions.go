@@ -106,10 +106,17 @@ type ActiveExecutionRegistry struct {
 	admissionClosed bool
 	shutdownReason  string
 
-	// allowSpawn, when set, projects daemon Admission.AllowClaim so spawns
-	// refuse while starting/stopping/degraded. Nil means registry-local only
+	// allowSpawn, when set, projects daemon Admission.AllowSpawn so agent spawns
+	// refuse while starting/stopping/degraded while allowing already-claimed
+	// operations to finish during draining. Nil means registry-local only
 	// (tests that do not wire Runtime admission).
 	allowSpawn func() error
+
+	// withAllowOperation, when set, projects daemon Admission.WithAllowClaim so
+	// AdmitOperation checks readiness and registers pendingOps atomically under
+	// the admission mutex (linearizing BeginDrain vs ClaimNext*). Falls back to
+	// allowSpawn when nil so unit tests remain compatible.
+	withAllowOperation func(func()) error
 
 	// onHardPersistFailure maps hard agent_executions write failures into the
 	// single sticky admission degraded state (ADR-0015 R5 / #578). Also used
@@ -145,6 +152,18 @@ func (r *ActiveExecutionRegistry) SetAllowSpawn(fn func() error) {
 	}
 	r.mu.Lock()
 	r.allowSpawn = fn
+	r.mu.Unlock()
+}
+
+// SetWithAllowOperation wires the atomic daemon Admission projection for new
+// queue operation leases (AdmitOperation). Holding the admission mutex across
+// pendingOps insertion prevents a ClaimNext* race with BeginDrain.
+func (r *ActiveExecutionRegistry) SetWithAllowOperation(fn func(func()) error) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.withAllowOperation = fn
 	r.mu.Unlock()
 }
 
@@ -1260,6 +1279,56 @@ func (r *ActiveExecutionRegistry) PendingCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.pending)
+}
+
+// InFlightSummary is an atomic snapshot of Supervisor-tracked in-flight work.
+type InFlightSummary struct {
+	PendingOperations int `json:"pendingOperations"`
+	BoundOperations   int `json:"boundOperations"`
+	PendingSpawns     int `json:"pendingSpawns"`
+	LiveExecutions    int `json:"liveExecutions"`
+	NonAgentTracked   int `json:"nonAgentTracked"`
+	WebhookPending    int `json:"webhookPending,omitempty"`
+}
+
+// IsIdle reports whether no tracked operations, agent executions, non-agent
+// handles, or accepted webhook work remain in flight.
+func (s InFlightSummary) IsIdle() bool {
+	return s.PendingOperations == 0 &&
+		s.BoundOperations == 0 &&
+		s.PendingSpawns == 0 &&
+		s.LiveExecutions == 0 &&
+		s.NonAgentTracked == 0 &&
+		s.WebhookPending == 0
+}
+
+// ActiveTasks returns the number of active tasks currently running or claiming.
+// Operations and agent executions represent overlapping views of the same task,
+// so the larger count avoids double-counting a single running loop.
+func (s InFlightSummary) ActiveTasks() int {
+	ops := s.PendingOperations + s.BoundOperations
+	execs := s.PendingSpawns + s.LiveExecutions
+	if ops >= execs {
+		return ops
+	}
+	return execs
+}
+
+// InFlightSummary captures all registry in-flight counts under a single lock so
+// pending→bound transitions cannot transiently appear idle.
+func (r *ActiveExecutionRegistry) InFlightSummary() InFlightSummary {
+	if r == nil {
+		return InFlightSummary{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return InFlightSummary{
+		PendingOperations: len(r.pendingOps),
+		BoundOperations:   len(r.boundOps),
+		PendingSpawns:     len(r.pending),
+		LiveExecutions:    len(r.executions),
+		NonAgentTracked:   len(r.nonAgentHandles) + len(r.nonAgentPending),
+	}
 }
 
 func (r *ActiveExecutionRegistry) killOwned(entry *ownedExecution, reason string) error {

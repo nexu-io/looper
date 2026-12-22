@@ -497,6 +497,21 @@ func daemonSpawnEnvNeedsCWD(env []string) bool {
 func (r *commandRuntime) daemonRestart(cmd *cobra.Command, args []string) error {
 	_ = args
 
+	drain := getBoolFlag(cmd, "drain")
+	timeoutRaw := strings.TrimSpace(getStringFlag(cmd, "timeout"))
+	if !drain && timeoutRaw != "" {
+		return fmt.Errorf("--timeout requires --drain")
+	}
+	timeout, err := parseOptionalDrainTimeout(timeoutRaw)
+	if err != nil {
+		return err
+	}
+	if drain {
+		if err := r.drainBeforeStop(cmd.Context(), cmd.OutOrStdout(), "daemon restart --drain", timeout); err != nil {
+			return err
+		}
+	}
+
 	stopped, err := r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), true)
 	if err != nil {
 		return err
@@ -513,7 +528,22 @@ func (r *commandRuntime) daemonRestart(cmd *cobra.Command, args []string) error 
 func (r *commandRuntime) daemonStop(cmd *cobra.Command, args []string) error {
 	_ = args
 
-	_, err := r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), false)
+	drain := getBoolFlag(cmd, "drain")
+	timeoutRaw := strings.TrimSpace(getStringFlag(cmd, "timeout"))
+	if !drain && timeoutRaw != "" {
+		return fmt.Errorf("--timeout requires --drain")
+	}
+	timeout, err := parseOptionalDrainTimeout(timeoutRaw)
+	if err != nil {
+		return err
+	}
+	if drain {
+		if err := r.drainBeforeStop(cmd.Context(), cmd.OutOrStdout(), "daemon stop --drain", timeout); err != nil {
+			return err
+		}
+	}
+
+	_, err = r.stopDaemonProcess(cmd.Context(), cmd.OutOrStdout(), false)
 	return err
 }
 

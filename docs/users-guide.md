@@ -555,6 +555,8 @@ Typical usage:
 - `looper unpause <id>`: on a review-fix budget hold, Continue the pair (refill exhausted meters only); on a `needs_human` scope hold, release only the overlay and leave independent blockers; otherwise resume that one paused loop
 - `looper stop <id>`: stop an active loop, or terminate a budget/scope-held pair
 - `looper run reconcile-stale`: interrupt stale running runs, repair blocked queue state, and requeue eligible loops after sleep/wake or other local process loss; `looper daemon restart` is still a reasonable fallback if you want a full daemon restart
+- `looper daemon restart --drain` (or `looper daemon stop --drain`): stop accepting new work, wait for currently running tasks to finish, and then restart (or stop) `looperd` safely. Pass `--timeout <duration>` (for example `--timeout 30m`) to bound the wait; if the wait times out or is interrupted, `looperd` stays in drain mode without killing running tasks.
+- `looper daemon drain` / `looper daemon undrain`: enter drain mode manually (pass `--no-wait` to return immediately without waiting) or resume accepting new tasks if you decide not to restart. While draining, read commands (`looper status`, `looper ps`, `looper logs`) and work-reducing loop controls (`looper stop`, `looper pause`, `looper close`) remain available.
 
 ## 15. Minimal end-to-end example
 

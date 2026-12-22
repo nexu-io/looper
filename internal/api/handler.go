@@ -323,11 +323,11 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mutation readiness is a projection of the single admission Authority
-	// (ADR-0015 / #575). Reads remain available while starting/stopping/degraded.
+	// (ADR-0015 / #575). Reads remain available while starting/draining/stopping/degraded.
 	// Feishu url_verification is a non-mutating challenge echo and is gated
 	// inside handleFeishuCardActionRoute after the handshake branch.
 	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) && path != apiBasePath+"/hitl/feishu" {
-		if typed, denied := h.admissionMutationDenial(); denied {
+		if typed, denied := h.admissionMutationDenialForPath(path); denied {
 			h.writeError(w, requestID, typed)
 			return
 		}
@@ -384,6 +384,12 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		h.writeSuccess(w, requestID, h.buildVersionResponse())
+		return
+	case apiBasePath + "/daemon/drain":
+		h.handleDaemonDrainRoute(w, r, requestID)
+		return
+	case apiBasePath + "/daemon/undrain":
+		h.handleDaemonUndrainRoute(w, r, requestID)
 		return
 	case apiBasePath + "/config":
 		h.handleConfigRoute(w, r, requestID)
@@ -795,17 +801,45 @@ func isMutatingHTTPMethod(method string) bool {
 }
 
 // isAdmissionExemptMutationPath lists mutation routes that must stay available
-// before admission is ready (dashboard bootstrap) or are not work-producing.
+// before admission is ready (dashboard bootstrap) or control admission itself
+// (daemon drain / undrain).
 func isAdmissionExemptMutationPath(path string) bool {
 	switch path {
-	case dashboardBootstrapCodePath, dashboardBootstrapExchangePath:
+	case dashboardBootstrapCodePath, dashboardBootstrapExchangePath,
+		apiBasePath + "/daemon/drain", apiBasePath + "/daemon/undrain":
 		return true
 	default:
 		return false
 	}
 }
 
+// isDrainingAllowedMutationPath lists work-reducing operator controls that stay
+// usable while draining so an operator can stop, close, or pause a stuck loop
+// without leaving drain mode. Starting, stopping, and degraded still refuse.
+func isDrainingAllowedMutationPath(path string) bool {
+	if path == apiBasePath+"/runs/active/stop-all" {
+		return true
+	}
+	if strings.HasPrefix(path, apiBasePath+"/runs/active/") {
+		parts := strings.Split(strings.TrimPrefix(path, apiBasePath+"/runs/active/"), "/")
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && (parts[1] == "stop" || parts[1] == "close") {
+			return true
+		}
+	}
+	if strings.HasPrefix(path, apiBasePath+"/loops/") {
+		parts := strings.Split(strings.TrimPrefix(path, apiBasePath+"/loops/"), "/")
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && parts[1] == "pause" {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Handler) admissionMutationDenial() (apiError, bool) {
+	return h.admissionMutationDenialForPath("")
+}
+
+func (h *Handler) admissionMutationDenialForPath(path string) (apiError, bool) {
 	runtimeValue := h.context.Runtime
 	if runtimeValue == nil {
 		// Tests and embedders without a runtime keep prior open-admission behavior.
@@ -816,6 +850,9 @@ func (h *Handler) admissionMutationDenial() (apiError, bool) {
 		return apiError{}, false
 	}
 	if err := gate.AllowMutations(); err != nil {
+		if errors.Is(err, looperdruntime.ErrAdmissionDraining) && isDrainingAllowedMutationPath(path) {
+			return apiError{}, false
+		}
 		return apiError{
 			code:    pkgapi.ErrorCodeServiceUnavailable,
 			status:  http.StatusServiceUnavailable,
@@ -823,6 +860,168 @@ func (h *Handler) admissionMutationDenial() (apiError, bool) {
 		}, true
 	}
 	return apiError{}, false
+}
+
+type runtimeDrainController interface {
+	BeginDrain(reason string) (looperdruntime.DrainStatus, error)
+	ResumeFromDrain(reason string) (looperdruntime.DrainStatus, error)
+	DrainStatus() looperdruntime.DrainStatus
+}
+
+type daemonDrainRequest struct {
+	Reason string `json:"reason"`
+}
+
+func decodeOptionalDaemonDrainRequest(r *http.Request) (daemonDrainRequest, error) {
+	if r == nil || r.Body == nil {
+		return daemonDrainRequest{}, nil
+	}
+	const maxDrainBodyBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxDrainBodyBytes+1))
+	if err != nil {
+		return daemonDrainRequest{}, apiError{
+			code:    pkgapi.ErrorCodeValidationFailed,
+			status:  http.StatusBadRequest,
+			message: fmt.Sprintf("read request body: %v", err),
+		}
+	}
+	if len(body) > maxDrainBodyBytes {
+		return daemonDrainRequest{}, apiError{
+			code:    pkgapi.ErrorCodeRequestTooLarge,
+			status:  http.StatusRequestEntityTooLarge,
+			message: "request body too large",
+		}
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return daemonDrainRequest{}, nil
+	}
+	var payload daemonDrainRequest
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return daemonDrainRequest{}, apiError{
+			code:    pkgapi.ErrorCodeValidationFailed,
+			status:  http.StatusBadRequest,
+			message: fmt.Sprintf("invalid JSON body: %v", err),
+		}
+	}
+	return payload, nil
+}
+
+func (h *Handler) drainController() (runtimeDrainController, error) {
+	if h.context.Runtime != nil {
+		if controller, ok := any(h.context.Runtime).(runtimeDrainController); ok {
+			return controller, nil
+		}
+	}
+	return nil, apiError{
+		code:    pkgapi.ErrorCodeRuntimeControlUnavailable,
+		status:  http.StatusNotImplemented,
+		message: "Daemon drain control is not available in this process",
+	}
+}
+
+func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request, requestID string) {
+	controller, err := h.drainController()
+	if err != nil {
+		var typed apiError
+		if asAPIError(err, &typed) {
+			h.writeError(w, requestID, typed)
+			return
+		}
+		h.writeError(w, requestID, internalServerError(err))
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		h.writeSuccess(w, requestID, controller.DrainStatus())
+	case http.MethodPost:
+		req, err := decodeOptionalDaemonDrainRequest(r)
+		if err != nil {
+			var typed apiError
+			if asAPIError(err, &typed) {
+				h.writeError(w, requestID, typed)
+				return
+			}
+			h.writeError(w, requestID, internalServerError(err))
+			return
+		}
+		status, err := controller.BeginDrain(req.Reason)
+		if err != nil {
+			h.writeError(w, requestID, apiError{
+				code:    pkgapi.ErrorCodeServiceUnavailable,
+				status:  http.StatusServiceUnavailable,
+				message: err.Error(),
+				details: status,
+			})
+			return
+		}
+		h.writeSuccess(w, requestID, status)
+	case http.MethodDelete:
+		req, err := decodeOptionalDaemonDrainRequest(r)
+		if err != nil {
+			var typed apiError
+			if asAPIError(err, &typed) {
+				h.writeError(w, requestID, typed)
+				return
+			}
+			h.writeError(w, requestID, internalServerError(err))
+			return
+		}
+		status, err := controller.ResumeFromDrain(req.Reason)
+		if err != nil {
+			h.writeError(w, requestID, apiError{
+				code:    pkgapi.ErrorCodeServiceUnavailable,
+				status:  http.StatusServiceUnavailable,
+				message: err.Error(),
+				details: status,
+			})
+			return
+		}
+		h.writeSuccess(w, requestID, status)
+	default:
+		h.writeError(w, requestID, apiError{
+			code:    pkgapi.ErrorCodeMethodNotAllowed,
+			status:  http.StatusMethodNotAllowed,
+			message: fmt.Sprintf("Unsupported method %s for %s", r.Method, apiBasePath+"/daemon/drain"),
+		})
+	}
+}
+
+func (h *Handler) handleDaemonUndrainRoute(w http.ResponseWriter, r *http.Request, requestID string) {
+	if !assertMethod(r.Method, http.MethodPost, apiBasePath+"/daemon/undrain", w, requestID, h.writeError) {
+		return
+	}
+	controller, err := h.drainController()
+	if err != nil {
+		var typed apiError
+		if asAPIError(err, &typed) {
+			h.writeError(w, requestID, typed)
+			return
+		}
+		h.writeError(w, requestID, internalServerError(err))
+		return
+	}
+	req, err := decodeOptionalDaemonDrainRequest(r)
+	if err != nil {
+		var typed apiError
+		if asAPIError(err, &typed) {
+			h.writeError(w, requestID, typed)
+			return
+		}
+		h.writeError(w, requestID, internalServerError(err))
+		return
+	}
+	status, err := controller.ResumeFromDrain(req.Reason)
+	if err != nil {
+		h.writeError(w, requestID, apiError{
+			code:    pkgapi.ErrorCodeServiceUnavailable,
+			status:  http.StatusServiceUnavailable,
+			message: err.Error(),
+			details: status,
+		})
+		return
+	}
+	h.writeSuccess(w, requestID, status)
 }
 
 // admissionStateString projects the single admission Authority for status
@@ -1017,10 +1216,11 @@ type statusService struct {
 	DaemonMode config.DaemonMode     `json:"daemonMode"`
 	// AdmissionState is the single live admission Authority (ADR-0015 R1).
 	// HTTP mutations and scheduler claims open only when this is "ready".
-	AdmissionState string       `json:"admissionState"`
-	StartedAt      *string      `json:"startedAt,omitempty"`
-	Recovery       any          `json:"recovery"`
-	Binary         statusBinary `json:"binary"`
+	AdmissionState string                      `json:"admissionState"`
+	Drain          *looperdruntime.DrainStatus `json:"drain,omitempty"`
+	StartedAt      *string                     `json:"startedAt,omitempty"`
+	Recovery       any                         `json:"recovery"`
+	Binary         statusBinary                `json:"binary"`
 }
 
 type statusBinary struct {
@@ -1693,6 +1893,14 @@ func (h *Handler) buildStatusResponse(ctx context.Context) (statusResponse, erro
 	installDir := filepath.Join(homeDirOrEmpty(), ".looper", "bin")
 	artifactName := looperdArtifactName(currentTarget)
 
+	var drainStatus *looperdruntime.DrainStatus
+	if controller, ok := any(h.context.Runtime).(runtimeDrainController); ok {
+		ds := controller.DrainStatus()
+		if ds.Draining {
+			drainStatus = &ds
+		}
+	}
+
 	return statusResponse{
 		Service: statusService{
 			Healthy:        storageState.OK,
@@ -1700,6 +1908,7 @@ func (h *Handler) buildStatusResponse(ctx context.Context) (statusResponse, erro
 			Build:          version.Current().Metadata,
 			DaemonMode:     h.context.Config.Daemon.Mode,
 			AdmissionState: h.admissionStateString(),
+			Drain:          drainStatus,
 			StartedAt:      h.startedAtISO(),
 			Recovery:       h.recoverySummary(),
 			Binary: statusBinary{

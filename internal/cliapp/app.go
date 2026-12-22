@@ -294,7 +294,7 @@ func (a *App) newRootCommand(argv []string) *cobra.Command {
 			newCommand(commandSpec{
 				use:             "daemon",
 				short:           "Daemon commands",
-				helpSubcommands: []helpSubcommand{{name: "install", description: "Install the managed daemon binary"}, {name: "status", description: "Show daemon status"}, {name: "start", description: "Start the daemon"}, {name: "stop", description: "Stop the daemon"}, {name: "restart", description: "Restart the daemon"}, {name: "logs", description: "Show daemon logs"}},
+				helpSubcommands: []helpSubcommand{{name: "install", description: "Install the managed daemon binary"}, {name: "status", description: "Show daemon status"}, {name: "start", description: "Start the daemon"}, {name: "stop", description: "Stop the daemon"}, {name: "restart", description: "Restart the daemon"}, {name: "drain", description: "Stop accepting new tasks and wait for active tasks to finish"}, {name: "undrain", description: "Resume accepting new tasks after draining"}, {name: "logs", description: "Show daemon logs"}},
 				helpWhenNoArgs:  true,
 				persistentFlags: []flagSpec{
 					stringFlag("lines", "count", "Line count"),
@@ -307,6 +307,9 @@ func (a *App) newRootCommand(argv []string) *cobra.Command {
 					"$ looper daemon start",
 					"$ looper daemon stop",
 					"$ looper daemon restart",
+					"$ looper daemon restart --drain",
+					"$ looper daemon drain",
+					"$ looper daemon undrain",
 					"$ looper daemon status",
 					"$ looper daemon logs --lines 50",
 					"$ looper daemon logs --full",
@@ -315,8 +318,52 @@ func (a *App) newRootCommand(argv []string) *cobra.Command {
 					newCommand(commandSpec{use: "install", short: "Install the managed daemon binary", runE: runtime.daemonInstall}),
 					newCommand(commandSpec{use: "status", short: "Show daemon status", runE: runtime.daemonStatus}),
 					newCommand(commandSpec{use: "start", short: "Start the daemon", runE: runtime.daemonStart}),
-					newCommand(commandSpec{use: "stop", short: "Stop the daemon", runE: runtime.daemonStop}),
-					newCommand(commandSpec{use: "restart", short: "Restart the daemon", runE: runtime.daemonRestart}),
+					newCommand(commandSpec{
+						use:   "stop",
+						short: "Stop the daemon",
+						runE:  runtime.daemonStop,
+						localFlags: []flagSpec{
+							boolFlag("drain", "Stop accepting new tasks and wait for active tasks to finish before stopping"),
+							stringFlag("timeout", "duration", "Maximum time to wait for active tasks to finish when --drain is set (for example 10m, 1h)"),
+						},
+					}),
+					newCommand(commandSpec{
+						use:   "restart",
+						short: "Restart the daemon",
+						runE:  runtime.daemonRestart,
+						localFlags: []flagSpec{
+							boolFlag("drain", "Stop accepting new tasks and wait for active tasks to finish before restarting"),
+							stringFlag("timeout", "duration", "Maximum time to wait for active tasks to finish when --drain is set (for example 10m, 1h)"),
+						},
+					}),
+					newCommand(commandSpec{
+						use:   "drain",
+						short: "Stop accepting new tasks and wait for active tasks to finish",
+						args:  cobra.NoArgs,
+						runE:  runtime.daemonDrain,
+						localFlags: []flagSpec{
+							boolFlag("no-wait", "Return immediately after entering drain mode without waiting for active tasks"),
+							stringFlag("timeout", "duration", "Maximum time to wait for active tasks to finish (for example 10m, 1h)"),
+							stringFlag("reason", "text", "Reason recorded for draining the daemon"),
+						},
+						exampleLines: []string{
+							"$ looper daemon drain",
+							"$ looper daemon drain --no-wait",
+							"$ looper daemon drain --timeout 30m",
+						},
+					}),
+					newCommand(commandSpec{
+						use:   "undrain",
+						short: "Resume accepting new tasks after draining",
+						args:  cobra.NoArgs,
+						runE:  runtime.daemonUndrain,
+						localFlags: []flagSpec{
+							stringFlag("reason", "text", "Reason recorded for resuming the daemon"),
+						},
+						exampleLines: []string{
+							"$ looper daemon undrain",
+						},
+					}),
 					newCommand(commandSpec{use: "logs", short: "Show daemon logs", runE: runtime.daemonLogs}),
 				},
 			}),

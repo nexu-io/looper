@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // AdmissionState is the single authoritative live-daemon admission state
@@ -33,9 +34,15 @@ import (
 // Legal transitions (monotonic / legal only):
 //
 //	starting  → ready | stopping | degraded
-//	ready     → stopping | degraded
+//	ready     → draining | stopping | degraded
+//	draining  → ready | stopping | degraded
 //	degraded  → stopping          (sticky until process restart; no ready)
 //	stopping  → (none)            (terminal for this process lifetime)
+//
+// draining stops new work admission (AllowMutations / AllowClaim / WithAllowWork)
+// while keeping already-claimed operations running and eligible to spawn agents
+// (AllowSpawn). Unlike degraded/stopping, draining does not cancel producer loop
+// contexts, so draining → ready (ResumeFromDrain) cleanly resumes scheduling.
 //
 // any → degraded is sticky until process restart. There is no ClearDegraded:
 // Runtime.MarkDegraded cancels producer contexts (scheduler, cleanup, webhook
@@ -46,6 +53,7 @@ type AdmissionState string
 const (
 	AdmissionStarting AdmissionState = "starting"
 	AdmissionReady    AdmissionState = "ready"
+	AdmissionDraining AdmissionState = "draining"
 	AdmissionStopping AdmissionState = "stopping"
 	AdmissionDegraded AdmissionState = "degraded"
 )
@@ -54,6 +62,7 @@ const (
 // because admission is not ready.
 var (
 	ErrAdmissionNotReady    = errors.New("daemon admission is not ready")
+	ErrAdmissionDraining    = errors.New("daemon admission is draining")
 	ErrAdmissionStopping    = errors.New("daemon admission is stopping")
 	ErrAdmissionDegraded    = errors.New("daemon admission is degraded")
 	ErrAdmissionIllegalMove = errors.New("illegal admission state transition")
@@ -66,9 +75,10 @@ var (
 // agent/process signals — insufficient for multi-PR rollout because recovery
 // and ingress need a process-lifetime closed gate before Supervisor ownership.
 type Admission struct {
-	mu     sync.Mutex
-	state  AdmissionState
-	reason string
+	mu             sync.Mutex
+	state          AdmissionState
+	reason         string
+	drainStartedAt *time.Time
 }
 
 // NewAdmission starts in starting; recovery/CompleteStartup must move it to ready.
@@ -96,6 +106,31 @@ func (a *Admission) Reason() string {
 	return a.reason
 }
 
+// StateAndReason atomically returns the current admission state and reason.
+func (a *Admission) StateAndReason() (AdmissionState, string) {
+	if a == nil {
+		return AdmissionStopping, ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.state, a.reason
+}
+
+// DrainSnapshot atomically returns admission state, reason, and drain start time.
+func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time) {
+	if a == nil {
+		return AdmissionStopping, "", nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var startedCopy *time.Time
+	if a.drainStartedAt != nil {
+		ts := *a.drainStartedAt
+		startedCopy = &ts
+	}
+	return a.state, a.reason, startedCopy
+}
+
 // legalAdmissionTransition documents the allowed graph in code.
 func legalAdmissionTransition(from, to AdmissionState) bool {
 	if from == to {
@@ -105,7 +140,9 @@ func legalAdmissionTransition(from, to AdmissionState) bool {
 	case AdmissionStarting:
 		return to == AdmissionReady || to == AdmissionStopping || to == AdmissionDegraded
 	case AdmissionReady:
-		return to == AdmissionStopping || to == AdmissionDegraded
+		return to == AdmissionDraining || to == AdmissionStopping || to == AdmissionDegraded
+	case AdmissionDraining:
+		return to == AdmissionReady || to == AdmissionStopping || to == AdmissionDegraded
 	case AdmissionDegraded:
 		// Sticky until process restart: only stopping is legal (no ready reopen).
 		return to == AdmissionStopping
@@ -128,6 +165,9 @@ func (a *Admission) Transition(to AdmissionState, reason string) error {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, to)
 	}
 	a.state = to
+	if to != AdmissionDraining {
+		a.drainStartedAt = nil
+	}
 	if reason != "" {
 		a.reason = reason
 	}
@@ -139,7 +179,66 @@ func (a *Admission) MarkReady(reason string) error {
 	return a.Transition(AdmissionReady, reason)
 }
 
-// BeginShutdown is ready|starting|degraded → stopping. Idempotent when already stopping.
+// BeginDrain transitions ready → draining (idempotent when already draining).
+// New work admission closes without canceling producer loop contexts so
+// in-flight operations can complete cleanly or resume via ResumeFromDrain.
+func (a *Admission) BeginDrain(reason string) error {
+	return a.BeginDrainAt(reason, time.Now().UTC())
+}
+
+// BeginDrainAt transitions ready → draining using the caller-supplied timestamp.
+// Idempotent when already draining: preserves the original drainStartedAt, and
+// preserves the existing reason when reason is empty.
+func (a *Admission) BeginDrainAt(reason string, now time.Time) error {
+	if a == nil {
+		return ErrAdmissionStopping
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == AdmissionDraining {
+		if reason != "" {
+			a.reason = reason
+		}
+		return nil
+	}
+	if a.state != AdmissionReady {
+		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionDraining)
+	}
+	a.state = AdmissionDraining
+	ts := now.UTC()
+	a.drainStartedAt = &ts
+	if reason != "" {
+		a.reason = reason
+	} else {
+		a.reason = "operator drain requested"
+	}
+	return nil
+}
+
+// ResumeFromDrain transitions draining → ready (idempotent when already ready).
+// Refuses starting, degraded, and stopping so undrain cannot bypass startup
+// recovery or clear sticky degradation.
+func (a *Admission) ResumeFromDrain(reason string) error {
+	if a == nil {
+		return ErrAdmissionStopping
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == AdmissionReady {
+		return nil
+	}
+	if a.state != AdmissionDraining {
+		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionReady)
+	}
+	a.state = AdmissionReady
+	a.drainStartedAt = nil
+	if reason != "" {
+		a.reason = reason
+	}
+	return nil
+}
+
+// BeginShutdown is ready|starting|degraded|draining → stopping. Idempotent when already stopping.
 func (a *Admission) BeginShutdown(reason string) error {
 	if a == nil {
 		return nil
@@ -156,6 +255,7 @@ func (a *Admission) BeginShutdown(reason string) error {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionStopping)
 	}
 	a.state = AdmissionStopping
+	a.drainStartedAt = nil
 	if reason != "" {
 		a.reason = reason
 	}
@@ -184,6 +284,9 @@ func (a *Admission) TransitionThen(to AdmissionState, reason string, then func()
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, to)
 	}
 	a.state = to
+	if to != AdmissionDraining {
+		a.drainStartedAt = nil
+	}
 	if reason != "" {
 		a.reason = reason
 	}
@@ -217,6 +320,7 @@ func (a *Admission) BeginShutdownThen(reason string, then func()) error {
 		return fmt.Errorf("%w: %s → %s", ErrAdmissionIllegalMove, a.state, AdmissionStopping)
 	}
 	a.state = AdmissionStopping
+	a.drainStartedAt = nil
 	if reason != "" {
 		a.reason = reason
 	}
@@ -268,10 +372,33 @@ func (a *Admission) allowWork() error {
 	return a.allowWorkLocked()
 }
 
+// AllowSpawn is the atomic gate for agent process spawns inside already-claimed
+// operations. Unlike AllowClaim, draining permits already-claimed operations to
+// finish spawning agents while starting, stopping, and degraded refuse.
+func (a *Admission) AllowSpawn() error {
+	if a == nil {
+		return ErrAdmissionStopping
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch a.state {
+	case AdmissionReady, AdmissionDraining:
+		return nil
+	case AdmissionStopping:
+		return ErrAdmissionStopping
+	case AdmissionDegraded:
+		return ErrAdmissionDegraded
+	default:
+		return ErrAdmissionNotReady
+	}
+}
+
 func (a *Admission) allowWorkLocked() error {
 	switch a.state {
 	case AdmissionReady:
 		return nil
+	case AdmissionDraining:
+		return ErrAdmissionDraining
 	case AdmissionStopping:
 		return ErrAdmissionStopping
 	case AdmissionDegraded:

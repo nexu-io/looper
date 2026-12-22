@@ -129,7 +129,7 @@ Current behavior:
 - `looper upgrade --cli` upgrades the `looper` binary only when the current install looks like a release-binary install
 - `looper upgrade --daemon` installs or upgrades the managed daemon binary
 - Homebrew and dev / `go install` installs refuse CLI self-upgrade and print the matching manual command instead
-- after a daemon upgrade, restart manually with `looper daemon restart`
+- after a daemon upgrade, restart manually with `looper daemon restart` (or `looper daemon restart --drain` to wait for active tasks to finish before restarting)
 - each GitHub release also publishes `manifest.json` to Cloudflare R2 at `https://releases.looper.powerformer.com/`
 - `looper upgrade --check` reads latest versions from that CDN first (`/channels/stable.json`), then falls back to GitHub Releases metadata
 - CDN manifests must list both `looper` and `looperd` for `darwin-arm64`, `linux-amd64`, and `linux-arm64` (raw or archived); incomplete manifests fall back to GitHub for both version checks and installation

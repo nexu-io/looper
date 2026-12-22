@@ -475,6 +475,7 @@ func isWorktreeCleanupStartRefused(err error) bool {
 		return true
 	}
 	return errors.Is(err, ErrAdmissionNotReady) ||
+		errors.Is(err, ErrAdmissionDraining) ||
 		errors.Is(err, ErrAdmissionStopping) ||
 		errors.Is(err, ErrAdmissionDegraded)
 }
