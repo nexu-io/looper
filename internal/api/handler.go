@@ -226,19 +226,19 @@ func NewHandler(context Context) *Handler {
 	// for shutdown drain and cancel shared probe lifetime on BeginShutdown
 	// (independent of popup/request AbortController cancel).
 	var tracker processcontainment.LiveTracker
-	var allowProbe func() error
+	var admitProbe func() (func(), error)
 	if context.Runtime != nil {
 		if ae := context.Runtime.Services().ActiveExecutions; ae != nil {
 			tracker = ae
 		}
-		if gate, ok := any(context.Runtime).(interface{ AllowClaim() error }); ok {
-			allowProbe = gate.AllowClaim
+		if gate, ok := any(context.Runtime).(interface{ AdmitModelProbe() (func(), error) }); ok {
+			admitProbe = gate.AdmitModelProbe
 		}
 	}
 	modelCatalog := modelcatalog.NewService(modelcatalog.Options{
 		Now:        now,
 		Tracker:    tracker,
-		AllowProbe: allowProbe,
+		AdmitProbe: admitProbe,
 	})
 	if register, ok := any(context.Runtime).(interface {
 		OnBeginShutdown(func())
@@ -329,21 +329,28 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Mutation readiness is a projection of the single admission Authority
 	// (ADR-0015 / #575). Reads remain available while starting/draining/stopping/degraded.
-	// Track non-exempt mutating HTTP requests before checking admission so any
-	// already-admitted mutation (e.g. destructive retry/worktree reset) is
-	// counted in DrainStatus until its handler returns.
+	// AdmitHTTPMutation checks admission and increments httpMutationsInFlight
+	// atomically under admission.mu only when admitted, so rejected traffic
+	// never starves drain and work-reducing mutations cannot race past seal.
 	// Feishu url_verification is a non-mutating challenge echo and is gated
 	// inside handleFeishuCardActionRoute after the handshake branch.
-	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) {
-		if tracker, ok := any(h.context.Runtime).(interface{ TrackInFlightMutation() func() }); ok {
-			releaseMutation := tracker.TrackInFlightMutation()
-			defer releaseMutation()
-		}
-		if path != apiBasePath+"/hitl/feishu" {
-			if typed, denied := h.admissionMutationDenialForPath(path); denied {
-				h.writeError(w, requestID, typed)
+	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) && path != apiBasePath+"/hitl/feishu" {
+		if admitter, ok := any(h.context.Runtime).(interface {
+			AdmitHTTPMutation(allowDuringDrain bool) (func(), error)
+		}); ok {
+			releaseMutation, err := admitter.AdmitHTTPMutation(isDrainingAllowedMutationPath(path))
+			if err != nil {
+				h.writeError(w, requestID, apiError{
+					code:    pkgapi.ErrorCodeServiceUnavailable,
+					status:  http.StatusServiceUnavailable,
+					message: err.Error(),
+				})
 				return
 			}
+			defer releaseMutation()
+		} else if typed, denied := h.admissionMutationDenialForPath(path); denied {
+			h.writeError(w, requestID, typed)
+			return
 		}
 	}
 
@@ -878,14 +885,16 @@ func (h *Handler) admissionMutationDenialForPath(path string) (apiError, bool) {
 
 type runtimeDrainController interface {
 	BeginDrain(reason string) (looperdruntime.DrainStatus, error)
-	SealDrain(reason string) (looperdruntime.DrainStatus, error)
+	SealDrain(reason string, expectedEpoch uint64, expectedPID int) (looperdruntime.DrainStatus, error)
 	ResumeFromDrain(reason string) (looperdruntime.DrainStatus, error)
 	DrainStatus() looperdruntime.DrainStatus
 }
 
 type daemonDrainRequest struct {
-	Reason string `json:"reason"`
-	Seal   bool   `json:"seal"`
+	Reason        string `json:"reason"`
+	Seal          bool   `json:"seal"`
+	ExpectedEpoch uint64 `json:"expectedEpoch"`
+	ExpectedPID   int    `json:"expectedPid"`
 }
 
 func decodeOptionalDaemonDrainRequest(r *http.Request) (daemonDrainRequest, error) {
@@ -963,7 +972,7 @@ func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request,
 		}
 		var status looperdruntime.DrainStatus
 		if req.Seal {
-			status, err = controller.SealDrain(req.Reason)
+			status, err = controller.SealDrain(req.Reason, req.ExpectedEpoch, req.ExpectedPID)
 		} else {
 			status, err = controller.BeginDrain(req.Reason)
 		}

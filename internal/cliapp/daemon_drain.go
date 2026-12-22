@@ -23,6 +23,7 @@ type daemonDrainStatus struct {
 	Drained               bool                       `json:"drained"`
 	Sealed                bool                       `json:"sealed,omitempty"`
 	PID                   int                        `json:"pid,omitempty"`
+	Epoch                 uint64                     `json:"epoch,omitempty"`
 	AdmissionState        string                     `json:"admissionState"`
 	Reason                string                     `json:"reason,omitempty"`
 	StartedAt             *string                    `json:"startedAt,omitempty"`
@@ -41,13 +42,16 @@ type daemonDrainInFlightSummary struct {
 	WebhookPending    int `json:"webhookPending,omitempty"`
 	SchedulerPasses   int `json:"schedulerPasses,omitempty"`
 	HTTPMutations     int `json:"httpMutations,omitempty"`
+	ModelProbes       int `json:"modelProbes,omitempty"`
 	DeferredRecovery  int `json:"deferredRecovery,omitempty"`
 	HumanAttention    int `json:"humanAttention,omitempty"`
 }
 
 type daemonDrainRequestBody struct {
-	Reason string `json:"reason,omitempty"`
-	Seal   bool   `json:"seal,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Seal          bool   `json:"seal,omitempty"`
+	ExpectedEpoch uint64 `json:"expectedEpoch,omitempty"`
+	ExpectedPID   int    `json:"expectedPid,omitempty"`
 }
 
 type drainStopOptions struct {
@@ -75,19 +79,34 @@ func (r *commandRuntime) drainClientFromLoaded(loaded config.LoadedFileConfig, l
 	return r.apiClientFromLoaded(loaded), false
 }
 
-func (r *commandRuntime) recoveryHintCommands(loaded config.LoadedFileConfig, client *DaemonAPIClient, localTarget bool) (drainCmd string, undrainCmd string) {
-	drainCmd = "looper daemon drain"
-	undrainCmd = "looper daemon undrain"
-	if !localTarget || client == nil {
-		return drainCmd, undrainCmd
-	}
-	if loaded.Config.Server.BaseURL != nil {
-		base := strings.TrimRight(strings.TrimSpace(*loaded.Config.Server.BaseURL), "/")
-		if base != "" && base != strings.TrimRight(client.baseURL, "/") {
-			return drainCmd + " --local", undrainCmd + " --local"
+func explicitConfigFlagValue(argv []string) string {
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			break
+		}
+		if strings.HasPrefix(arg, "--config=") {
+			return strings.TrimSpace(strings.TrimPrefix(arg, "--config="))
+		}
+		if arg == "--config" && i+1 < len(argv) {
+			return strings.TrimSpace(argv[i+1])
 		}
 	}
-	return drainCmd, undrainCmd
+	return ""
+}
+
+func (r *commandRuntime) recoveryHintCommands(loaded config.LoadedFileConfig, client *DaemonAPIClient, localTarget bool) (drainCmd string, undrainCmd string) {
+	suffix := ""
+	if localTarget && client != nil && loaded.Config.Server.BaseURL != nil {
+		base := strings.TrimRight(strings.TrimSpace(*loaded.Config.Server.BaseURL), "/")
+		if base != "" && base != strings.TrimRight(client.baseURL, "/") {
+			suffix += " --local"
+		}
+	}
+	if cfgArg := explicitConfigFlagValue(r.argv); cfgArg != "" {
+		suffix += " --config " + cfgArg
+	}
+	return "looper daemon drain" + suffix, "looper daemon undrain" + suffix
 }
 
 func (r *commandRuntime) daemonDrain(cmd *cobra.Command, args []string) error {
@@ -137,7 +156,7 @@ func (r *commandRuntime) daemonDrain(cmd *cobra.Command, args []string) error {
 			progressOut = cmd.OutOrStdout()
 		}
 		drainCmd, undrainCmd := r.recoveryHintCommands(loaded, client, usedLocal)
-		status, err = r.waitForDaemonDrain(waitCtx, progressOut, client, status, timeout, drainCmd, undrainCmd)
+		status, err = r.waitForDaemonDrain(waitCtx, progressOut, client, status, status.Epoch, timeout, drainCmd, undrainCmd)
 		if err != nil {
 			return err
 		}
@@ -242,12 +261,14 @@ func (r *commandRuntime) resolveLocalDaemonStopTarget(ctx context.Context, loade
 			return target, nil
 		}
 		// Confirmed not loaded in launchd; verify local API is also absent so
-		// we never fail open if an unmanaged/orphaned daemon still serves locally.
+		// we never seal an unmanaged daemon and then boot out an unloaded service.
 		isLooperd, err := r.probeLocalDaemonForDrain(ctx, localClient)
 		if err != nil {
 			return target, fmt.Errorf("cannot confirm local looperd is absent before --drain: %w", err)
 		}
-		target.running = isLooperd
+		if isLooperd {
+			return target, fmt.Errorf("looperd is serving %s but is not loaded under launchd; stop or drain that process directly instead of launchd --drain", localClient.baseURL)
+		}
 		return target, nil
 	}
 
@@ -309,6 +330,54 @@ func (r *commandRuntime) probeLocalDaemonForDrain(ctx context.Context, client *D
 	return true, nil
 }
 
+func (r *commandRuntime) handleAbsentDaemonTarget(out io.Writer, target localDaemonStopTarget, startIfMissing bool) (bool, error) {
+	if target.mode == config.DaemonModeLaunchd {
+		if target.state != nil {
+			now := time.Now().UTC()
+			target.state.LastExit = &daemonLifecycleExitState{At: now, Reason: "launchd service not loaded", LogPath: target.state.Logs.Main}
+			target.state.PID = 0
+			_ = r.writeDaemonLifecycleState(target.statePath, *target.state)
+		}
+		if target.hasPIDFile {
+			r.removePIDFile(target.pidFilePath)
+		}
+		if startIfMissing {
+			if _, err := fmt.Fprintln(out, "No running launchd-supervised looperd found; starting daemon."); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if _, err := fmt.Fprintln(out, "No running launchd-supervised looperd found; nothing to stop."); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+
+	if target.hasPIDFile {
+		r.removePIDFile(target.pidFilePath)
+		if startIfMissing {
+			if _, err := fmt.Fprintf(out, "Daemon pid %d is stale; starting daemon.\n", target.pidFilePID); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if _, err := fmt.Fprintf(out, "Removed stale daemon pid file for pid %d\n", target.pidFilePID); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if startIfMissing {
+		if _, err := fmt.Fprintln(out, "No daemon pid file found; starting daemon."); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	if _, err := fmt.Fprintln(out, "No daemon pid file found; nothing to stop."); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer, startIfMissing bool, reason string, timeout time.Duration) (bool, error) {
 	loaded, err := r.loadConfig()
 	if err != nil {
@@ -320,7 +389,7 @@ func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer,
 		return false, err
 	}
 	if !target.running {
-		return r.stopDaemonProcess(ctx, out, startIfMissing)
+		return r.handleAbsentDaemonTarget(out, target, startIfMissing)
 	}
 
 	waitCtx := ctx
@@ -331,11 +400,11 @@ func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer,
 	}
 	drainCmd, undrainCmd := r.recoveryHintCommands(loaded, localClient, true)
 
-	sealed, err := r.drainAndSealDaemon(waitCtx, out, localClient, reason, timeout, drainCmd, undrainCmd)
+	sealed, err := r.drainAndSealDaemon(waitCtx, out, localClient, reason, target.livePID, timeout, drainCmd, undrainCmd)
 	if err != nil {
 		return false, err
 	}
-	if target.mode != config.DaemonModeLaunchd && sealed.PID > 0 && target.livePID > 0 && sealed.PID != target.livePID {
+	if target.livePID > 0 && sealed.PID > 0 && sealed.PID != target.livePID {
 		return false, fmt.Errorf("daemon PID changed during drain (expected pid %d, drained pid %d); refusing to signal a different process", target.livePID, sealed.PID)
 	}
 	if out != nil {
@@ -345,64 +414,60 @@ func (r *commandRuntime) stopDaemonWithDrain(ctx context.Context, out io.Writer,
 	return r.stopResolvedLocalDaemonTarget(ctx, out, loaded, target, startIfMissing)
 }
 
-func (r *commandRuntime) drainAndSealDaemon(waitCtx context.Context, out io.Writer, client *DaemonAPIClient, reason string, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
-	status, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{Reason: reason, Seal: true})
+func (r *commandRuntime) drainAndSealDaemon(waitCtx context.Context, out io.Writer, client *DaemonAPIClient, reason string, expectedPID int, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
+	// Step 1: enter drain mode (without sealing yet) so we can verify daemon PID
+	// identity and capture the drain generation epoch before any terminal move.
+	status, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{Reason: reason})
 	if err != nil {
 		if timeout > 0 && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 			return daemonDrainStatus{}, fmt.Errorf("timed out after %s starting daemon drain; daemon may remain in drain mode (run `%s` to keep waiting or `%s` to resume): %w", timeout, drainCmd, undrainCmd, err)
 		}
 		return daemonDrainStatus{}, err
 	}
+	if expectedPID > 0 && status.PID > 0 && status.PID != expectedPID {
+		return status, fmt.Errorf("daemon PID mismatch (expected pid %d, API served pid %d); refusing to drain or stop a different process", expectedPID, status.PID)
+	}
 	if status.ContainmentError != "" {
 		return status, formatContainmentDrainError(status.ContainmentError)
 	}
-	if status.Sealed {
-		return status, nil
-	}
+	drainEpoch := status.Epoch
 
-	status, err = r.waitForDaemonDrain(waitCtx, out, client, status, timeout, drainCmd, undrainCmd)
-	if err != nil {
-		return status, err
+	// Step 2: wait for all in-flight work to finish within this exact drain generation.
+	if !status.Drained {
+		status, err = r.waitForDaemonDrain(waitCtx, out, client, status, drainEpoch, timeout, drainCmd, undrainCmd)
+		if err != nil {
+			return status, err
+		}
 	}
 	if err := waitCtx.Err(); err != nil {
-		if timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
-			return status, fmt.Errorf("timed out after %s waiting for looperd to drain (%s); daemon remains in drain mode (run `%s` to keep waiting or `%s` to resume)", timeout, describeRemainingDrainWork(status), drainCmd, undrainCmd)
-		}
-		return status, fmt.Errorf("interrupted while waiting for looperd to drain (%s); daemon remains in drain mode (run `%s` to keep waiting or `%s` to resume): %w", describeRemainingDrainWork(status), drainCmd, undrainCmd, err)
+		return status, formatDrainWaitCancelError(err, timeout, status, drainCmd, undrainCmd)
 	}
 
-	// Atomically seal draining → stopping so a concurrent undrain cannot reopen
-	// work admission between idle observation and SIGTERM/bootout.
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := waitCtx.Err(); err != nil {
-			if timeout > 0 && errors.Is(err, context.DeadlineExceeded) {
-				return status, fmt.Errorf("timed out after %s sealing daemon drain; daemon remains in drain mode (run `%s` to keep waiting or `%s` to resume)", timeout, drainCmd, undrainCmd)
-			}
-			return status, fmt.Errorf("interrupted while sealing daemon drain: %w", err)
-		}
-		sealed, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{Reason: reason, Seal: true})
-		if err != nil {
-			return status, fmt.Errorf("seal daemon drain before stop: %w", err)
-		}
-		if sealed.ContainmentError != "" {
-			return sealed, formatContainmentDrainError(sealed.ContainmentError)
-		}
-		if sealed.Sealed {
-			return sealed, nil
-		}
+	// Step 3: conditionally seal draining → stopping at the exact drainEpoch
+	// and expectedPID. Concurrent undrain or PID mismatch is rejected by the
+	// daemon without mutating admission state.
+	sealed, err := r.requestDaemonDrain(waitCtx, client, daemonDrainRequestBody{
+		Reason:        reason,
+		Seal:          true,
+		ExpectedEpoch: drainEpoch,
+		ExpectedPID:   expectedPID,
+	})
+	if err != nil {
+		return status, fmt.Errorf("seal daemon drain before stop: %w", err)
+	}
+	if sealed.ContainmentError != "" {
+		return sealed, formatContainmentDrainError(sealed.ContainmentError)
+	}
+	if !sealed.Sealed {
 		if !sealed.Draining {
 			if sealed.AdmissionState == "ready" {
 				return sealed, fmt.Errorf("daemon drain was cancelled before stop (admissionState is now ready)")
 			}
 			return sealed, fmt.Errorf("daemon left drain mode unexpectedly before stop (admissionState: %s)", sealed.AdmissionState)
 		}
-		// Rare race: an in-flight producer finished late; wait for idle again.
-		status, err = r.waitForDaemonDrain(waitCtx, out, client, sealed, timeout, drainCmd, undrainCmd)
-		if err != nil {
-			return status, err
-		}
+		return sealed, fmt.Errorf("daemon still had in-flight work when sealing drain (%s); rerun `%s` or retry stop", describeRemainingDrainWork(sealed), drainCmd)
 	}
-	return status, fmt.Errorf("daemon did not seal drain cleanly after repeated attempts")
+	return sealed, nil
 }
 
 func (r *commandRuntime) stopResolvedLocalDaemonTarget(ctx context.Context, out io.Writer, loaded config.LoadedFileConfig, target localDaemonStopTarget, startIfMissing bool) (bool, error) {
@@ -450,7 +515,7 @@ func (r *commandRuntime) stopForegroundDaemonPID(out io.Writer, loaded config.Lo
 func (r *commandRuntime) requestDaemonDrain(ctx context.Context, client *DaemonAPIClient, req daemonDrainRequestBody) (daemonDrainStatus, error) {
 	var status daemonDrainStatus
 	var body any
-	if req.Reason != "" || req.Seal {
+	if req.Reason != "" || req.Seal || req.ExpectedEpoch != 0 || req.ExpectedPID != 0 {
 		body = req
 	}
 	if err := client.Post(ctx, "/api/v1/daemon/drain", body, &status); err != nil {
@@ -459,7 +524,7 @@ func (r *commandRuntime) requestDaemonDrain(ctx context.Context, client *DaemonA
 	return status, nil
 }
 
-func (r *commandRuntime) waitForDaemonDrain(ctx context.Context, out io.Writer, client *DaemonAPIClient, initial daemonDrainStatus, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
+func (r *commandRuntime) waitForDaemonDrain(ctx context.Context, out io.Writer, client *DaemonAPIClient, initial daemonDrainStatus, expectedEpoch uint64, timeout time.Duration, drainCmd string, undrainCmd string) (daemonDrainStatus, error) {
 	status := initial
 	deadline, hasDeadline := ctx.Deadline()
 
@@ -521,6 +586,9 @@ func (r *commandRuntime) waitForDaemonDrain(ctx context.Context, out io.Writer, 
 				return status, fmt.Errorf("daemon drain was cancelled (admissionState is now ready)")
 			}
 			return status, fmt.Errorf("daemon left drain mode unexpectedly (admissionState: %s)", status.AdmissionState)
+		}
+		if expectedEpoch > 0 && status.Epoch > 0 && status.Epoch != expectedEpoch {
+			return status, fmt.Errorf("daemon drain generation changed while waiting (expected %d, got %d)", expectedEpoch, status.Epoch)
 		}
 		if !status.Drained {
 			reportProgress(status)
@@ -597,6 +665,9 @@ func describeRemainingDrainWork(status daemonDrainStatus) string {
 	}
 	if status.InFlight.HTTPMutations > 0 {
 		parts = append(parts, fmt.Sprintf("%d in-flight mutation(s)", status.InFlight.HTTPMutations))
+	}
+	if status.InFlight.ModelProbes > 0 {
+		parts = append(parts, fmt.Sprintf("%d model probe(s)", status.InFlight.ModelProbes))
 	}
 	if status.InFlight.DeferredRecovery > 0 {
 		parts = append(parts, "deferred recovery in progress")

@@ -63,11 +63,12 @@ type Options struct {
 	// Tracker registers probe containment handles with the Supervisor for
 	// shutdown drain / retain-storage (ADR-0015 / #577). Optional.
 	Tracker processcontainment.LiveTracker
-	// AllowProbe, when set, gates launching new vendor CLI probe subprocesses
-	// (e.g. suppressed while daemon admission is draining/stopping/degraded so
-	// repeated GET /agent/models requests cannot starve drain). Cached and
-	// static suggestions remain available.
-	AllowProbe func() error
+	// AdmitProbe, when set, atomically checks admission and reserves an in-flight
+	// probe slot until the returned release callback runs (so probes are
+	// suppressed during draining/stopping/degraded and already-admitted probes
+	// cannot race past drain idle/seal). Cached and static suggestions remain
+	// available.
+	AdmitProbe func() (func(), error)
 	LookPath   func(string) (string, error)
 }
 
@@ -77,7 +78,7 @@ type Service struct {
 	timeout    time.Duration
 	now        func() time.Time
 	runner     Runner
-	allowProbe func() error
+	admitProbe func() (func(), error)
 	lookPath   func(string) (string, error)
 	static     map[config.AgentVendor][]Model
 
@@ -137,7 +138,7 @@ func NewService(opts Options) *Service {
 		timeout:     timeout,
 		now:         now,
 		runner:      runner,
-		allowProbe:  opts.AllowProbe,
+		admitProbe:  opts.AdmitProbe,
 		lookPath:    lookPath,
 		static:      loadStaticCatalog(),
 		probeCtx:    probeCtx,
@@ -208,15 +209,21 @@ func (s *Service) List(ctx context.Context, opts ListOptions) (Result, error) {
 		s.mu.Unlock()
 		return s.waitInflight(ctx, call)
 	}
-	if s.allowProbe != nil {
-		if err := s.allowProbe(); err != nil {
+	var releaseProbe func()
+	if s.admitProbe != nil {
+		rel, err := s.admitProbe()
+		if err != nil {
 			s.mu.Unlock()
 			return s.staticOnlyResult(opts.Vendor, err.Error()), nil
 		}
+		releaseProbe = rel
 	}
 	call := &inflightCall{done: make(chan struct{})}
 	s.inflight[cacheKey] = call
 	s.mu.Unlock()
+	if releaseProbe != nil {
+		defer releaseProbe()
+	}
 
 	// Shared probe work must outlive any single request cancel (popup close /
 	// AbortController) but must still observe daemon shutdown via probeCtx.

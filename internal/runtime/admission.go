@@ -260,24 +260,34 @@ func (a *Admission) ResumeFromDrain(reason string) error {
 	return nil
 }
 
-// SealDrainForShutdown atomically transitions draining → stopping only if the
-// admission state is still draining at expectedEpoch. This prevents a
-// concurrent ResumeFromDrain between drain-idle observation and SIGTERM/bootout
-// from reopening work admission.
-func (a *Admission) SealDrainForShutdown(expectedEpoch uint64, reason string) error {
+// SealDrainForShutdownIf atomically transitions draining → stopping only if
+// admission is still draining at expectedEpoch and check() (when non-nil)
+// returns true. Returns (false, nil) when state/epoch match but check()
+// reports transient in-flight work; returns ErrAdmissionIllegalMove when
+// admission left draining or epoch changed (e.g. concurrent undrain).
+func (a *Admission) SealDrainForShutdownIf(expectedEpoch uint64, reason string, check func() bool) (bool, error) {
 	if a == nil {
-		return ErrAdmissionStopping
+		return false, ErrAdmissionStopping
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state != AdmissionDraining || a.epoch != expectedEpoch {
-		return fmt.Errorf("%w: cannot seal drain from %s (epoch %d != %d)", ErrAdmissionIllegalMove, a.state, a.epoch, expectedEpoch)
+		return false, fmt.Errorf("%w: cannot seal drain from %s (epoch %d != %d)", ErrAdmissionIllegalMove, a.state, a.epoch, expectedEpoch)
+	}
+	if check != nil && !check() {
+		return false, nil
 	}
 	if reason == "" {
 		reason = "drain sealed for shutdown"
 	}
 	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
-	return nil
+	return true, nil
+}
+
+// SealDrainForShutdown atomically transitions draining → stopping at expectedEpoch.
+func (a *Admission) SealDrainForShutdown(expectedEpoch uint64, reason string) error {
+	_, err := a.SealDrainForShutdownIf(expectedEpoch, reason, nil)
+	return err
 }
 
 // BeginShutdown is ready|starting|degraded|draining → stopping. Idempotent when already stopping.
@@ -398,6 +408,32 @@ func (a *Admission) allowWork() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.allowWorkLocked()
+}
+
+// WithAllowHTTPMutation runs fn only when HTTP mutations are admitted (ready,
+// or draining when allowDuringDrain is true for work-reducing operator controls).
+// Holding a.mu across fn lets callers increment in-flight mutation counters
+// atomically with BeginDrain and SealDrainForShutdownIf without counting
+// rejected requests.
+func (a *Admission) WithAllowHTTPMutation(allowDuringDrain bool, fn func()) error {
+	if a == nil {
+		return ErrAdmissionStopping
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state == AdmissionDraining && allowDuringDrain {
+		if fn != nil {
+			fn()
+		}
+		return nil
+	}
+	if err := a.allowWorkLocked(); err != nil {
+		return err
+	}
+	if fn != nil {
+		fn()
+	}
+	return nil
 }
 
 // AllowSpawn is the atomic gate for agent process spawns inside already-claimed

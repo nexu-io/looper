@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -210,7 +211,7 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	}
 
 	// SealDrain while busy does not seal; stays draining.
-	busySeal, err := rt.SealDrain("upgrade restart")
+	busySeal, err := rt.SealDrain("upgrade restart", status.Epoch, os.Getpid())
 	if err != nil || busySeal.Sealed || !busySeal.Draining {
 		t.Fatalf("SealDrain() while busy = (%#v, %v), want draining unsealed nil err", busySeal, err)
 	}
@@ -299,12 +300,34 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 	}
 	nextOp.Release()
 
-	// SealDrain from ready transitions ready → draining → stopping once the
-	// scheduler tick woken by ResumeFromDrain finishes.
+	// SealDrain while ready (e.g. after concurrent ResumeFromDrain) must NOT silently re-drain.
+	if _, err := rt.SealDrain("after undrain", drained.Epoch, os.Getpid()); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("SealDrain() while ready = %v, want ErrAdmissionIllegalMove", err)
+	}
+
+	// Re-enter drain, verify wrong expectedPID is rejected without mutating state,
+	// verify stale epoch is rejected, then seal at current epoch + PID and confirm OnDrainSealed fires.
+	redrained, err := rt.BeginDrain("final restart")
+	if err != nil {
+		t.Fatalf("re-BeginDrain() error = %v", err)
+	}
+	if _, err := rt.SealDrain("wrong pid", redrained.Epoch, os.Getpid()+99999); err == nil {
+		t.Fatal("SealDrain() with wrong expectedPID succeeded")
+	}
+	if got := rt.AdmissionState(); got != AdmissionDraining {
+		t.Fatalf("AdmissionState() after wrong-PID seal = %q, want still draining", got)
+	}
+	if _, err := rt.SealDrain("stale epoch", drained.Epoch, os.Getpid()); !errors.Is(err, ErrAdmissionIllegalMove) {
+		t.Fatalf("SealDrain() with stale epoch = %v, want ErrAdmissionIllegalMove", err)
+	}
+
+	var sealedCallbackCalled atomic.Bool
+	rt.SetOnDrainSealed(func(string) { sealedCallbackCalled.Store(true) })
+
 	var sealed DrainStatus
 	sealDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(sealDeadline) {
-		sealed, err = rt.SealDrain("final restart")
+		sealed, err = rt.SealDrain("final restart", redrained.Epoch, os.Getpid())
 		if err != nil {
 			t.Fatalf("SealDrain() error = %v", err)
 		}
@@ -313,8 +336,8 @@ func TestRuntimeDrainBlocksNewWorkWhileInFlightCompletes(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !sealed.Sealed || !sealed.Drained || sealed.AdmissionState != AdmissionStopping {
-		t.Fatalf("SealDrain() when idle = (%#v, %v), want sealed=true drained=true stopping", sealed, err)
+	if !sealed.Sealed || !sealed.Drained || sealed.AdmissionState != AdmissionStopping || !sealedCallbackCalled.Load() {
+		t.Fatalf("SealDrain() when idle = (%#v, %v, callback=%v), want sealed=true drained=true stopping callback=true", sealed, err, sealedCallbackCalled.Load())
 	}
 	// Undrain after seal is refused so SIGTERM cannot race a newly claimed task.
 	if _, err := rt.ResumeFromDrain("too late"); !errors.Is(err, ErrAdmissionIllegalMove) {
@@ -355,8 +378,89 @@ func TestRuntimeDrainSurfacesContainmentFailureAndBlocksSeal(t *testing.T) {
 		t.Fatalf("DrainStatus() missing ContainmentError: %#v", status)
 	}
 
-	if _, err := rt.SealDrain("restart"); err == nil {
+	if _, err := rt.SealDrain("restart", status.Epoch, os.Getpid()); err == nil {
 		t.Fatal("SealDrain() succeeded despite recorded containment failure")
+	}
+}
+
+// Contract (review round-2 P2 #5 & #7):
+//   - Rejected HTTP mutations never increment httpMutationsInFlight.
+//   - Admitted work-reducing HTTP mutations and already-admitted model probes
+//     keep DrainStatus non-idle and block SealDrain until released.
+func TestRuntimeDrainAtomicHTTPMutationAndModelProbeAccounting(t *testing.T) {
+	t.Parallel()
+
+	workingDir := t.TempDir()
+	cfg, err := config.DefaultConfig(workingDir)
+	if err != nil {
+		t.Fatalf("DefaultConfig() error = %v", err)
+	}
+	cfg.Storage.DBPath = filepath.Join(workingDir, "runtime.sqlite")
+	backupDir := filepath.Join(workingDir, "backups")
+	cfg.Storage.BackupDir = &backupDir
+
+	rt := New(Options{Config: cfg, Logger: &testLogger{}})
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	t.Cleanup(func() { rt.Stop("test cleanup") })
+	_ = rt.WaitForDeferredReviewerRecovery(context.Background())
+	_ = rt.WaitForHumanAttentionRecoveryNotify(context.Background())
+
+	// Admit a model probe while ready, then enter drain before it completes.
+	releaseProbe, err := rt.AdmitModelProbe()
+	if err != nil {
+		t.Fatalf("AdmitModelProbe() while ready error = %v", err)
+	}
+	defer releaseProbe()
+
+	drained, err := rt.BeginDrain("accounting test")
+	if err != nil {
+		t.Fatalf("BeginDrain() error = %v", err)
+	}
+	if drained.Drained || drained.InFlight.ModelProbes != 1 {
+		t.Fatalf("DrainStatus() with active model probe = %#v, want drained=false modelProbes=1", drained)
+	}
+	// New model probes are refused while draining.
+	if _, err := rt.AdmitModelProbe(); !errors.Is(err, ErrAdmissionDraining) {
+		t.Fatalf("AdmitModelProbe() while draining = %v, want ErrAdmissionDraining", err)
+	}
+	// Rejected work-producing HTTP mutations never increment httpMutationsInFlight.
+	if _, err := rt.AdmitHTTPMutation(false); !errors.Is(err, ErrAdmissionDraining) {
+		t.Fatalf("AdmitHTTPMutation(false) while draining = %v, want ErrAdmissionDraining", err)
+	}
+	if cur := rt.DrainStatus(); cur.InFlight.HTTPMutations != 0 {
+		t.Fatalf("rejected HTTP mutation incremented httpMutations: %#v", cur.InFlight)
+	}
+
+	// Work-reducing HTTP mutation admitted during drain blocks SealDrain until released.
+	releaseStop, err := rt.AdmitHTTPMutation(true)
+	if err != nil {
+		t.Fatalf("AdmitHTTPMutation(true) while draining error = %v", err)
+	}
+	defer releaseStop()
+	releaseProbe()
+
+	busySeal, err := rt.SealDrain("accounting test", drained.Epoch, os.Getpid())
+	if err != nil || busySeal.Sealed {
+		t.Fatalf("SealDrain() while work-reducing HTTP mutation active = (%#v, %v), want unsealed", busySeal, err)
+	}
+	releaseStop()
+
+	var sealed DrainStatus
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sealed, err = rt.SealDrain("accounting test", drained.Epoch, os.Getpid())
+		if err != nil {
+			t.Fatalf("SealDrain() after release error = %v", err)
+		}
+		if sealed.Sealed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sealed.Sealed {
+		t.Fatalf("SealDrain() never sealed after all work released: %#v", sealed)
 	}
 }
 

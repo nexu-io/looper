@@ -3,8 +3,10 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -285,6 +287,11 @@ func TestDaemonDrainSealInFlightHTTPMutationAndModelProbeSuppression(t *testing.
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/v1/daemon/drain status = %d, want 200", rec.Code)
 	}
+	var startEnv pkgapi.Envelope[looperdruntime.DrainStatus]
+	if err := json.Unmarshal(rec.Body.Bytes(), &startEnv); err != nil || startEnv.Data == nil {
+		t.Fatalf("decode start drain failed: %v", err)
+	}
+	drainEpoch := startEnv.Data.Epoch
 
 	stopDone := make(chan int, 1)
 	go func() {
@@ -320,16 +327,56 @@ func TestDaemonDrainSealInFlightHTTPMutationAndModelProbeSuppression(t *testing.
 		t.Fatalf("models sources.probe while draining = %#v, want skipped", sources)
 	}
 
-	// Release the in-flight HTTP mutation, then seal drain via POST /api/v1/daemon/drain {"seal":true}.
+	// Release the in-flight HTTP mutation.
 	close(stopRelease)
 	if code := <-stopDone; code != http.StatusOK {
 		t.Fatalf("stop-all status = %d, want 200", code)
 	}
 
+	// Wrong expectedPid returns 503 without sealing the daemon.
+	rec = httptest.NewRecorder()
+	badPIDBody := fmt.Sprintf(`{"reason":"restart","seal":true,"expectedEpoch":%d,"expectedPid":%d}`, drainEpoch, os.Getpid()+99999)
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(badPIDBody)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("seal with wrong expectedPid status = %d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+	if got := rt.AdmissionState(); got != looperdruntime.AdmissionDraining {
+		t.Fatalf("AdmissionState after wrong-PID seal = %q, want still draining", got)
+	}
+
+	// Concurrent undrain causes conditional seal with the old epoch to fail with 503 (never silently re-drains).
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/undrain", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("undrain status = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	staleBody := fmt.Sprintf(`{"reason":"restart","seal":true,"expectedEpoch":%d,"expectedPid":%d}`, drainEpoch, os.Getpid())
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(staleBody)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("seal after concurrent undrain status = %d body=%s, want 503", rec.Code, rec.Body.String())
+	}
+	if got := rt.AdmissionState(); got != looperdruntime.AdmissionReady {
+		t.Fatalf("AdmissionState after rejected seal = %q, want still ready", got)
+	}
+
+	// Re-drain and conditionally seal with matching epoch and PID.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(`{"reason":"restart"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("re-drain status = %d, want 200", rec.Code)
+	}
+	startEnv = pkgapi.Envelope[looperdruntime.DrainStatus]{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &startEnv); err != nil || startEnv.Data == nil {
+		t.Fatalf("decode re-drain failed: %v", err)
+	}
+	newEpoch := startEnv.Data.Epoch
+
+	sealBody := fmt.Sprintf(`{"reason":"restart","seal":true,"expectedEpoch":%d,"expectedPid":%d}`, newEpoch, os.Getpid())
 	sealDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(sealDeadline) {
 		rec = httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(`{"reason":"restart","seal":true}`)))
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/daemon/drain", strings.NewReader(sealBody)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("POST /api/v1/daemon/drain seal status = %d body=%s, want 200", rec.Code, rec.Body.String())
 		}

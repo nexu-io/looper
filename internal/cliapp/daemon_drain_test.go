@@ -300,13 +300,17 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain":
 			var req daemonDrainRequestBody
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if drainPolls.Load() >= 2 && req.Seal {
+			if req.Seal {
+				if req.ExpectedEpoch != 7 || req.ExpectedPID != 1234 {
+					t.Errorf("seal request = %#v, want expectedEpoch=7 expectedPid=1234", req)
+				}
 				recordEvent("drain:seal")
 				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
 					Draining:       false,
 					Drained:        true,
 					Sealed:         true,
 					PID:            1234,
+					Epoch:          8,
 					AdmissionState: "stopping",
 					ActiveTasks:    0,
 				}))
@@ -317,6 +321,7 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 				Draining:       true,
 				Drained:        false,
 				PID:            1234,
+				Epoch:          7,
 				AdmissionState: "draining",
 				ActiveTasks:    1,
 			}))
@@ -326,6 +331,8 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 				writeEnvelope(t, w, pkgapi.Success("req_poll_1", daemonDrainStatus{
 					Draining:       true,
 					Drained:        false,
+					PID:            1234,
+					Epoch:          7,
 					AdmissionState: "draining",
 					ActiveTasks:    1,
 				}))
@@ -335,6 +342,8 @@ func TestDaemonRestartWithDrainWaitsBeforeStoppingAndSpawning(t *testing.T) {
 			writeEnvelope(t, w, pkgapi.Success("req_poll_2", daemonDrainStatus{
 				Draining:       true,
 				Drained:        true,
+				PID:            1234,
+				Epoch:          7,
 				AdmissionState: "draining",
 				ActiveTasks:    0,
 			}))
@@ -608,12 +617,25 @@ func TestDaemonStopWithDrainResolvesStateAndPIDFileMismatches(t *testing.T) {
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain" {
+				var req daemonDrainRequestBody
+				_ = json.NewDecoder(r.Body).Decode(&req)
 				drained.Store(true)
-				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+				if req.Seal {
+					writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+						Drained:        true,
+						Sealed:         true,
+						PID:            200,
+						Epoch:          4,
+						AdmissionState: "stopping",
+					}))
+					return
+				}
+				writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+					Draining:       true,
 					Drained:        true,
-					Sealed:         true,
 					PID:            200,
-					AdmissionState: "stopping",
+					Epoch:          3,
+					AdmissionState: "draining",
 				}))
 				return
 			}
@@ -695,12 +717,25 @@ func TestDaemonStopWithDrainResolvesStateAndPIDFileMismatches(t *testing.T) {
 
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/daemon/drain" {
+				var req daemonDrainRequestBody
+				_ = json.NewDecoder(r.Body).Decode(&req)
 				drained.Store(true)
-				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+				if req.Seal {
+					writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+						Drained:        true,
+						Sealed:         true,
+						PID:            200,
+						Epoch:          4,
+						AdmissionState: "stopping",
+					}))
+					return
+				}
+				writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+					Draining:       true,
 					Drained:        true,
-					Sealed:         true,
 					PID:            200,
-					AdmissionState: "stopping",
+					Epoch:          3,
+					AdmissionState: "draining",
 				}))
 				return
 			}
@@ -831,12 +866,20 @@ func TestDaemonStopWithDrainSealGuardsAbortBeforeSIGTERM(t *testing.T) {
 				if r.Method == http.MethodPost {
 					var req daemonDrainRequestBody
 					_ = json.NewDecoder(r.Body).Decode(&req)
-					if req.Seal {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusServiceUnavailable)
-						_ = json.NewEncoder(w).Encode(pkgapi.Failure("req_err", pkgapi.ErrorCodeServiceUnavailable, "illegal admission state transition: ready → stopping", nil))
+					if !req.Seal {
+						writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+							Draining:       true,
+							Drained:        true,
+							PID:            1234,
+							Epoch:          5,
+							AdmissionState: "draining",
+						}))
 						return
 					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_ = json.NewEncoder(w).Encode(pkgapi.Failure("req_err", pkgapi.ErrorCodeServiceUnavailable, "illegal admission state transition: cannot seal drain from ready", nil))
+					return
 				}
 				w.WriteHeader(http.StatusInternalServerError)
 			},
@@ -849,6 +892,7 @@ func TestDaemonStopWithDrainSealGuardsAbortBeforeSIGTERM(t *testing.T) {
 					Draining:         true,
 					Drained:          false,
 					PID:              1234,
+					Epoch:            5,
 					AdmissionState:   "draining",
 					ContainmentError: "pgid 9999 survived SIGKILL",
 				}))
@@ -856,16 +900,22 @@ func TestDaemonStopWithDrainSealGuardsAbortBeforeSIGTERM(t *testing.T) {
 			wantError: "containment failure recorded",
 		},
 		{
-			name: "daemon pid changed during drain",
+			name: "daemon pid mismatch rejected before seal",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				writeEnvelope(t, w, pkgapi.Success("req_seal", daemonDrainStatus{
+				var req daemonDrainRequestBody
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Seal {
+					t.Error("CLI attempted to seal despite PID mismatch on initial drain response")
+				}
+				writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+					Draining:       true,
 					Drained:        true,
-					Sealed:         true,
 					PID:            9999,
-					AdmissionState: "stopping",
+					Epoch:          5,
+					AdmissionState: "draining",
 				}))
 			},
-			wantError: "daemon PID changed during drain",
+			wantError: "daemon PID mismatch",
 		},
 	} {
 		tc := tc
@@ -1024,8 +1074,9 @@ func TestDaemonDrainStrictTimeoutAndLocalFlag(t *testing.T) {
 	if sigtermCalled.Load() {
 		t.Fatal("SIGTERM was sent despite timeout expiring during poll")
 	}
-	if !strings.Contains(stderr.String(), "looper daemon undrain --local") {
-		t.Fatalf("stderr = %q, want --local recovery guidance when baseUrl differs", stderr.String())
+	wantHint := "looper daemon undrain --local --config " + configPath
+	if !strings.Contains(stderr.String(), wantHint) {
+		t.Fatalf("stderr = %q, want %q when baseUrl differs and --config is explicit", stderr.String(), wantHint)
 	}
 
 	// Verify `looper daemon undrain --local` hits localServer rather than baseUrl.
@@ -1035,4 +1086,180 @@ func TestDaemonDrainStrictTimeoutAndLocalFlag(t *testing.T) {
 	if exitCode != 0 || !localUndrainCalled.Load() {
 		t.Fatalf("daemon undrain --local exitCode=%d localCalled=%v stderr=%q", exitCode, localUndrainCalled.Load(), stderr.String())
 	}
+}
+
+// Regression (review round-2 P1 #1 & #2):
+//   - Stale foreground state + missing pidfile + configured launchd mode must NOT
+//     fall back to stopDaemonProcess and boot out launchd.
+//   - Launchd PID mismatch against API refuses BEFORE sending seal and NEVER boots out.
+//   - Unmanaged local daemon while launchd is unloaded fails loud without sealing or booting out.
+func TestDaemonStopWithDrainPreventsFallbackAndLaunchdMismatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("confirmed absent foreground state never falls back to launchd bootout", func(t *testing.T) {
+		t.Parallel()
+		var bootoutCalled atomic.Bool
+		homeDir := t.TempDir()
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": 1},
+			"daemon": map[string]any{"mode": "launchd"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir:  homeDir,
+			Platform: "darwin",
+			Stdout:   stdout,
+			Stderr:   stderr,
+			ReadFile: func(path string) ([]byte, error) {
+				if strings.HasSuffix(path, "looperd.state.json") {
+					return []byte(`{"schemaVersion":1,"mode":"foreground","pid":999}`), nil
+				}
+				return nil, os.ErrNotExist
+			},
+			KillProcess: func(int, int) error { return os.ErrProcessDone },
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if len(args) > 0 && args[0] == "bootout" {
+					bootoutCalled.Store(true)
+				}
+				return commandExecutionResult{ExitCode: 0}, nil
+			},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode != 0 {
+			t.Fatalf("exitCode = %d, want 0; stderr=%q", exitCode, stderr.String())
+		}
+		if bootoutCalled.Load() {
+			t.Fatal("launchctl bootout was called after foreground target was confirmed absent")
+		}
+	})
+
+	t.Run("launchd pid mismatch rejects before seal and never boots out", func(t *testing.T) {
+		t.Parallel()
+		var sealCalled, bootoutCalled atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req daemonDrainRequestBody
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Seal {
+				sealCalled.Store(true)
+			}
+			writeEnvelope(t, w, pkgapi.Success("req_drain", daemonDrainStatus{
+				Draining:       true,
+				Drained:        true,
+				PID:            777, // differs from launchd PID 555
+				Epoch:          2,
+				AdmissionState: "draining",
+			}))
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "launchd"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir:  t.TempDir(),
+			Platform: "darwin",
+			Stdout:   stdout,
+			Stderr:   stderr,
+			LookPath: func(file string) (string, error) {
+				if file == "launchctl" {
+					return "/bin/launchctl", nil
+				}
+				return "", os.ErrNotExist
+			},
+			ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if len(args) > 0 && args[0] == "print" {
+					return commandExecutionResult{Stdout: "pid = 555\n", ExitCode: 0}, nil
+				}
+				if len(args) > 0 && args[0] == "bootout" {
+					bootoutCalled.Store(true)
+				}
+				return commandExecutionResult{ExitCode: 0}, nil
+			},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode == 0 {
+			t.Fatal("expected error when launchd PID disagrees with drained API PID")
+		}
+		if sealCalled.Load() {
+			t.Fatal("seal was called despite launchd PID mismatch")
+		}
+		if bootoutCalled.Load() {
+			t.Fatal("launchctl bootout was called despite launchd PID mismatch")
+		}
+	})
+
+	t.Run("unloaded launchd with live unmanaged local daemon refuses without sealing or bootout", func(t *testing.T) {
+		t.Parallel()
+		var drainCalled, bootoutCalled atomic.Bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/daemon/drain" {
+				drainCalled.Store(true)
+			}
+			writeEnvelope(t, w, pkgapi.Success("req_status", map[string]any{
+				"service": map[string]any{
+					"healthy": true,
+					"version": "1.0.0",
+					"binary":  map[string]any{"name": "looperd"},
+				},
+			}))
+		}))
+		defer server.Close()
+
+		parsedURL, _ := url.Parse(server.URL)
+		port, _ := strconv.Atoi(parsedURL.Port())
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		rawCfg, _ := json.Marshal(map[string]any{
+			"server": map[string]any{"host": "127.0.0.1", "port": port},
+			"daemon": map[string]any{"mode": "launchd"},
+		})
+		_ = os.WriteFile(configPath, rawCfg, 0o600)
+
+		stdout := &bytes.Buffer{}
+		stderr := &bytes.Buffer{}
+		app := New(Deps{
+			HomeDir:  t.TempDir(),
+			Platform: "darwin",
+			Stdout:   stdout,
+			Stderr:   stderr,
+			LookPath: func(file string) (string, error) {
+				if file == "launchctl" {
+					return "/bin/launchctl", nil
+				}
+				return "", os.ErrNotExist
+			},
+			ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+			RunCommand: func(ctx context.Context, command string, args []string, timeout time.Duration) (commandExecutionResult, error) {
+				if len(args) > 0 && args[0] == "print" {
+					return commandExecutionResult{ExitCode: 113, Stderr: "Could not find service"}, nil
+				}
+				if len(args) > 0 && args[0] == "bootout" {
+					bootoutCalled.Store(true)
+				}
+				return commandExecutionResult{ExitCode: 0}, nil
+			},
+		})
+
+		exitCode := app.Run(context.Background(), []string{"daemon", "stop", "--drain", "--config", configPath})
+		if exitCode == 0 {
+			t.Fatal("expected error when launchd is unloaded but unmanaged local looperd is serving")
+		}
+		if drainCalled.Load() || bootoutCalled.Load() {
+			t.Fatalf("drainCalled=%v bootoutCalled=%v, want both false", drainCalled.Load(), bootoutCalled.Load())
+		}
+	})
 }

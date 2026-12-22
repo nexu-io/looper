@@ -188,11 +188,22 @@ func startRuntimeWithAPI(ctx context.Context, deps bootstrap.RuntimeDependencies
 		return nil, err
 	}
 
-	return &daemonRuntime{
+	d := &daemonRuntime{
 		runtime:         rt,
 		server:          server,
 		shutdownTimeout: shutdownTimeout,
-	}, nil
+	}
+	// If drain sealing completes (draining → stopping) and the CLI fails before
+	// sending SIGTERM/bootout, shut down cleanly after a short grace window so
+	// looperd is never permanently stranded in stopping.
+	rt.SetOnDrainSealed(func(reason string) {
+		go func() {
+			time.Sleep(2 * time.Second)
+			d.Stop(reason)
+		}()
+	})
+
+	return d, nil
 }
 
 func runtimeConfigMetadata(rt *looperdruntime.Runtime) looperdapi.ConfigMetadata {

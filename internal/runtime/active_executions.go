@@ -1291,6 +1291,7 @@ type InFlightSummary struct {
 	WebhookPending    int `json:"webhookPending,omitempty"`
 	SchedulerPasses   int `json:"schedulerPasses,omitempty"`
 	HTTPMutations     int `json:"httpMutations,omitempty"`
+	ModelProbes       int `json:"modelProbes,omitempty"`
 	DeferredRecovery  int `json:"deferredRecovery,omitempty"`
 	HumanAttention    int `json:"humanAttention,omitempty"`
 }
@@ -1307,6 +1308,7 @@ func (s InFlightSummary) IsIdle() bool {
 		s.WebhookPending == 0 &&
 		s.SchedulerPasses == 0 &&
 		s.HTTPMutations == 0 &&
+		s.ModelProbes == 0 &&
 		s.DeferredRecovery == 0 &&
 		s.HumanAttention == 0
 }
