@@ -138,17 +138,11 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 	}
 	done := make(chan struct{})
 	r.mu.Lock()
-	// Refuse once shutdown has begun or admission is no longer ready. Capture
-	// admission state once under r.mu so a concurrent undrain cannot slip
-	// between two reads and drop humanAttentionRecoveryPending.
-	initialState := AdmissionStopping
-	if !r.stopped && r.admission != nil {
-		initialState = r.admission.State()
-	}
-	if initialState != AdmissionReady {
-		if initialState == AdmissionDraining {
-			r.humanAttentionRecoveryPending = true
-		}
+	// Refuse once shutdown has begun or admission is no longer ready.
+	// Checking only Stopping/stopped is insufficient: BeginShutdown may race
+	// after MarkReady and before cancel is published; stop may already have
+	// waited on a nil cancel/empty WaitGroup.
+	if r.stopped || r.admission == nil || r.admission.State() != AdmissionReady {
 		r.mu.Unlock()
 		return
 	}
@@ -169,23 +163,12 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 	}
 
 	// Publish-then-recheck: if BeginShutdown raced between the ready check and
-	// arming humanAttentionNotifyCancel, it missed cancel. Recheck under r.mu so
-	// ResumeFromDrain cannot miss a newly published pending flag.
+	// arming humanAttentionNotifyCancel, it missed cancel. If admission is no
+	// longer ready, do not launch work (stop may already have drained).
 	if r.admission == nil || r.admission.State() != AdmissionReady {
-		r.mu.Lock()
-		state := AdmissionStopping
-		if !r.stopped && r.admission != nil {
-			state = r.admission.State()
-		}
-		if state == AdmissionDraining {
-			r.humanAttentionRecoveryPending = true
-		}
-		r.mu.Unlock()
-		if state != AdmissionReady {
-			r.clearHumanAttentionNotifyDone(done)
-			close(done)
-			return
-		}
+		r.clearHumanAttentionNotifyDone(done)
+		close(done)
+		return
 	}
 
 	r.humanAttentionNotifyWG.Add(1)
@@ -199,18 +182,7 @@ func (r *Runtime) scheduleHumanAttentionRecoveryNotify(repos *storage.Repositori
 		}
 		// Born-canceled / late-shutdown recheck before any SQLite or osascript.
 		if r.isStopped() || r.admission == nil || r.admission.State() != AdmissionReady {
-			r.mu.Lock()
-			state := AdmissionStopping
-			if !r.stopped && r.admission != nil {
-				state = r.admission.State()
-			}
-			if state == AdmissionDraining {
-				r.humanAttentionRecoveryPending = true
-			}
-			r.mu.Unlock()
-			if state != AdmissionReady {
-				return
-			}
+			return
 		}
 		r.notifyDurableHumanAttentionParksBestEffort(ctx, repos)
 	}()

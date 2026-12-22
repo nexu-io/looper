@@ -331,7 +331,7 @@ func (h *Handler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	// (ADR-0015 / #575). Reads remain available while starting/draining/stopping/degraded.
 	// AdmitHTTPMutation checks admission and increments httpMutationsInFlight
 	// atomically under admission.mu only when admitted, so rejected traffic
-	// never starves drain and work-reducing mutations cannot race past seal.
+	// never starves drain and work-reducing mutations cannot race past drain idle.
 	// Feishu url_verification is a non-mutating challenge echo and is gated
 	// inside handleFeishuCardActionRoute after the handshake branch.
 	if isMutatingHTTPMethod(r.Method) && !isAdmissionExemptMutationPath(path) && path != apiBasePath+"/hitl/feishu" {
@@ -899,17 +899,13 @@ func (h *Handler) admissionMutationDenialForPath(path string) (apiError, bool) {
 }
 
 type runtimeDrainController interface {
-	BeginDrainForPID(reason string, expectedPID int) (looperdruntime.DrainStatus, error)
-	SealDrain(reason string, expectedEpoch uint64, expectedPID int) (looperdruntime.DrainStatus, error)
+	BeginDrain(reason string) (looperdruntime.DrainStatus, error)
 	ResumeFromDrain(reason string) (looperdruntime.DrainStatus, error)
 	DrainStatus() looperdruntime.DrainStatus
 }
 
 type daemonDrainRequest struct {
-	Reason        string `json:"reason"`
-	Seal          bool   `json:"seal"`
-	ExpectedEpoch uint64 `json:"expectedEpoch"`
-	ExpectedPID   int    `json:"expectedPid"`
+	Reason string `json:"reason"`
 }
 
 func decodeOptionalDaemonDrainRequest(r *http.Request) (daemonDrainRequest, error) {
@@ -985,12 +981,7 @@ func (h *Handler) handleDaemonDrainRoute(w http.ResponseWriter, r *http.Request,
 			h.writeError(w, requestID, internalServerError(err))
 			return
 		}
-		var status looperdruntime.DrainStatus
-		if req.Seal {
-			status, err = controller.SealDrain(req.Reason, req.ExpectedEpoch, req.ExpectedPID)
-		} else {
-			status, err = controller.BeginDrainForPID(req.Reason, req.ExpectedPID)
-		}
+		status, err := controller.BeginDrain(req.Reason)
 		if err != nil {
 			h.writeError(w, requestID, apiError{
 				code:    pkgapi.ErrorCodeServiceUnavailable,
@@ -6731,7 +6722,7 @@ func (h *Handler) handleFeishuCardActionRoute(w http.ResponseWriter, r *http.Req
 	}
 	// Real card actions and thread replies mutate HITL state; atomically check
 	// admission and reserve an in-flight HTTP mutation slot so callbacks cannot
-	// slip past drain idle/seal.
+	// slip past drain idle.
 	releaseMutation, typed, denied := h.admitHTTPMutation(false)
 	if denied {
 		h.writeError(w, requestID, typed)

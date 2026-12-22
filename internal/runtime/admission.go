@@ -79,8 +79,6 @@ type Admission struct {
 	state          AdmissionState
 	reason         string
 	drainStartedAt *time.Time
-	epoch          uint64
-	sealedByDrain  bool
 }
 
 // NewAdmission starts in starting; recovery/CompleteStartup must move it to ready.
@@ -108,24 +106,10 @@ func (a *Admission) Reason() string {
 	return a.reason
 }
 
-// IsSealedByDrain reports whether admission transitioned to stopping via
-// SealDrainForShutdownIf (rather than an external SIGTERM/BeginShutdown).
-func (a *Admission) IsSealedByDrain() bool {
+// DrainSnapshot atomically returns admission state, reason, and drain start time.
+func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time) {
 	if a == nil {
-		return false
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.state == AdmissionStopping && a.sealedByDrain
-}
-
-// DrainSnapshot atomically returns admission state, reason, drain start time,
-// and the transition epoch. Callers comparing epochs before and after reading
-// external counters can detect concurrent state changes without holding a.mu
-// across other locks.
-func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time, uint64) {
-	if a == nil {
-		return AdmissionStopping, "", nil, 0
+		return AdmissionStopping, "", nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -134,7 +118,7 @@ func (a *Admission) DrainSnapshot() (AdmissionState, string, *time.Time, uint64)
 		ts := *a.drainStartedAt
 		startedCopy = &ts
 	}
-	return a.state, a.reason, startedCopy, a.epoch
+	return a.state, a.reason, startedCopy
 }
 
 // legalAdmissionTransition documents the allowed graph in code.
@@ -163,9 +147,6 @@ func legalAdmissionTransition(from, to AdmissionState) bool {
 func (a *Admission) applyTransitionLocked(to AdmissionState, reason string, now time.Time) {
 	changed := a.state != to
 	a.state = to
-	if changed {
-		a.epoch++
-	}
 	if to == AdmissionDraining {
 		if a.drainStartedAt == nil {
 			ts := now.UTC()
@@ -270,37 +251,6 @@ func (a *Admission) ResumeFromDrain(reason string) error {
 	}
 	a.applyTransitionLocked(AdmissionReady, reason, time.Now().UTC())
 	return nil
-}
-
-// SealDrainForShutdownIf atomically transitions draining → stopping only if
-// admission is still draining at expectedEpoch and check() (when non-nil)
-// returns true. Returns (false, nil) when state/epoch match but check()
-// reports transient in-flight work; returns ErrAdmissionIllegalMove when
-// admission left draining or epoch changed (e.g. concurrent undrain).
-func (a *Admission) SealDrainForShutdownIf(expectedEpoch uint64, reason string, check func() bool) (bool, error) {
-	if a == nil {
-		return false, ErrAdmissionStopping
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.state != AdmissionDraining || a.epoch != expectedEpoch {
-		return false, fmt.Errorf("%w: cannot seal drain from %s (epoch %d != %d)", ErrAdmissionIllegalMove, a.state, a.epoch, expectedEpoch)
-	}
-	if check != nil && !check() {
-		return false, nil
-	}
-	if reason == "" {
-		reason = "drain sealed for shutdown"
-	}
-	a.applyTransitionLocked(AdmissionStopping, reason, time.Now().UTC())
-	a.sealedByDrain = true
-	return true, nil
-}
-
-// SealDrainForShutdown atomically transitions draining → stopping at expectedEpoch.
-func (a *Admission) SealDrainForShutdown(expectedEpoch uint64, reason string) error {
-	_, err := a.SealDrainForShutdownIf(expectedEpoch, reason, nil)
-	return err
 }
 
 // BeginShutdown is ready|starting|degraded|draining → stopping. Idempotent when already stopping.
@@ -426,7 +376,7 @@ func (a *Admission) allowWork() error {
 // WithAllowHTTPMutation runs fn only when HTTP mutations are admitted (ready,
 // or draining when allowDuringDrain is true for work-reducing operator controls).
 // Holding a.mu across fn lets callers increment in-flight mutation counters
-// atomically with BeginDrain and SealDrainForShutdownIf without counting
+// atomically with BeginDrain and BeginShutdown without counting
 // rejected requests.
 func (a *Admission) WithAllowHTTPMutation(allowDuringDrain bool, fn func()) error {
 	if a == nil {
