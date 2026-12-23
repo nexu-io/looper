@@ -7,6 +7,7 @@ import (
 
 	"github.com/nexu-io/looper/internal/config"
 	githubinfra "github.com/nexu-io/looper/internal/infra/github"
+	"github.com/nexu-io/looper/internal/storage"
 )
 
 // Commit status states accepted by both GitHub and Forgejo.
@@ -103,4 +104,26 @@ func commitStatusFailureDescription(message string) string {
 		return "Looper review stopped before publishing"
 	}
 	return fmt.Sprintf("Looper review stopped: %s", message)
+}
+
+// commitStatusSHAForClaimAttempt finds the pending commit status SHA for a
+// queue item that failed outside ProcessClaimedItem's own failure handling
+// (for example, a publish checkpoint that could not be persisted). Only a run
+// started by this claim counts: an older run already reported its own result.
+func (r *Runner) commitStatusSHAForClaimAttempt(ctx context.Context, loop storage.LoopRecord, queueItem storage.QueueItemRecord) (string, string) {
+	if r.repos.Runs == nil || !r.commitStatusConfigForProject(loop.ProjectID).Enabled {
+		return "", ""
+	}
+	claimedAt := derefString(queueItem.StartedAt)
+	if claimedAt == "" {
+		claimedAt = derefString(queueItem.ClaimedAt)
+	}
+	if claimedAt == "" {
+		return "", ""
+	}
+	run, err := r.repos.Runs.GetLatestByLoopID(ctx, loop.ID)
+	if err != nil || run == nil || run.StartedAt < claimedAt {
+		return "", ""
+	}
+	return run.ID, parseCheckpoint(run.CheckpointJSON).CommitStatusSHA
 }

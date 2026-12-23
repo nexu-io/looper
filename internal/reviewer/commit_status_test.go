@@ -188,3 +188,66 @@ func TestCommitStatusForCompletedRun(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewerCommitStatusErrorWhenPublishPersistFailsTerminally(t *testing.T) {
+	fixture := newRunnerFixture(t)
+	github := &commitStatusGitHubGateway{fakeGitHubGateway: &fakeGitHubGateway{reviewRequests: []string{"octocat"}, reviewMarkerMissing: true}}
+	runner := New(Options{DB: fixture.coordinator.DB(), Repos: fixture.repos, GitHub: github, Git: &fakeGitGateway{}, AgentExecutor: cleanNoopAgent(), Logger: fixture.logger, Now: fixture.now, LoopConfig: testReviewerLoopConfig(), RetryMaxAttempts: 1, CustomInstructions: commitStatusTestConfig(t, true)})
+	oldHook := persistStepCompletedHook
+	t.Cleanup(func() { persistStepCompletedHook = oldHook })
+	persistStepCompletedHook = func(step ReviewerStep) error {
+		if step == stepPublish {
+			return fmt.Errorf("persist publish checkpoint failed")
+		}
+		return nil
+	}
+	ctx := context.Background()
+	nowISO := fixture.nowISO()
+	repo := "acme/looper"
+	prNumber := int64(42)
+	metadata := `{"followUpdates":true,"loop":{"enabled":true}}`
+	loop := storage.LoopRecord{ID: "loop_commit_status_persist_fail", Seq: 1, ProjectID: "project_1", Type: "reviewer", TargetType: "pull_request", Repo: &repo, PRNumber: &prNumber, Status: "queued", MetadataJSON: &metadata, CreatedAt: nowISO, UpdatedAt: nowISO}
+	if err := fixture.repos.Loops.Upsert(ctx, loop); err != nil {
+		t.Fatalf("Loops.Upsert() error = %v", err)
+	}
+	queue, err := runner.enqueue(ctx, enqueueInput{ProjectID: "project_1", LoopID: loop.ID, Repo: repo, PRNumber: prNumber})
+	if err != nil {
+		t.Fatalf("enqueue() error = %v", err)
+	}
+	claimed, err := fixture.repos.Queue.ClaimNextOfType(ctx, fixture.nowISO(), "reviewer-worker-1", "reviewer")
+	if err != nil || claimed == nil || claimed.ID != queue.ID {
+		t.Fatalf("ClaimNextOfType() = (%#v, %v), want queued item %s", claimed, err, queue.ID)
+	}
+	if _, err := runner.ProcessClaimedQueueItem(ctx, *claimed); err == nil || !strings.Contains(err.Error(), "persist publish checkpoint failed") {
+		t.Fatalf("ProcessClaimedQueueItem() error = %v, want persist failure", err)
+	}
+	got := commitStatusStates(github.statusCalls)
+	if len(got) < 2 || got[0] != "pending" || got[len(got)-1] != "error" {
+		t.Fatalf("status states = %#v, want pending then error", got)
+	}
+	if last := github.statusCalls[len(github.statusCalls)-1]; last.SHA != "abc123" {
+		t.Fatalf("error status SHA = %q, want abc123", last.SHA)
+	}
+}
+
+func TestCommitStatusSHAForClaimAttemptIgnoresOlderRuns(t *testing.T) {
+	t.Parallel()
+	fixture := newRunnerFixture(t)
+	runner := New(Options{DB: fixture.coordinator.DB(), Repos: fixture.repos, GitHub: &fakeGitHubGateway{}, Git: &fakeGitGateway{}, AgentExecutor: &fakeAgentExecutor{}, Logger: fixture.logger, Now: fixture.now, LoopConfig: testReviewerLoopConfig(), CustomInstructions: commitStatusTestConfig(t, true)})
+	ctx := context.Background()
+	nowISO := fixture.nowISO()
+	repo := "acme/looper"
+	prNumber := int64(42)
+	loop := storage.LoopRecord{ID: "loop_commit_status_old_run", Seq: 1, ProjectID: "project_1", Type: "reviewer", TargetType: "pull_request", Repo: &repo, PRNumber: &prNumber, Status: "queued", CreatedAt: nowISO, UpdatedAt: nowISO}
+	if err := fixture.repos.Loops.Upsert(ctx, loop); err != nil {
+		t.Fatalf("Loops.Upsert() error = %v", err)
+	}
+	checkpoint := `{"commitStatusSha":"old123"}`
+	if err := fixture.repos.Runs.Upsert(ctx, storage.RunRecord{ID: "run_old", LoopID: loop.ID, Status: "success", CheckpointJSON: &checkpoint, StartedAt: "2020-01-01T00:00:00.000Z", CreatedAt: "2020-01-01T00:00:00.000Z", UpdatedAt: "2020-01-01T00:00:00.000Z"}); err != nil {
+		t.Fatalf("Runs.Upsert() error = %v", err)
+	}
+	queueItem := storage.QueueItemRecord{ID: "queue_new", Repo: &repo, PRNumber: &prNumber, StartedAt: &nowISO}
+	if runID, sha := runner.commitStatusSHAForClaimAttempt(ctx, loop, queueItem); runID != "" || sha != "" {
+		t.Fatalf("commitStatusSHAForClaimAttempt() = (%q, %q), want nothing from a run older than the claim", runID, sha)
+	}
+}

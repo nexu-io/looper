@@ -2159,6 +2159,9 @@ func (r *Runner) finalizeClaimSetupFailure(ctx context.Context, queueItem storag
 		}
 	}
 	r.clearInProgressReactionIfQueueStopped(ctx, project, *loop, queueItem, "", failedQueue)
+	if runID, sha := r.commitStatusSHAForClaimAttempt(ctx, *loop, queueItem); sha != "" {
+		r.reportStoppedCommitStatus(ctx, project, *loop, queueItem, runID, failedQueue, sha, failure.message)
+	}
 	_, err = r.updateLoop(ctx, *loop, func(updated *storage.LoopRecord) {
 		updated.LastRunAt = stringPtr(r.nowISO())
 		// Budget/scope pair holds must keep awaiting_human/paused presentation.
