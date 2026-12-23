@@ -683,7 +683,9 @@ func loopDiagnosticMessage(run *storage.RunRecord, queue *storage.QueueItemRecor
 	if queue != nil && strings.TrimSpace(diagnosticString(queue.LastError)) != "" {
 		return strings.TrimSpace(diagnosticString(queue.LastError)), "queueItem"
 	}
-	if metadata.Loop != nil && metadata.Loop.LastFailure != nil && strings.TrimSpace(*metadata.Loop.LastFailure) != "" {
+	// A success resets consecutiveFailures but leaves lastFailure as history.
+	recovered := metadata.Loop != nil && metadata.Loop.ConsecutiveFailures != nil && *metadata.Loop.ConsecutiveFailures == 0
+	if !recovered && metadata.Loop != nil && metadata.Loop.LastFailure != nil && strings.TrimSpace(*metadata.Loop.LastFailure) != "" {
 		return strings.TrimSpace(*metadata.Loop.LastFailure), "loopMetadata"
 	}
 	if run != nil {

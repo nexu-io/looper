@@ -374,6 +374,27 @@ func TestDiagnoseLoopRunSelectorIgnoresLatestQueueKind(t *testing.T) {
 	}
 }
 
+func TestDiagnoseLoopIgnoresLastFailureAfterRecovery(t *testing.T) {
+	t.Parallel()
+
+	// A successful reviewer run resets consecutiveFailures but keeps lastFailure
+	// as history. It must not be reported as the current diagnosis, including
+	// once a follow-up run has moved lastStatus off "success".
+	for _, lastStatus := range []string{"success", "running"} {
+		raw := `{"loop":{"lastStatus":"` + lastStatus + `","consecutiveFailures":0,"failureCount":1,"lastFailure":"Get \"https://api.github.com/user\": i/o timeout"}}`
+		summary := "Skipped conflicted pull request acme/looper#42"
+		run := &storage.RunRecord{Status: "success", Summary: &summary}
+
+		got := diagnoseLoop(storage.LoopRecord{Status: "completed"}, run, nil, parseLoopDiagnosticMetadata(&raw), true)
+		if got.Source != "run" || got.Message != summary {
+			t.Fatalf("lastStatus %q: diagnosis = %#v, want message from latest run summary", lastStatus, got)
+		}
+		if got.FailureClass == "github_transient" {
+			t.Fatalf("lastStatus %q: FailureClass = %q, want stale failure class dropped", lastStatus, got.FailureClass)
+		}
+	}
+}
+
 func TestDiagnoseLoopRunSelectorIgnoresLoopMetadataLastFailure(t *testing.T) {
 	t.Parallel()
 
