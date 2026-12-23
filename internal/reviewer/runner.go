@@ -634,6 +634,9 @@ type reviewerCheckpoint struct {
 	SkipReason              string                   `json:"skipReason,omitempty"`
 	SkipKind                string                   `json:"skipKind,omitempty"`
 	SkipReviewerLogin       string                   `json:"skipReviewerLogin,omitempty"`
+	// CommitStatusSHA is the head SHA this run marked pending with the
+	// optional reviewer commit status; the run's end reports the result there.
+	CommitStatusSHA string `json:"commitStatusSha,omitempty"`
 }
 
 type checkpointDetail struct {
@@ -2418,6 +2421,11 @@ func (r *Runner) ProcessClaimedItem(ctx context.Context, queueItem storage.Queue
 				return ProcessResult{}, queueErr
 			}
 			r.clearInProgressReactionIfQueueStopped(ctx, *project, *loop, queueItem, run.ID, failedQueue)
+			commitStatusSHA := latest.CommitStatusSHA
+			if commitStatusSHA == "" {
+				commitStatusSHA = checkpoint.CommitStatusSHA
+			}
+			r.reportStoppedCommitStatus(ctx, *project, *loop, queueItem, run.ID, failedQueue, commitStatusSHA, failure.message)
 			terminalFailure := false
 			_, loopErr := r.updateLoop(ctx, *loop, func(updated *storage.LoopRecord) {
 				updated.LastRunAt = stringPtr(r.nowISO())
@@ -2460,6 +2468,7 @@ func (r *Runner) ProcessClaimedItem(ctx context.Context, queueItem storage.Queue
 				}
 				failedQueue.Status = "failed"
 				r.clearInProgressReactionIfQueueStopped(ctx, *project, *loop, queueItem, run.ID, failedQueue)
+				r.reportStoppedCommitStatus(ctx, *project, *loop, queueItem, run.ID, failedQueue, commitStatusSHA, failure.message)
 			}
 			if queueResultIsTerminalForCleanup(failedQueue) {
 				r.cleanupReviewerWorktreeIfTerminal(context.WithoutCancel(ctx), *project, &latest)
@@ -2502,6 +2511,10 @@ func (r *Runner) ProcessClaimedItem(ctx context.Context, queueItem storage.Queue
 func (r *Runner) finalizeSuccessfulReviewerQueue(ctx context.Context, project storage.ProjectRecord, loop storage.LoopRecord, queueItem storage.QueueItemRecord, runID string, checkpoint reviewerCheckpoint, status, summary string) (ProcessResult, error) {
 	if status == "success" || (status == "skipped" && checkpoint.SkipKind != "disposition_partial_batch") {
 		r.clearInProgressReactionForQueueItem(ctx, project, loop, queueItem, runID)
+		if checkpoint.CommitStatusSHA != "" && queueItem.Repo != nil && queueItem.PRNumber != nil {
+			state, description := commitStatusForCompletedRun(checkpoint)
+			r.trySetCommitStatus(ctx, projectRef{ID: project.ID, RepoPath: project.RepoPath}, loop.ID, runID, *queueItem.Repo, *queueItem.PRNumber, checkpoint.CommitStatusSHA, state, description)
+		}
 	}
 	// Capture pending coalesced signal before completing the active item.
 	// Prefer the live row: mid-run may have stashed pending* and/or written
@@ -5255,6 +5268,9 @@ func (r *Runner) runReviewStep(ctx context.Context, input stepInput) (reviewerCh
 
 	useSnap, snapVendor, snapModel := agentRunSnapshotFields(agentVendor, agentModel, useSnapshot)
 	_ = r.tryAddReaction(ctx, input, reviewerInProgressReaction)
+	if checkpoint.Snapshot != nil && r.trySetCommitStatus(ctx, projectRef{ID: input.Project.ID, RepoPath: input.Project.RepoPath}, input.Loop.ID, input.Run.ID, input.Repo, input.PRNumber, checkpoint.Snapshot.HeadSHA, commitStatusPending, "Looper review in progress") {
+		checkpoint.CommitStatusSHA = strings.TrimSpace(checkpoint.Snapshot.HeadSHA)
+	}
 	agentCtx, cancelAgent := reviewerAgentContext(ctx, r.agentTimeout)
 	defer cancelAgent()
 	execution, err := r.agentExecutor.Start(agentCtx, AgentRunInput{
@@ -6296,6 +6312,18 @@ func (r *Runner) clearInProgressReactionIfQueueStopped(ctx context.Context, proj
 		return
 	}
 	r.clearInProgressReactionForQueueItem(ctx, project, loop, queueItem, runID)
+}
+
+// reportStoppedCommitStatus marks the pending commit status as errored when a
+// run stops for good. A requeued run keeps it pending for the retry.
+func (r *Runner) reportStoppedCommitStatus(ctx context.Context, project storage.ProjectRecord, loop storage.LoopRecord, queueItem storage.QueueItemRecord, runID string, failedQueue *storage.QueueItemRecord, sha, message string) {
+	if sha == "" || queueItem.Repo == nil || queueItem.PRNumber == nil {
+		return
+	}
+	if failedQueue != nil && failedQueue.Status == "queued" {
+		return
+	}
+	r.trySetCommitStatus(ctx, projectRef{ID: project.ID, RepoPath: project.RepoPath}, loop.ID, runID, *queueItem.Repo, *queueItem.PRNumber, sha, commitStatusError, commitStatusFailureDescription(message))
 }
 
 func cleanSpecLabelTransitionAllowed(policy config.ReviewerReviewEventsConfig, event ReviewEvent, outcome string) bool {

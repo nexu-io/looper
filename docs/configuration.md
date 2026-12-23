@@ -1056,6 +1056,35 @@ Large-PR grouping is off by default. See [DESIGN-reviewer-related-file-groups.md
 
 Subtasks cannot publish. A subtask failure fails the whole review. Small PRs keep the single-agent path.
 
+### Reviewer commit status
+
+The reviewer can report its state as a commit status on the head SHA it reviews, so a PR shows whether a Looper review is pending, passed, or found problems, and branch protection can require it. It is off by default.
+
+| Path | Purpose | Default |
+| --- | --- | --- |
+| `roles.reviewer.behavior.commitStatus.enabled` | Write a commit status for each review run | `false` |
+| `roles.reviewer.behavior.commitStatus.context` | Status name shown on the PR (at most 255 characters) | `looper/review` |
+
+| Reviewer event | Status on the reviewed head SHA |
+| --- | --- |
+| Review agent starts (when the 👀 reaction is added) | `pending` |
+| Published outcome `clean` or `non_blocking` | `success` |
+| Published outcome `actionable` or `blocking` | `failure` |
+| Run finishes without publishing (for example, a skip after the agent started) | `success`, with the skip reason as the description |
+| Run fails and is not retried | `error` |
+
+A failed run that is requeued keeps the status `pending` until the retry finishes. If the PR head moves during a review, the next run reports on the new head; the old commit keeps its last status but is no longer the PR head.
+
+Looper writes a commit **status** (`POST /repos/{owner}/{repo}/statuses/{sha}`), not a check run: GitHub only lets GitHub Apps create check runs, and Looper authenticates through `gh` with a user token. The token needs permission to write commit statuses (classic PAT `repo:status` or `repo`; fine-grained "Commit statuses: write"). Forgejo projects use the same endpoint. Status writes are best-effort like the review reactions: a failed write is logged and never fails the review.
+
+```toml
+[roles.reviewer.behavior.commitStatus]
+enabled = true
+context = "looper/review"
+```
+
+Projects can override either field under `projects[].roles.reviewer.behavior.commitStatus`.
+
 ### Review-fix budget
 
 Unlimited reviewer ⇄ fixer ping-pong is a cost and quality problem: each side can keep inventing new work. The old `maxIterationsPerPR` / `maxIterationsPerHead` knobs are still accepted but **ignored**. The live caps are separate per role:

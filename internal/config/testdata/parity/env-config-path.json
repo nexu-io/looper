@@ -339,6 +339,10 @@
             "relatedFileGroups": {
               "enabled": false,
               "minChangedFiles": 24
+            },
+            "commitStatus": {
+              "context": "looper/review",
+              "enabled": false
             }
           },
           "discovery": {

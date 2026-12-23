@@ -444,6 +444,14 @@ type ReviewerConfig struct {
 	NativeResume            ReviewerNativeResumeConfig      `json:"nativeResume"`
 	ThreadResolution        ReviewerThreadResolutionConfig  `json:"threadResolution"`
 	RelatedFileGroups       ReviewerRelatedFileGroupsConfig `json:"relatedFileGroups"`
+	CommitStatus            ReviewerCommitStatusConfig      `json:"commitStatus"`
+}
+
+// ReviewerCommitStatusConfig controls the optional commit status the reviewer
+// writes on the reviewed head SHA (pending while reviewing, then the result).
+type ReviewerCommitStatusConfig struct {
+	Enabled bool   `json:"enabled"`
+	Context string `json:"context"`
 }
 
 type ReviewerRelatedFileGroupsConfig struct {
@@ -985,6 +993,12 @@ type PartialReviewerConfig struct {
 	NativeResume            *PartialReviewerNativeResumeConfig      `json:"nativeResume,omitempty"`
 	ThreadResolution        *PartialReviewerThreadResolutionConfig  `json:"threadResolution,omitempty"`
 	RelatedFileGroups       *PartialReviewerRelatedFileGroupsConfig `json:"relatedFileGroups,omitempty"`
+	CommitStatus            *PartialReviewerCommitStatusConfig      `json:"commitStatus,omitempty"`
+}
+
+type PartialReviewerCommitStatusConfig struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Context *string `json:"context,omitempty"`
 }
 
 type PartialReviewerRelatedFileGroupsConfig struct {

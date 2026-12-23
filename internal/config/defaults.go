@@ -6,6 +6,10 @@ import (
 	"runtime"
 )
 
+// DefaultReviewerCommitStatusContext is the status name the reviewer writes
+// when roles.reviewer.behavior.commitStatus.enabled is true.
+const DefaultReviewerCommitStatusContext = "looper/review"
+
 const DefaultServerPort = 17310
 
 const (
@@ -255,6 +259,7 @@ func DefaultConfig(cwd string) (Config, error) {
 					DetectDuplicateFindings: true,
 					NativeResume:            ReviewerNativeResumeConfig{OnHeadChange: false, ReReviewPromptOnHeadChange: false},
 					RelatedFileGroups:       ReviewerRelatedFileGroupsConfig{Enabled: false, MinChangedFiles: 24},
+					CommitStatus:            ReviewerCommitStatusConfig{Enabled: false, Context: DefaultReviewerCommitStatusContext},
 					ThreadResolution: ReviewerThreadResolutionConfig{
 						Enabled:                     false,
 						Mode:                        ReviewerThreadResolutionModeReportOnly,

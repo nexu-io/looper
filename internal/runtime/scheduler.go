@@ -1854,6 +1854,18 @@ func (a reviewerGitHubAdapter) AddPullRequestReaction(ctx context.Context, input
 	return a.gateway.AddPullRequestReaction(ctx, githubinfra.PullRequestReactionInput{Repo: input.Repo, PRNumber: input.PRNumber, Content: input.Content, CWD: input.CWD})
 }
 
+var _ reviewer.CommitStatusWriter = reviewerGitHubAdapter{}
+
+func (a reviewerGitHubAdapter) SetCommitStatus(ctx context.Context, input reviewer.CommitStatusInput) error {
+	if client, ok, err := a.forgejo(ctx, input.Repo, input.CWD); ok || err != nil {
+		if err != nil {
+			return err
+		}
+		return client.CreateCommitStatus(ctx, input.SHA, input.State, input.Context, input.Description, "")
+	}
+	return a.gateway.SetCommitStatus(ctx, githubinfra.CommitStatusInput{Repo: input.Repo, SHA: input.SHA, State: input.State, Context: input.Context, Description: input.Description, CWD: input.CWD})
+}
+
 func (a reviewerGitHubAdapter) RemovePullRequestReaction(ctx context.Context, input reviewer.PullRequestReactionInput) error {
 	if client, ok, err := a.forgejo(ctx, input.Repo, input.CWD); ok || err != nil {
 		if err != nil {

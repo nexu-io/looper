@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -356,5 +357,39 @@ func TestForgejoPullRequestRetainsUnknownMergeability(t *testing.T) {
 		if got != mergeable {
 			t.Fatalf("Mergeable = %v, want original tri-state %v", got, mergeable)
 		}
+	}
+}
+
+func TestForgejoCreateCommitStatus(t *testing.T) {
+	t.Parallel()
+	var got recordedRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got = recordedRequest{Method: r.Method, Path: r.URL.Path, Body: string(body)}
+		writeJSON(t, w, http.StatusCreated, map[string]any{"id": 1, "status": "success", "context": "looper/review"})
+	}))
+	defer server.Close()
+	client, err := NewForgejoClient(RepositoryRef{ProviderID: "fj", Kind: ProviderKindForgejo, BaseURL: server.URL, Repo: "acme/looper"}, "token")
+	if err != nil {
+		t.Fatalf("NewForgejoClient() error = %v", err)
+	}
+	if err := client.CreateCommitStatus(context.Background(), " abc123 ", "success", "looper/review", "Looper review: clean", ""); err != nil {
+		t.Fatalf("CreateCommitStatus() error = %v", err)
+	}
+	if got.Method != http.MethodPost || got.Path != "/api/v1/repos/acme/looper/statuses/abc123" {
+		t.Fatalf("request = %s %s, want POST /api/v1/repos/acme/looper/statuses/abc123", got.Method, got.Path)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal([]byte(got.Body), &payload); err != nil {
+		t.Fatalf("payload %q: %v", got.Body, err)
+	}
+	if payload["state"] != "success" || payload["context"] != "looper/review" || payload["description"] != "Looper review: clean" {
+		t.Fatalf("payload = %#v", payload)
+	}
+	if _, ok := payload["target_url"]; ok {
+		t.Fatalf("payload = %#v, want no empty target_url", payload)
+	}
+	if err := client.CreateCommitStatus(context.Background(), "", "success", "looper/review", "", ""); err == nil {
+		t.Fatal("CreateCommitStatus() error = nil, want missing SHA error")
 	}
 }

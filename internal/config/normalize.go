@@ -1203,6 +1203,14 @@ func mergeReviewerConfig(config *ReviewerConfig, partial PartialReviewerConfig) 
 			config.RelatedFileGroups.MinChangedFiles = *partial.RelatedFileGroups.MinChangedFiles
 		}
 	}
+	if partial.CommitStatus != nil {
+		if partial.CommitStatus.Enabled != nil {
+			config.CommitStatus.Enabled = *partial.CommitStatus.Enabled
+		}
+		if partial.CommitStatus.Context != nil {
+			config.CommitStatus.Context = *partial.CommitStatus.Context
+		}
+	}
 }
 
 func mergeReviewerRetryConfig(config *ReviewerRetryConfig, partial PartialReviewerRetryConfig) {

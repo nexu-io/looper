@@ -463,6 +463,18 @@ type PullRequestReactionInput struct {
 	CWD      string
 }
 
+// CommitStatusInput describes one commit status write (POST
+// /repos/{owner}/{repo}/statuses/{sha}). State is pending|success|failure|error.
+type CommitStatusInput struct {
+	Repo        string
+	SHA         string
+	State       string
+	Context     string
+	Description string
+	TargetURL   string
+	CWD         string
+}
+
 type PullRequestCommentInput struct {
 	Repo     string
 	PRNumber int64
@@ -2639,6 +2651,39 @@ func reviewEventFromState(state string) string {
 func (g *Gateway) AddPullRequestReaction(ctx context.Context, input PullRequestReactionInput) error {
 	_, err := g.runGh(ctx, input.CWD, "", "api", fmt.Sprintf("repos/%s/issues/%d/reactions", input.Repo, input.PRNumber), "--method", "POST", "-H", "Accept: application/vnd.github+json", "-f", "content="+input.Content)
 	return err
+}
+
+// SetCommitStatus writes a commit status. It uses the statuses API rather
+// than check runs because GitHub only lets GitHub Apps create check runs.
+func (g *Gateway) SetCommitStatus(ctx context.Context, input CommitStatusInput) error {
+	sha := strings.TrimSpace(input.SHA)
+	if sha == "" {
+		return fmt.Errorf("commit status requires a head SHA")
+	}
+	hostname, repo := splitRepoHostname(input.Repo)
+	args := []string{"api", fmt.Sprintf("repos/%s/statuses/%s", repo, sha), "--method", "POST", "-H", "Accept: application/vnd.github+json", "-f", "state=" + input.State, "-f", "context=" + input.Context}
+	if input.Description != "" {
+		args = append(args, "-f", "description="+TruncateCommitStatusDescription(input.Description))
+	}
+	if input.TargetURL != "" {
+		args = append(args, "-f", "target_url="+input.TargetURL)
+	}
+	if hostname != "" {
+		args = append(args, "--hostname", hostname)
+	}
+	_, err := g.runGh(ctx, input.CWD, "", args...)
+	return err
+}
+
+// TruncateCommitStatusDescription fits a description into GitHub's 140
+// character limit for commit status descriptions.
+func TruncateCommitStatusDescription(description string) string {
+	description = strings.Join(strings.Fields(description), " ")
+	runes := []rune(description)
+	if len(runes) <= 140 {
+		return description
+	}
+	return string(runes[:139]) + "…"
 }
 
 func (g *Gateway) RemovePullRequestReaction(ctx context.Context, input PullRequestReactionInput) error {

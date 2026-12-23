@@ -93,6 +93,8 @@ var hotEditablePaths = map[string]struct{}{
 	"roles.reviewer.behavior.nativeResume.reReviewPromptOnHeadChange":      {},
 	"roles.reviewer.behavior.relatedFileGroups.enabled":                    {},
 	"roles.reviewer.behavior.relatedFileGroups.minChangedFiles":            {},
+	"roles.reviewer.behavior.commitStatus.enabled":                         {},
+	"roles.reviewer.behavior.commitStatus.context":                         {},
 	"roles.reviewer.behavior.threadResolution.enabled":                     {},
 	"roles.reviewer.behavior.threadResolution.mode":                        {},
 	"roles.reviewer.behavior.threadResolution.scope":                       {},

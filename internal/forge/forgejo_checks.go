@@ -213,3 +213,20 @@ type forgejoActionRun struct {
 	Title      string `json:"title"`
 	HTMLURL    string `json:"html_url"`
 }
+
+// CreateCommitStatus writes a commit status on sha. Forgejo accepts the same
+// pending|success|failure|error states as GitHub.
+func (forgejo *ForgejoClient) CreateCommitStatus(ctx context.Context, sha, state, statusContext, description, targetURL string) error {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return fmt.Errorf("commit status requires a head SHA")
+	}
+	payload := map[string]string{"state": state, "context": statusContext}
+	if description != "" {
+		payload["description"] = description
+	}
+	if targetURL != "" {
+		payload["target_url"] = targetURL
+	}
+	return forgejo.do(ctx, http.MethodPost, forgejo.repoPath("statuses", sha), nil, payload, nil)
+}

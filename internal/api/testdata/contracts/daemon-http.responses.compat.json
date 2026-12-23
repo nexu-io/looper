@@ -460,6 +460,10 @@
                 "relatedFileGroups": {
                   "enabled": false,
                   "minChangedFiles": 24
+                },
+                "commitStatus": {
+                  "enabled": false,
+                  "context": "looper/review"
                 }
               },
               "discovery": {

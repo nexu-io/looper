@@ -3002,3 +3002,39 @@ func TestReviewEngagementSelfBlockingFallbackStillMatchesAuthorAndHead(t *testin
 		})
 	}
 }
+
+func TestGatewaySetCommitStatusPostsStatus(t *testing.T) {
+	t.Parallel()
+	runner := &fakeGHRunner{t: t}
+	runner.respond = func(options shell.Options) (shell.Result, error) {
+		args := strings.Join(options.Args, " ")
+		if args != "api repos/acme/looper/statuses/abc123 --method POST -H Accept: application/vnd.github+json -f state=pending -f context=looper/review -f description=Looper review in progress --hostname github.example.com" {
+			t.Fatalf("unexpected gh args: %q", args)
+		}
+		return shell.Result{Stdout: `{}`}, nil
+	}
+	gateway := New(Options{GHPath: "gh", CWD: t.TempDir(), GHRun: runner.run})
+	if err := gateway.SetCommitStatus(context.Background(), CommitStatusInput{Repo: "github.example.com/acme/looper", SHA: " abc123 ", State: "pending", Context: "looper/review", Description: "Looper review in progress"}); err != nil {
+		t.Fatalf("SetCommitStatus() error = %v", err)
+	}
+}
+
+func TestGatewaySetCommitStatusRequiresSHA(t *testing.T) {
+	t.Parallel()
+	gateway := New(Options{GHPath: "gh", CWD: t.TempDir(), GHRun: (&fakeGHRunner{t: t}).run})
+	if err := gateway.SetCommitStatus(context.Background(), CommitStatusInput{Repo: "acme/looper", State: "pending", Context: "looper/review"}); err == nil {
+		t.Fatal("SetCommitStatus() error = nil, want missing SHA error")
+	}
+}
+
+func TestTruncateCommitStatusDescription(t *testing.T) {
+	t.Parallel()
+	if got := TruncateCommitStatusDescription("  Looper   review\nin progress "); got != "Looper review in progress" {
+		t.Fatalf("TruncateCommitStatusDescription() = %q, want collapsed whitespace", got)
+	}
+	long := strings.Repeat("é", 200)
+	got := TruncateCommitStatusDescription(long)
+	if n := len([]rune(got)); n != 140 || !strings.HasSuffix(got, "…") {
+		t.Fatalf("TruncateCommitStatusDescription() = %d runes %q, want 140 ending in an ellipsis", n, got)
+	}
+}
