@@ -7,7 +7,7 @@
 **An autonomous AI dev team for your GitHub and Forgejo repos — plan, review, fix, and ship PRs, on a loop.**
 
 > [!TIP]
-> Built by **[OpenDesign](https://open-design.ai/studio?utm_source=github&utm_medium=referral&utm_campaign=repo_to_cloud&utm_content=looper_top_en)** — try our browser-based AI design, video & game studio with zero local setup.
+> Built by **[OpenDesign](https://open-design.ai/?utm_source=github&utm_medium=referral&utm_campaign=repo_to_cloud&utm_content=looper_top_en)** — try our browser-based AI design, video & game studio with zero local setup.
 
 > *"LLMs are exceptionally good at looping until they meet specific goals... Don't tell it what to do, give it success criteria and watch it go."*
 > — Andrej Karpathy
