@@ -537,6 +537,9 @@ func (r *commandRuntime) reviewSubmit(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("refresh pull request before review submit: %w", err)
 	}
+	if err := validateReviewSubmitPullRequestOpen(repo, prNumber, detail); err != nil {
+		return err
+	}
 	if err := validateReviewSubmitHeadCommit(cmd.Context(), reviewSubmitGitPath(loaded.Config), cwd, commitID, detail, event, payload.Comments); err != nil {
 		return err
 	}
@@ -1130,10 +1133,26 @@ func (r *commandRuntime) validateLatestReviewerReviewSubmitPublicationWithCommen
 	return r.validateLatestReviewerReviewSubmitPublicationWithOptions(cmd, gh, cfg, repo, prNumber, commitID, expectedBaseSHA, "", event, comments, manual, runID, cwd)
 }
 
+// validateReviewSubmitPullRequestOpen enforces that the target PR is still OPEN
+// before submitting a review for both GitHub and Forgejo.
+func validateReviewSubmitPullRequestOpen(repo string, prNumber int64, detail githubinfra.PullRequestDetail) error {
+	state := strings.TrimSpace(detail.State)
+	if !strings.EqualFold(state, "OPEN") {
+		if state == "" {
+			return fmt.Errorf("refusing to submit review for %s#%d: pull request state is unknown (must be OPEN)", repo, prNumber)
+		}
+		return fmt.Errorf("refusing to submit review for %s#%d: pull request is %s (must be OPEN)", repo, prNumber, state)
+	}
+	return nil
+}
+
 func (r *commandRuntime) validateLatestReviewerReviewSubmitPublicationWithOptions(cmd *cobra.Command, gh reviewSubmitPullRequestViewer, cfg config.Config, repo string, prNumber int64, commitID string, expectedBaseSHA string, expectedBaseRefName string, event string, comments []reviewSubmitComment, manual bool, runID string, cwd string) ([]string, error) {
 	detail, err := gh.ViewPullRequest(cmd.Context(), githubinfra.ViewPullRequestInput{Repo: repo, PRNumber: prNumber, CWD: cwd})
 	if err != nil {
 		return nil, fmt.Errorf("refresh pull request before review publish: %w", err)
+	}
+	if err := validateReviewSubmitPullRequestOpen(repo, prNumber, detail); err != nil {
+		return nil, err
 	}
 	gitPath := reviewSubmitGitPath(cfg)
 	if err := validateReviewSubmitHeadCommit(cmd.Context(), gitPath, cwd, commitID, detail, event, comments); err != nil {
@@ -1154,8 +1173,7 @@ func (r *commandRuntime) validateLatestReviewerReviewSubmitPublicationWithOption
 		}
 	}
 	_, bot := hostingidentity.FromContext(cmd.Context())
-	_, forgejo := gh.(forgejoReviewSubmitGateway)
-	if cfg.Roles.Reviewer.Nono != nil && !bot && !forgejo && runID != "" {
+	if cfg.Roles.Reviewer.Nono != nil && !bot && runID != "" {
 		db, err := storage.OpenSQLiteDB(cmd.Context(), cfg.Storage.DBPath)
 		if err != nil {
 			return nil, err

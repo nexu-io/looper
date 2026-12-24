@@ -26,6 +26,7 @@ import (
 	"github.com/nexu-io/looper/internal/loops"
 	networkclient "github.com/nexu-io/looper/internal/network/client"
 	"github.com/nexu-io/looper/internal/projects"
+	"github.com/nexu-io/looper/internal/reviewer"
 	"github.com/nexu-io/looper/internal/runs"
 	"github.com/nexu-io/looper/internal/storage"
 	"github.com/nexu-io/looper/internal/webhookforward"
@@ -4001,4 +4002,51 @@ func newRuntimeEventID() string {
 		return fmt.Sprintf("runtime_%d", time.Now().UTC().UnixNano())
 	}
 	return "runtime_" + hex.EncodeToString(raw)
+}
+
+// reviewerLoopTerminatedHook bridges durable reviewer loop termination to the
+// existing ADR-0015 ActiveExecutionRegistry stop authority so active agent
+// runs are drained and late spawns are refused immediately when a PR closes.
+func reviewerLoopTerminatedHook(activeExecutions *ActiveExecutionRegistry, logger bootstrap.Logger) func(context.Context, string, string) {
+	if activeExecutions == nil {
+		return nil
+	}
+	return func(_ context.Context, loopID string, reason string) {
+		if strings.TrimSpace(loopID) == "" {
+			return
+		}
+		// Keep the returned release uninvoked (sticky stop gate, matching
+		// haltLoop): the loop is durably terminated and only intentional
+		// reactivation calls ClearLoopStop.
+		if _, err := activeExecutions.BeginLoopStop(loopID, reason); err != nil && logger != nil {
+			logger.Warn("reviewer terminated loop drain failed", map[string]any{
+				"loopId": loopID,
+				"reason": reason,
+				"error":  err.Error(),
+			})
+		}
+	}
+}
+
+// GetPullRequestHeadState fetches lightweight head SHA and PR state for the
+// reviewer head-change monitor without invoking full review/comment/check reads.
+func (a reviewerGitHubAdapter) GetPullRequestHeadState(ctx context.Context, input reviewer.ViewPullRequestInput) (reviewer.PullRequestHeadState, error) {
+	if client, ok, err := a.forgejo(ctx, input.Repo, input.CWD); ok || err != nil {
+		if err != nil {
+			return reviewer.PullRequestHeadState{}, err
+		}
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
+		if err != nil {
+			return reviewer.PullRequestHeadState{}, err
+		}
+		return reviewer.PullRequestHeadState{HeadSHA: pr.Head.SHA, State: pr.State}, nil
+	}
+	if a.gateway == nil {
+		return reviewer.PullRequestHeadState{}, fmt.Errorf("github gateway is not configured")
+	}
+	detail, err := a.gateway.ViewPullRequestMergeWatch(ctx, githubinfra.ViewPullRequestInput{Repo: input.Repo, PRNumber: input.PRNumber, CWD: input.CWD})
+	if err != nil {
+		return reviewer.PullRequestHeadState{}, err
+	}
+	return reviewer.PullRequestHeadState{HeadSHA: detail.HeadSHA, State: detail.State}, nil
 }

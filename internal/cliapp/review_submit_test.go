@@ -1287,7 +1287,7 @@ func TestValidateLatestReviewerReviewSubmitPublicationRejectsHeadAndBaseDrift(t 
 	base := strings.Repeat("b", 40)
 	head := strings.Repeat("c", 40)
 	gh := &reviewSubmitFakePRViewer{detail: githubinfra.PullRequestDetail{
-		Number: 42, HeadSHA: strings.Repeat("d", 40), BaseSHA: base, Labels: nil,
+		Number: 42, State: "OPEN", HeadSHA: strings.Repeat("d", 40), BaseSHA: base, Labels: nil,
 	}}
 
 	_, err := runtime.validateLatestReviewerReviewSubmitPublication(cmd, gh, config.Config{}, "acme/looper", 42, head, base, false, "", "/repo")
@@ -1296,7 +1296,7 @@ func TestValidateLatestReviewerReviewSubmitPublicationRejectsHeadAndBaseDrift(t 
 	}
 
 	gh = &reviewSubmitFakePRViewer{detail: githubinfra.PullRequestDetail{
-		Number: 42, HeadSHA: head, BaseSHA: strings.Repeat("e", 40), Labels: nil,
+		Number: 42, State: "OPEN", HeadSHA: head, BaseSHA: strings.Repeat("e", 40), Labels: nil,
 	}}
 	_, err = runtime.validateLatestReviewerReviewSubmitPublication(cmd, gh, config.Config{}, "acme/looper", 42, head, base, false, "", "/repo")
 	if err == nil || !strings.Contains(err.Error(), "expected base commit") {
@@ -1304,7 +1304,7 @@ func TestValidateLatestReviewerReviewSubmitPublicationRejectsHeadAndBaseDrift(t 
 	}
 
 	gh = &reviewSubmitFakePRViewer{detail: githubinfra.PullRequestDetail{
-		Number: 42, HeadSHA: head, BaseSHA: base, Labels: []string{"ready-for-review"},
+		Number: 42, State: "OPEN", HeadSHA: head, BaseSHA: base, Labels: []string{"ready-for-review"},
 	}}
 	labels, err := runtime.validateLatestReviewerReviewSubmitPublication(cmd, gh, config.Config{}, "acme/looper", 42, head, base, false, "", "/repo")
 	if err != nil {

@@ -4177,6 +4177,8 @@ func TestDiscoverPullRequestsRequeuesConflictedSkipWhenConflictClears(t *testing
 	}
 
 	github.hasConflicts = false
+	github.listBaseSHA = "base456"
+	github.viewBaseSHA = "base456"
 	second, err := runner.DiscoverPullRequests(context.Background(), DiscoveryInput{ProjectID: "project_1", Repo: repo})
 	if err != nil {
 		t.Fatalf("second DiscoverPullRequests() error = %v", err)
@@ -5475,8 +5477,11 @@ func TestProcessClaimedItemMarksStaleWhenPullRequestStateDriftsBeforePublish(t *
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fixture := newRunnerFixture(t)
-			github := &fakeGitHubGateway{viewStateAfterFirstView: tc.observed, reviewRequests: []string{"octocat"}}
-			agent := &fakeAgentExecutor{results: []AgentResult{{Status: "completed", Summary: "Found actionable issue", Stdout: `__LOOPER_RESULT__={"summary":"Found actionable issue"}`, ParseStatus: "parsed"}}}
+			github := &fakeGitHubGateway{reviewRequests: []string{"octocat"}}
+			agent := &fakeAgentExecutor{
+				results: []AgentResult{{Status: "completed", Summary: "Found actionable issue", Stdout: `__LOOPER_RESULT__={"summary":"Found actionable issue"}`, ParseStatus: "parsed"}},
+				onStart: func(AgentRunInput) { github.viewState = tc.observed },
+			}
 			runner := New(Options{DB: fixture.coordinator.DB(), Repos: fixture.repos, GitHub: github, Git: &fakeGitGateway{}, AgentExecutor: agent, Logger: fixture.logger, Now: fixture.now, LoopConfig: config.ReviewerLoopConfig{EnabledByDefault: true, QuietPeriodSeconds: 120, MaxIterationsPerPR: 20, MaxIterationsPerHead: 2, MaxWallClockSeconds: 14400, MaxConsecutiveFailures: 3, MaxAgentExecutionsPerPR: 25}})
 
 			if _, err := runner.DiscoverPullRequests(context.Background(), DiscoveryInput{ProjectID: "project_1", Repo: "acme/looper"}); err != nil {
@@ -14007,6 +14012,7 @@ type fakeGitHubGateway struct {
 	issueCommentErr                 error
 	issueCommentResult              IssueCommentResult
 	listIssueCommentsErr            error
+	listIssueCommentsCalls          int
 	updateIssueCommentErr           error
 	reviewThreads                   []ReviewThread
 	listReviewThreadsCalls          int
@@ -14014,7 +14020,10 @@ type fakeGitHubGateway struct {
 	listReviewThreadsErrAfter       int // fail on call N (1-based); 0 = always if err set
 	viewHeadSHA                     string
 	viewBaseSHA                     string
+	listBaseSHA                     string
 	viewBaseRef                     string
+	onView                          func(int)
+	reviewMarkerErrs                []error
 	headSHACalls                    int
 	issueCommentCalls               []IssueCommentInput
 	updateIssueCommentCalls         []UpdateIssueCommentInput
@@ -14057,7 +14066,7 @@ func (g *fakeGitHubGateway) ListOpenPullRequests(_ context.Context, input ListOp
 			users = append(users, networkpolicy.GitHubUser{Login: login})
 		}
 	}
-	return []PullRequestSummary{{Number: 42, Title: "Review me", State: "OPEN", ReviewDecision: g.reviewDecision, Labels: append([]string(nil), g.labels...), HeadSHA: headSHA, BaseSHA: "base123", HasConflicts: g.hasConflicts, Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users, Reviews: cloneCommentMaps(g.reviews)}, {Number: 99, Title: "Draft", State: "OPEN", IsDraft: true, HeadSHA: "draft123", BaseSHA: "base123", Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users}}, nil
+	return []PullRequestSummary{{Number: 42, Title: "Review me", State: "OPEN", ReviewDecision: g.reviewDecision, Labels: append([]string(nil), g.labels...), HeadSHA: headSHA, BaseSHA: firstNonEmpty(g.listBaseSHA, "base123"), HasConflicts: g.hasConflicts, Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users, Reviews: cloneCommentMaps(g.reviews)}, {Number: 99, Title: "Draft", State: "OPEN", IsDraft: true, HeadSHA: "draft123", BaseSHA: "base123", Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users}}, nil
 }
 
 func (g *fakeGitHubGateway) ListReviewRequestedPullRequests(_ context.Context, input ListReviewRequestedPullRequestsInput) ([]PullRequestSummary, error) {
@@ -14081,7 +14090,7 @@ func (g *fakeGitHubGateway) ListReviewRequestedPullRequests(_ context.Context, i
 			users = append(users, networkpolicy.GitHubUser{Login: login})
 		}
 	}
-	return []PullRequestSummary{{Number: 42, Title: "Review me", State: "OPEN", ReviewDecision: g.reviewDecision, Labels: append([]string(nil), g.labels...), HeadSHA: headSHA, BaseSHA: "base123", HasConflicts: g.hasConflicts, Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users, Reviews: cloneCommentMaps(g.reviews)}, {Number: 99, Title: "Draft", State: "OPEN", IsDraft: true, HeadSHA: "draft123", BaseSHA: "base123", Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users}}, nil
+	return []PullRequestSummary{{Number: 42, Title: "Review me", State: "OPEN", ReviewDecision: g.reviewDecision, Labels: append([]string(nil), g.labels...), HeadSHA: headSHA, BaseSHA: firstNonEmpty(g.listBaseSHA, "base123"), HasConflicts: g.hasConflicts, Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users, Reviews: cloneCommentMaps(g.reviews)}, {Number: 99, Title: "Draft", State: "OPEN", IsDraft: true, HeadSHA: "draft123", BaseSHA: "base123", Author: author, ReviewRequests: reviewRequests, ReviewRequestUsers: users}}, nil
 }
 
 func (g *fakeGitHubGateway) GetCurrentUserLogin(context.Context, string) (string, error) {
@@ -14097,6 +14106,9 @@ func (g *fakeGitHubGateway) GetCurrentUserLogin(context.Context, string) (string
 
 func (g *fakeGitHubGateway) ViewPullRequest(context.Context, ViewPullRequestInput) (PullRequestDetail, error) {
 	g.viewCalls++
+	if g.onView != nil {
+		g.onView(g.viewCalls)
+	}
 	if len(g.viewErrs) > 0 {
 		err := g.viewErrs[0]
 		g.viewErrs = g.viewErrs[1:]
@@ -14251,6 +14263,13 @@ func (g *fakeGitHubGateway) FindReviewMarker(_ context.Context, input VerifyRevi
 	if g.closeAfterReviewMarker {
 		g.closeOnNextView = true
 	}
+	if len(g.reviewMarkerErrs) > 0 {
+		err := g.reviewMarkerErrs[0]
+		g.reviewMarkerErrs = g.reviewMarkerErrs[1:]
+		if err != nil {
+			return ReviewMarkerResult{}, err
+		}
+	}
 	if g.reviewMarkerErr != nil {
 		return ReviewMarkerResult{}, g.reviewMarkerErr
 	}
@@ -14317,6 +14336,7 @@ func (g *fakeGitHubGateway) CreateIssueComment(_ context.Context, input IssueCom
 }
 
 func (g *fakeGitHubGateway) ListIssueComments(_ context.Context, input ViewPullRequestInput) ([]IssueComment, error) {
+	g.listIssueCommentsCalls++
 	if g.listIssueCommentsErr != nil {
 		return nil, g.listIssueCommentsErr
 	}

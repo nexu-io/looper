@@ -3826,6 +3826,7 @@ func buildDefaultSchedulerHandlersWithPollCache(cfg config.Config, configPath st
 			RetryMaxAttempts:        int64(cfg.Scheduler.RetryMaxAttempts),
 			RetryPolicy:             cfg.Roles.Reviewer.Behavior.Retry,
 			OnQueueItemEnqueued:     requestWake,
+			OnLoopTerminated:        reviewerLoopTerminatedHook(activeExecutions, logger),
 			NotifyHumanAttention:    notifyHumanAttention,
 			FollowUpSweeps:          followUpSweeps,
 			OnAgentExecutionStarted: func(ctx context.Context, input reviewer.AgentExecutionStartedInput) error {
