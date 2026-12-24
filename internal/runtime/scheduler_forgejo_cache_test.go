@@ -3,15 +3,19 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nexu-io/looper/internal/config"
 	"github.com/nexu-io/looper/internal/fixer"
+	"github.com/nexu-io/looper/internal/forge"
 	"github.com/nexu-io/looper/internal/hostingidentity"
 	"github.com/nexu-io/looper/internal/reviewer"
 )
@@ -294,22 +298,55 @@ func TestForgejoPollCacheSkipsUnchangedAndReactsToUpdatesAndTTLs(t *testing.T) {
 	if counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"] != 1 {
 		t.Fatalf("tick 4 commits/sha-2/status = %d, want 1", counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"])
 	}
+	beforeTTLReviews := counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"]
 	beforeTTLComments := counts["GET /api/v1/repos/acme/looper/issues/42/comments"]
 	beforeTTLStatuses := counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"]
 	mu.Unlock()
 
-	// Tick 5 (+6m): safety-net TTL expires even though updated_at/head.sha are unchanged.
+	// Tick 5 (+6m): still cached across a 5-10m fallback poll interval for all sub-resources.
 	mu.Lock()
 	now = now.Add(6 * time.Minute)
+	mu.Unlock()
+	_, _ = runTick()
+	mu.Lock()
+	if counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"] != beforeTTLReviews ||
+		counts["GET /api/v1/repos/acme/looper/issues/42/comments"] != beforeTTLComments ||
+		counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"] != beforeTTLStatuses {
+		t.Fatalf("tick 5 (+6m) should reuse cached sub-resources across 5m+ fallback ticks: %#v", counts)
+	}
+	mu.Unlock()
+
+	// Tick 6 (+11m total after Tick 4): 10m safety-net TTL expires for mutable
+	// non-empty comments, inline review comments, and terminal commit checks,
+	// while review summaries (15m TTL) stay cached until their 15m safety net.
+	mu.Lock()
+	now = now.Add(5 * time.Minute)
 	commentBody = "edited without bumping updated_at"
 	mu.Unlock()
 	_, _ = runTick()
 	mu.Lock()
 	if counts["GET /api/v1/repos/acme/looper/issues/42/comments"] <= beforeTTLComments {
-		t.Fatalf("tick 5 did not refresh comments after safety-net TTL")
+		t.Fatalf("tick 6 (+11m) did not refresh non-empty comments after 10m safety-net TTL")
 	}
 	if counts["GET /api/v1/repos/acme/looper/commits/sha-2/status"] <= beforeTTLStatuses {
-		t.Fatalf("tick 5 did not refresh statuses after safety-net TTL")
+		t.Fatalf("tick 6 (+11m) did not refresh terminal statuses after 10m safety-net TTL")
+	}
+	// ListReviewRequestedPullRequests still reused cached reviewSummaries (15m TTL);
+	// only ListNativeReviewComments refreshed after its 10m TTL.
+	afterTick6Reviews := counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"]
+	if afterTick6Reviews != beforeTTLReviews+1 {
+		t.Fatalf("tick 6 (+11m) reviews count = %d, want %d (summaries cached at 15m TTL, only native review comments refreshed at 10m TTL)", afterTick6Reviews, beforeTTLReviews+1)
+	}
+	mu.Unlock()
+
+	// Tick 7 (+16m total after Tick 4): 15m summary safety-net TTL expires too.
+	mu.Lock()
+	now = now.Add(5 * time.Minute)
+	mu.Unlock()
+	_, _ = runTick()
+	mu.Lock()
+	if counts["GET /api/v1/repos/acme/looper/pulls/42/reviews"] <= afterTick6Reviews {
+		t.Fatalf("tick 7 (+16m) did not refresh review summaries after 15m safety-net TTL")
 	}
 	mu.Unlock()
 }
@@ -466,4 +503,224 @@ func TestForgejoPollCacheGuardrailsPendingCISameSecondWriteInvalidationAndIdenti
 		t.Fatalf("session-bound discovery reused legacy cache entry")
 	}
 	mu.Unlock()
+}
+
+func TestForgejoPollCacheBoundedEvictionPreservesHotEntriesAndPrunesExpired(t *testing.T) {
+	t.Run("default cap is 2048 and bounded eviction never wipes hot entries", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		poll := newForgejoPollCache(func() time.Time { return baseTime })
+		if poll.cap() != 2048 {
+			t.Fatalf("default cap = %d, want 2048", poll.cap())
+		}
+
+		// Fill to the real 2048 cap, making entries 1..16 hot (most recently used).
+		for i := 1; i <= 2048; i++ {
+			key := forgejoPRCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", number: int64(i)}
+			used := baseTime.Add(time.Duration(i) * time.Millisecond)
+			if i <= 16 {
+				used = baseTime.Add(10 * time.Second).Add(time.Duration(i) * time.Millisecond)
+			}
+			poll.reviewSummaries[key] = forgejoCachedReviewEntry{
+				fingerprint: "fp",
+				expiresAt:   baseTime.Add(15 * time.Minute),
+				lastUsedAt:  used,
+			}
+		}
+
+		incoming := forgejoPRCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", number: 2049}
+		pruneForgejoPollCacheMap(
+			poll.reviewSummaries,
+			incoming,
+			baseTime.Add(20*time.Second),
+			poll.cap(),
+			func(v forgejoCachedReviewEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedReviewEntry) time.Time { return v.lastUsedAt },
+		)
+		poll.reviewSummaries[incoming] = forgejoCachedReviewEntry{
+			fingerprint: "fp",
+			expiresAt:   baseTime.Add(15 * time.Minute),
+			lastUsedAt:  baseTime.Add(20 * time.Second),
+		}
+
+		// Must evict a bounded batch (2048/8 = 256 -> 1792 + 1 incoming = 1793), NOT wipe to 1!
+		if got := len(poll.reviewSummaries); got != 2048-(2048/8)+1 {
+			t.Fatalf("len after bounded eviction = %d, want %d", got, 2048-(2048/8)+1)
+		}
+		for i := 1; i <= 16; i++ {
+			key := forgejoPRCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", number: int64(i)}
+			if _, ok := poll.reviewSummaries[key]; !ok {
+				t.Fatalf("hot entry #%d was evicted", i)
+			}
+		}
+		// Coldest entries (17..272) should have been evicted.
+		for i := 17; i < 17+256; i++ {
+			key := forgejoPRCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", number: int64(i)}
+			if _, ok := poll.reviewSummaries[key]; ok {
+				t.Fatalf("cold entry #%d was not evicted", i)
+			}
+		}
+	})
+
+	t.Run("expired entries pruned before live entries and overwrites do not evict", func(t *testing.T) {
+		baseTime := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		checks := make(map[forgejoCheckCacheKey]forgejoCachedChecksEntry, 8)
+		for i := 1; i <= 8; i++ {
+			key := forgejoCheckCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", headSHA: fmt.Sprintf("sha-%d", i)}
+			exp := baseTime.Add(10 * time.Minute)
+			if i <= 3 {
+				exp = baseTime.Add(-1 * time.Second) // expired
+			}
+			checks[key] = forgejoCachedChecksEntry{
+				items:      []forge.CommitCheck{{Name: "ci", State: "SUCCESS"}},
+				expiresAt:  exp,
+				lastUsedAt: baseTime.Add(time.Duration(i) * time.Second),
+			}
+		}
+		// Overwrite an existing key at full cap -> zero evictions.
+		existingKey := forgejoCheckCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", headSHA: "sha-4"}
+		pruneForgejoPollCacheMap(
+			checks,
+			existingKey,
+			baseTime,
+			8,
+			func(v forgejoCachedChecksEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedChecksEntry) time.Time { return v.lastUsedAt },
+		)
+		if len(checks) != 8 {
+			t.Fatalf("overwrite triggered eviction: len = %d, want 8", len(checks))
+		}
+
+		// New key at full cap -> prunes only the 3 expired entries, preserves all 5 live entries.
+		incoming := forgejoCheckCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", headSHA: "sha-9"}
+		pruneForgejoPollCacheMap(
+			checks,
+			incoming,
+			baseTime,
+			8,
+			func(v forgejoCachedChecksEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedChecksEntry) time.Time { return v.lastUsedAt },
+		)
+		checks[incoming] = forgejoCachedChecksEntry{expiresAt: baseTime.Add(10 * time.Minute), lastUsedAt: baseTime}
+		if len(checks) != 6 {
+			t.Fatalf("len after expired prune = %d, want 6", len(checks))
+		}
+		for i := 4; i <= 8; i++ {
+			key := forgejoCheckCacheKey{identity: "legacy", baseURL: "https://forge.test", repo: "acme/looper", headSHA: fmt.Sprintf("sha-%d", i)}
+			if _, ok := checks[key]; !ok {
+				t.Fatalf("live entry sha-%d was unexpectedly evicted", i)
+			}
+		}
+	})
+
+	t.Run("end-to-end adapter eviction preserves hot PR and invalidates on UpdatedAt change", func(t *testing.T) {
+		t.Setenv("FORGEJO_EVICT_TOKEN", "evict-secret")
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+		prUpdatedAt := map[int64]string{}
+		for i := int64(1); i <= 10; i++ {
+			prUpdatedAt[i] = now.Add(-1 * time.Hour).Format(time.RFC3339)
+		}
+		reviewFetches := map[int64]int{}
+		activePRs := []int64{1, 2, 3, 4, 5, 6, 7, 8}
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			curActive := append([]int64(nil), activePRs...)
+			mu.Unlock()
+			switch {
+			case r.URL.Path == "/swagger.v1.json":
+				_, _ = w.Write([]byte(`{"paths":{"/repos/{owner}/{repo}/pulls/{index}/reviews":{"get":{}},"/repos/{owner}/{repo}/pulls/{index}/requested_reviewers":{"post":{}}}}`))
+			case r.URL.Path == "/api/v1/repos/acme/looper/pulls":
+				pulls := make([]map[string]any, 0, len(curActive))
+				mu.Lock()
+				for _, num := range curActive {
+					pulls = append(pulls, map[string]any{
+						"number": num, "title": fmt.Sprintf("PR %d", num), "state": "open", "updated_at": prUpdatedAt[num],
+						"user":                map[string]any{"id": 1, "login": "alice"},
+						"head":                map[string]any{"ref": "feat", "sha": fmt.Sprintf("sha-%d", num)},
+						"base":                map[string]any{"ref": "main", "sha": "base-1"},
+						"requested_reviewers": []map[string]any{{"id": 7, "login": "bot"}},
+						"mergeable":           true,
+					})
+				}
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(pulls)
+			case strings.HasPrefix(r.URL.Path, "/api/v1/repos/acme/looper/pulls/") && strings.HasSuffix(r.URL.Path, "/reviews"):
+				trimmed := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/acme/looper/pulls/")
+				numStr := strings.TrimSuffix(trimmed, "/reviews")
+				num, err := strconv.ParseInt(numStr, 10, 64)
+				if err != nil {
+					t.Fatalf("parse pr number from %s: %v", r.URL.Path, err)
+				}
+				mu.Lock()
+				reviewFetches[num]++
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": num * 10, "state": "COMMENT", "body": "ok", "commit_id": fmt.Sprintf("sha-%d", num), "comments_count": 0, "user": map[string]any{"login": "bot"}},
+				})
+			default:
+				t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+			}
+		}))
+		defer server.Close()
+
+		repoPath := filepath.Join(t.TempDir(), "repo")
+		cfg := config.Config{
+			Providers: []config.ProviderConfig{{ID: "fj", Kind: config.ProviderKindForgejo, BaseURL: server.URL, TokenEnv: stringPtr("FORGEJO_EVICT_TOKEN")}},
+			Projects:  []config.ProjectRefConfig{{ID: "proj", Provider: "fj", Repo: "acme/looper", RepoPath: repoPath}},
+		}
+		getNow := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		pollCache := newForgejoPollCache(getNow)
+		pollCache.maxEntries = 8
+		revAdapter := reviewerGitHubAdapter{config: &cfg, forgejoPollCache: pollCache}
+
+		runList := func() {
+			ctx := withForgejoTickSnapshot(context.Background(), newForgejoTickSnapshot(pollCache, getNow))
+			if _, err := revAdapter.ListReviewRequestedPullRequests(ctx, reviewer.ListReviewRequestedPullRequestsInput{Repo: "acme/looper", CWD: repoPath, Reviewer: "bot", Limit: 30}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Tick 1: fills all 8 slots (PRs 1..8).
+		runList()
+
+		// Tick 2 (+1m): touch ONLY PR #1 so its lastUsedAt is newer than PRs 2..8.
+		mu.Lock()
+		now = now.Add(1 * time.Minute)
+		activePRs = []int64{1}
+		mu.Unlock()
+		runList()
+
+		// Tick 3 (+2m): insert PR #9 at capacity 8 -> evicts 1 coldest PR from {2..8}, preserves hot PR #1.
+		mu.Lock()
+		now = now.Add(1 * time.Minute)
+		activePRs = []int64{9}
+		mu.Unlock()
+		runList()
+
+		// Tick 4 (+3m): re-poll hot PR #1 -> MUST be a cache hit (still 1 total review fetch for PR #1).
+		mu.Lock()
+		now = now.Add(1 * time.Minute)
+		activePRs = []int64{1}
+		mu.Unlock()
+		runList()
+		mu.Lock()
+		if reviewFetches[1] != 1 {
+			t.Fatalf("hot PR #1 review fetches = %d, want 1 (eviction must not wipe hot entry)", reviewFetches[1])
+		}
+		// Tick 5 (+4m): bump PR #1 UpdatedAt -> MUST immediately invalidate and refetch!
+		now = now.Add(1 * time.Minute)
+		prUpdatedAt[1] = now.Add(-10 * time.Second).Format(time.RFC3339)
+		mu.Unlock()
+		runList()
+		mu.Lock()
+		if reviewFetches[1] != 2 {
+			t.Fatalf("PR #1 review fetches after UpdatedAt change = %d, want 2 (must never serve stale data)", reviewFetches[1])
+		}
+		mu.Unlock()
+	})
 }

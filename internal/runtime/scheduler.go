@@ -1351,6 +1351,49 @@ func (a reviewerGitHubAdapter) ViewPullRequest(ctx context.Context, input review
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
+		detail := reviewer.PullRequestDetail{
+			Number:             pr.Number,
+			URL:                pr.HTMLURL,
+			Title:              pr.Title,
+			Body:               pr.Body,
+			State:              pr.State,
+			IsDraft:            pr.IsDraft,
+			Labels:             forgeLabelNames(pr.Labels),
+			HeadSHA:            pr.Head.SHA,
+			BaseSHA:            pr.Base.SHA,
+			HeadRefName:        pr.Head.Name,
+			BaseRefName:        pr.Base.Name,
+			Author:             pr.User.Login,
+			ReviewRequests:     forgeIdentityLogins(pr.Reviewers),
+			ReviewRequestUsers: forgeNetworkPolicyUsers(pr.Reviewers),
+		}
+		if !strings.EqualFold(pr.State, "open") {
+			// Closed/merged PRs terminate immediately in discovery and filter;
+			// skip issue comments, O(R) review/inline fetches, commit checks,
+			// and git merge-tree checks. Keep Reviews non-nil so engagement
+			// backfill does not re-trigger ViewPullRequest via LoadPullRequestReviews.
+			detail.Reviews = []map[string]any{}
+			return detail, nil
+		}
+		conflicted, err := forgejoPullRequestHasConflicts(ctx, a.config, input.Repo, input.CWD, pr)
+		if err != nil {
+			return reviewer.PullRequestDetail{}, err
+		}
+		detail.HasConflicts = conflicted
+		if conflicted {
+			// Conflicted PRs skip in filter before inspecting reviews or CI
+			// checks, avoiding O(R) sequential /reviews/{id}/comments fetches
+			// and commit check lookups. Still fetch issue comments (single
+			// cached endpoint) so notifyConflictedPullRequest preserves remote
+			// conflict-notice marker deduplication across DB resets/pruning.
+			comments, err := forgejoListIssueComments(ctx, client, pr)
+			if err != nil {
+				return reviewer.PullRequestDetail{}, err
+			}
+			detail.IssueComments = forgeCommentsToObjects(comments)
+			detail.Reviews = []map[string]any{}
+			return detail, nil
+		}
 		comments, err := forgejoListIssueComments(ctx, client, pr)
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
@@ -1363,11 +1406,14 @@ func (a reviewerGitHubAdapter) ViewPullRequest(ctx context.Context, input review
 		if err != nil {
 			return reviewer.PullRequestDetail{}, err
 		}
-		conflicted, err := forgejoPullRequestHasConflicts(ctx, a.config, input.Repo, input.CWD, pr)
-		if err != nil {
-			return reviewer.PullRequestDetail{}, err
-		}
-		return reviewer.PullRequestDetail{Number: pr.Number, URL: pr.HTMLURL, Title: pr.Title, Body: pr.Body, State: pr.State, IsDraft: pr.IsDraft, ReviewDecision: decision, Labels: forgeLabelNames(pr.Labels), HeadSHA: pr.Head.SHA, BaseSHA: pr.Base.SHA, HeadRefName: pr.Head.Name, BaseRefName: pr.Base.Name, Author: pr.User.Login, ReviewRequests: requests, ReviewRequestUsers: requestUsers, HasConflicts: conflicted, ChecksSummary: summarizeCheckStates(forgeChecksToObjects(checks)), Comments: forgeReviewContextComments(reviews), IssueComments: forgeCommentsToObjects(comments), Reviews: reviews}, nil
+		detail.ReviewDecision = decision
+		detail.ReviewRequests = requests
+		detail.ReviewRequestUsers = requestUsers
+		detail.ChecksSummary = summarizeCheckStates(forgeChecksToObjects(checks))
+		detail.Comments = forgeReviewContextComments(reviews)
+		detail.IssueComments = forgeCommentsToObjects(comments)
+		detail.Reviews = reviews
+		return detail, nil
 	}
 	if a.gateway == nil {
 		return reviewer.PullRequestDetail{}, fmt.Errorf("github gateway is not configured")
@@ -1384,8 +1430,24 @@ func (a reviewerGitHubAdapter) ViewPullRequest(ctx context.Context, input review
 
 // LoadPullRequestReviews implements reviewer engagement recovery. It always uses
 // the reviewer profile so DiscoverySnapshot's fixer-profile cache cannot strip
-// the submitted reviews needed to restore lastPublishedHeadSha.
+// the submitted reviews needed to restore lastPublishedHeadSha, and on Forgejo
+// reads review summaries directly so closed/conflicted PR fast-paths do not
+// hide submitted reviews or incur N+1 inline comment or CI check fetches.
 func (a reviewerGitHubAdapter) LoadPullRequestReviews(ctx context.Context, input reviewer.ViewPullRequestInput) ([]map[string]any, error) {
+	if client, ok, err := a.forgejo(ctx, input.Repo, input.CWD); ok || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		pr, err := forgejoViewPullRequest(ctx, client, input.PRNumber)
+		if err != nil {
+			return nil, err
+		}
+		_, _, reviews, _, err := forgeReviewContext(ctx, client, pr, forgejoSummaryCommentMode(a.config, input.Repo, input.CWD), false)
+		if err != nil {
+			return nil, err
+		}
+		return reviews, nil
+	}
 	detail, err := a.ViewPullRequest(ctx, input)
 	if err != nil {
 		return nil, err

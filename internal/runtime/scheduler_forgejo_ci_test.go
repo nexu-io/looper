@@ -114,11 +114,11 @@ func testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T
 	ctx := context.Background()
 	reviewerAdapter := reviewerGitHubAdapter{config: &cfg}
 	review, err := reviewerAdapter.ViewPullRequest(ctx, reviewer.ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42, CWD: cwd})
-	if err != nil || !review.HasConflicts || !strings.Contains(review.ChecksSummary, "FAILURE") || review.URL != pr["html_url"] || review.ReviewDecision != "CHANGES_REQUESTED" || len(review.Comments) != 1 {
-		t.Fatalf("review detail = %#v, %v", review, err)
+	if err != nil || !review.HasConflicts || review.URL != pr["html_url"] || review.HeadSHA != headSHA || review.BaseSHA != baseSHA || inlineReads != 0 {
+		t.Fatalf("conflicted review detail = %#v, %v; inlineReads = %d, want conflict fast-path without inline review reads", review, err, inlineReads)
 	}
 	prs, err := reviewerAdapter.ListOpenPullRequests(ctx, reviewer.ListOpenPullRequestsInput{Repo: "acme/looper", CWD: cwd})
-	if err != nil || len(prs) != 1 || prs[0].HasConflicts || inlineReads != 1 {
+	if err != nil || len(prs) != 1 || prs[0].HasConflicts || inlineReads != 0 {
 		t.Fatalf("discovery = %#v, %v; inline reads = %d, want listed PR without list-time conflict check", prs, err, inlineReads)
 	}
 	fixerAdapter := fixerGitHubAdapter{config: &cfg}
@@ -131,7 +131,7 @@ func testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T
 		t.Fatalf("native comments = %#v, %v", comments, err)
 	}
 	reviews, err := fixerAdapter.ListPullRequestReviews(ctx, fixer.ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42, CWD: cwd})
-	if err != nil || len(reviews) != 3 || reviews[2].State != "DISMISSED" || inlineReads != 2 {
+	if err != nil || len(reviews) != 3 || reviews[2].State != "DISMISSED" || inlineReads != 1 {
 		t.Fatalf("reviews = %#v, %v; inline reads = %d", reviews, err, inlineReads)
 	}
 	if err := fixerAdapter.AddPullRequestReviewers(ctx, fixer.PullRequestReviewersInput{Repo: "acme/looper", PRNumber: 42, Reviewers: []string{"reviewer"}, CWD: cwd}); err != nil || !requested {
@@ -141,11 +141,12 @@ func testForgejoAdaptersExposeConflictsChecksAndNativeReviewHandoff(t *testing.T
 		t.Fatalf("dismiss = %v, dismissed = %v", err, dismissed)
 	}
 	// The same remote false can mean CHECKING, ERROR or WIP. When the exact
-	// commits merge cleanly neither runner should advertise a conflict.
+	// commits merge cleanly neither runner should advertise a conflict, and the
+	// reviewer adapter loads checks, review decision, and inline comments.
 	pr["head"] = map[string]any{"sha": cleanSHA, "ref": "clean"}
 	cleanReview, err := reviewerAdapter.ViewPullRequest(ctx, reviewer.ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42, CWD: cwd})
-	if err != nil || cleanReview.HasConflicts {
-		t.Fatalf("false mergeability on clean reviewer PR = %#v, %v", cleanReview, err)
+	if err != nil || cleanReview.HasConflicts || !strings.Contains(cleanReview.ChecksSummary, "FAILURE") || cleanReview.URL != pr["html_url"] || cleanReview.ReviewDecision != "CHANGES_REQUESTED" || len(cleanReview.Comments) != 1 || inlineReads != 2 {
+		t.Fatalf("false mergeability on clean reviewer PR = %#v, %v; inlineReads = %d", cleanReview, err, inlineReads)
 	}
 	cleanFix, err := fixerAdapter.ViewPullRequest(ctx, fixer.ViewPullRequestInput{Repo: "acme/looper", PRNumber: 42, CWD: cwd})
 	if err != nil || cleanFix.HasConflicts {

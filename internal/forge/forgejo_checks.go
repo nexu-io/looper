@@ -51,11 +51,12 @@ func (forgejo *ForgejoClient) ListCommitChecks(ctx context.Context, sha string) 
 	}
 	runs, err := forgejo.listCommitActionRuns(ctx, sha)
 	if err != nil {
-		// Older instances and repositories with Actions disabled can still use
-		// external status checks. Authentication and transport errors are not
-		// interpreted as an absence of CI.
+		// Older instances, repositories with Actions disabled, and tokens or
+		// repositories that restrict Actions read scope (403) can still use
+		// external status checks. Authentication (401), rate-limit, server, and
+		// transport errors are not interpreted as an absence of CI.
 		var httpErr *ForgejoHTTPError
-		if !errors.As(err, &httpErr) || (httpErr.StatusCode != http.StatusNotFound && httpErr.StatusCode != http.StatusMethodNotAllowed) {
+		if !errors.As(err, &httpErr) || (httpErr.StatusCode != http.StatusNotFound && httpErr.StatusCode != http.StatusMethodNotAllowed && httpErr.StatusCode != http.StatusForbidden) {
 			return nil, err
 		}
 	}

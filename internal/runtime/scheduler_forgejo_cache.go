@@ -18,14 +18,20 @@ const (
 	// masked by an identical updated_at timestamp.
 	forgejoUpdatedAtStabilityWindow = 2 * time.Second
 
-	forgejoReviewSummariesTTL            = 5 * time.Minute
-	forgejoFullReviewsNoCommentsTTL      = 5 * time.Minute
-	forgejoFullReviewsWithCommentsTTL    = 2 * time.Minute
-	forgejoIssueCommentsEmptyTTL         = 5 * time.Minute
-	forgejoIssueCommentsNonEmptyTTL      = 2 * time.Minute
-	forgejoCommitChecksTerminalTTL       = 3 * time.Minute
+	// Cross-tick TTLs are safety nets for rare in-place Forgejo mutations that
+	// do not bump issue.updated_unix or head SHA (new commits/reviews/comments
+	// invalidate immediately via UpdatedAt/HeadSHA/Reviewers fingerprints, and
+	// Looper writes/webhooks invalidate explicitly). Sized above the 5m webhook
+	// fallback poll interval (and 5-10m multi-repo tick spacing) so unchanged
+	// PRs reuse cached sub-resources across consecutive ticks.
+	forgejoReviewSummariesTTL            = 15 * time.Minute
+	forgejoFullReviewsNoCommentsTTL      = 15 * time.Minute
+	forgejoFullReviewsWithCommentsTTL    = 10 * time.Minute
+	forgejoIssueCommentsEmptyTTL         = 15 * time.Minute
+	forgejoIssueCommentsNonEmptyTTL      = 10 * time.Minute
+	forgejoCommitChecksTerminalTTL       = 10 * time.Minute
 	forgejoCommitChecksEmptyMinPRIdleAge = 5 * time.Minute
-	maxForgejoPollCacheEntries           = 512
+	maxForgejoPollCacheEntries           = 2048
 )
 
 type forgejoDiscoveryContextKey struct{}
@@ -54,23 +60,27 @@ type forgejoCachedReviewEntry struct {
 	fingerprint string
 	items       []forge.PullRequestReview
 	expiresAt   time.Time
+	lastUsedAt  time.Time
 }
 
 type forgejoCachedReviewCommentsEntry struct {
 	fingerprint string
 	items       []forge.PullRequestReviewComment
 	expiresAt   time.Time
+	lastUsedAt  time.Time
 }
 
 type forgejoCachedCommentsEntry struct {
 	fingerprint string
 	items       []forge.Comment
 	expiresAt   time.Time
+	lastUsedAt  time.Time
 }
 
 type forgejoCachedChecksEntry struct {
-	items     []forge.CommitCheck
-	expiresAt time.Time
+	items      []forge.CommitCheck
+	expiresAt  time.Time
+	lastUsedAt time.Time
 }
 
 // forgejoPollCache holds bounded cross-tick discovery state for periodic
@@ -80,6 +90,7 @@ type forgejoCachedChecksEntry struct {
 type forgejoPollCache struct {
 	mu              sync.Mutex
 	now             func() time.Time
+	maxEntries      int
 	reviewSummaries map[forgejoPRCacheKey]forgejoCachedReviewEntry
 	fullReviews     map[forgejoPRCacheKey]forgejoCachedReviewEntry
 	reviewComments  map[forgejoPRCacheKey]forgejoCachedReviewCommentsEntry
@@ -93,12 +104,20 @@ func newForgejoPollCache(now func() time.Time) *forgejoPollCache {
 	}
 	return &forgejoPollCache{
 		now:             now,
+		maxEntries:      maxForgejoPollCacheEntries,
 		reviewSummaries: make(map[forgejoPRCacheKey]forgejoCachedReviewEntry),
 		fullReviews:     make(map[forgejoPRCacheKey]forgejoCachedReviewEntry),
 		reviewComments:  make(map[forgejoPRCacheKey]forgejoCachedReviewCommentsEntry),
 		issueComments:   make(map[forgejoPRCacheKey]forgejoCachedCommentsEntry),
 		commitChecks:    make(map[forgejoCheckCacheKey]forgejoCachedChecksEntry),
 	}
+}
+
+func (c *forgejoPollCache) cap() int {
+	if c == nil || c.maxEntries <= 0 {
+		return maxForgejoPollCacheEntries
+	}
+	return c.maxEntries
 }
 
 func (c *forgejoPollCache) currentTime() time.Time {
@@ -184,56 +203,68 @@ func (c *forgejoPollCache) InvalidateRepo(repo string) {
 	}
 }
 
-func (c *forgejoPollCache) pruneLocked(now time.Time) {
-	if len(c.reviewSummaries) >= maxForgejoPollCacheEntries {
-		for k, v := range c.reviewSummaries {
-			if !now.Before(v.expiresAt) {
-				delete(c.reviewSummaries, k)
-			}
-		}
-		if len(c.reviewSummaries) >= maxForgejoPollCacheEntries {
-			c.reviewSummaries = make(map[forgejoPRCacheKey]forgejoCachedReviewEntry)
+// pruneForgejoPollCacheMap enforces the per-map entry cap without wiping hot
+// entries: overwrites return immediately, expired entries are removed first,
+// and only if the map is still full is a bounded batch of least-recently-used
+// (tie-broken by earliest-expiring) entries evicted.
+func pruneForgejoPollCacheMap[K comparable, V any](
+	entries map[K]V,
+	incomingKey K,
+	now time.Time,
+	maxEntries int,
+	expiresAt func(V) time.Time,
+	lastUsedAt func(V) time.Time,
+) {
+	if maxEntries <= 0 {
+		maxEntries = maxForgejoPollCacheEntries
+	}
+	if _, exists := entries[incomingKey]; exists || len(entries) < maxEntries {
+		return
+	}
+	for k, v := range entries {
+		if !now.Before(expiresAt(v)) {
+			delete(entries, k)
 		}
 	}
-	if len(c.fullReviews) >= maxForgejoPollCacheEntries {
-		for k, v := range c.fullReviews {
-			if !now.Before(v.expiresAt) {
-				delete(c.fullReviews, k)
-			}
-		}
-		if len(c.fullReviews) >= maxForgejoPollCacheEntries {
-			c.fullReviews = make(map[forgejoPRCacheKey]forgejoCachedReviewEntry)
-		}
+	if len(entries) < maxEntries {
+		return
 	}
-	if len(c.reviewComments) >= maxForgejoPollCacheEntries {
-		for k, v := range c.reviewComments {
-			if !now.Before(v.expiresAt) {
-				delete(c.reviewComments, k)
-			}
-		}
-		if len(c.reviewComments) >= maxForgejoPollCacheEntries {
-			c.reviewComments = make(map[forgejoPRCacheKey]forgejoCachedReviewCommentsEntry)
-		}
+	evictBatch := maxEntries / 8
+	if evictBatch < 1 {
+		evictBatch = 1
 	}
-	if len(c.issueComments) >= maxForgejoPollCacheEntries {
-		for k, v := range c.issueComments {
-			if !now.Before(v.expiresAt) {
-				delete(c.issueComments, k)
-			}
-		}
-		if len(c.issueComments) >= maxForgejoPollCacheEntries {
-			c.issueComments = make(map[forgejoPRCacheKey]forgejoCachedCommentsEntry)
-		}
+	targetLen := maxEntries - evictBatch
+	if targetLen < 0 {
+		targetLen = 0
 	}
-	if len(c.commitChecks) >= maxForgejoPollCacheEntries {
-		for k, v := range c.commitChecks {
-			if !now.Before(v.expiresAt) {
-				delete(c.commitChecks, k)
-			}
+	toEvict := len(entries) - targetLen
+	if toEvict <= 0 {
+		return
+	}
+	type candidate struct {
+		key        K
+		lastUsedAt time.Time
+		expiresAt  time.Time
+	}
+	candidates := make([]candidate, 0, len(entries))
+	for k, v := range entries {
+		candidates = append(candidates, candidate{
+			key:        k,
+			lastUsedAt: lastUsedAt(v),
+			expiresAt:  expiresAt(v),
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].lastUsedAt.Equal(candidates[j].lastUsedAt) {
+			return candidates[i].lastUsedAt.Before(candidates[j].lastUsedAt)
 		}
-		if len(c.commitChecks) >= maxForgejoPollCacheEntries {
-			c.commitChecks = make(map[forgejoCheckCacheKey]forgejoCachedChecksEntry)
-		}
+		return candidates[i].expiresAt.Before(candidates[j].expiresAt)
+	})
+	if toEvict > len(candidates) {
+		toEvict = len(candidates)
+	}
+	for i := 0; i < toEvict; i++ {
+		delete(entries, candidates[i].key)
 	}
 }
 
@@ -489,6 +520,8 @@ func forgejoListPullRequestReviews(ctx context.Context, client *forge.ForgejoCli
 		now := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
 		if entry, ok := snapshot.poll.fullReviews[key]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+			entry.lastUsedAt = now
+			snapshot.poll.fullReviews[key] = entry
 			cloned := cloneForgejoPullRequestReviews(entry.items)
 			snapshot.poll.mu.Unlock()
 			snapshot.mu.Lock()
@@ -498,6 +531,8 @@ func forgejoListPullRequestReviews(ctx context.Context, client *forge.ForgejoCli
 		}
 		if !includeComments {
 			if entry, ok := snapshot.poll.reviewSummaries[key]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+				entry.lastUsedAt = now
+				snapshot.poll.reviewSummaries[key] = entry
 				cloned := cloneForgejoPullRequestReviews(entry.items)
 				snapshot.poll.mu.Unlock()
 				snapshot.mu.Lock()
@@ -543,15 +578,19 @@ func forgejoListPullRequestReviews(ctx context.Context, client *forge.ForgejoCli
 		}
 		storeNow := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
-		snapshot.poll.pruneLocked(storeNow)
 		entry := forgejoCachedReviewEntry{
 			fingerprint: fp,
 			items:       cloneForgejoPullRequestReviews(reviews),
 			expiresAt:   storeNow.Add(ttl),
+			lastUsedAt:  storeNow,
 		}
+		reviewExpires := func(v forgejoCachedReviewEntry) time.Time { return v.expiresAt }
+		reviewLastUsed := func(v forgejoCachedReviewEntry) time.Time { return v.lastUsedAt }
 		if includeComments {
+			pruneForgejoPollCacheMap(snapshot.poll.fullReviews, key, storeNow, snapshot.poll.cap(), reviewExpires, reviewLastUsed)
 			snapshot.poll.fullReviews[key] = entry
 		} else {
+			pruneForgejoPollCacheMap(snapshot.poll.reviewSummaries, key, storeNow, snapshot.poll.cap(), reviewExpires, reviewLastUsed)
 			snapshot.poll.reviewSummaries[key] = entry
 		}
 		snapshot.poll.mu.Unlock()
@@ -591,6 +630,8 @@ func forgejoListPullRequestReviewComments(ctx context.Context, client *forge.For
 		now := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
 		if entry, ok := snapshot.poll.fullReviews[key]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+			entry.lastUsedAt = now
+			snapshot.poll.fullReviews[key] = entry
 			clonedReviews := cloneForgejoPullRequestReviews(entry.items)
 			snapshot.poll.mu.Unlock()
 			snapshot.mu.Lock()
@@ -599,6 +640,8 @@ func forgejoListPullRequestReviewComments(ctx context.Context, client *forge.For
 			return flattenForgejoReviewComments(clonedReviews), nil
 		}
 		if entry, ok := snapshot.poll.reviewComments[key]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+			entry.lastUsedAt = now
+			snapshot.poll.reviewComments[key] = entry
 			cloned := cloneForgejoReviewComments(entry.items)
 			snapshot.poll.mu.Unlock()
 			snapshot.mu.Lock()
@@ -627,11 +670,19 @@ func forgejoListPullRequestReviewComments(ctx context.Context, client *forge.For
 		}
 		storeNow := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
-		snapshot.poll.pruneLocked(storeNow)
+		pruneForgejoPollCacheMap(
+			snapshot.poll.reviewComments,
+			key,
+			storeNow,
+			snapshot.poll.cap(),
+			func(v forgejoCachedReviewCommentsEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedReviewCommentsEntry) time.Time { return v.lastUsedAt },
+		)
 		snapshot.poll.reviewComments[key] = forgejoCachedReviewCommentsEntry{
 			fingerprint: fp,
 			items:       cloneForgejoReviewComments(comments),
 			expiresAt:   storeNow.Add(ttl),
+			lastUsedAt:  storeNow,
 		}
 		snapshot.poll.mu.Unlock()
 	}
@@ -659,6 +710,8 @@ func forgejoListIssueComments(ctx context.Context, client *forge.ForgejoClient, 
 		now := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
 		if entry, ok := snapshot.poll.issueComments[key]; ok && entry.fingerprint == fp && now.Before(entry.expiresAt) {
+			entry.lastUsedAt = now
+			snapshot.poll.issueComments[key] = entry
 			cloned := cloneForgejoComments(entry.items)
 			snapshot.poll.mu.Unlock()
 			snapshot.mu.Lock()
@@ -686,11 +739,19 @@ func forgejoListIssueComments(ctx context.Context, client *forge.ForgejoClient, 
 		}
 		storeNow := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
-		snapshot.poll.pruneLocked(storeNow)
+		pruneForgejoPollCacheMap(
+			snapshot.poll.issueComments,
+			key,
+			storeNow,
+			snapshot.poll.cap(),
+			func(v forgejoCachedCommentsEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedCommentsEntry) time.Time { return v.lastUsedAt },
+		)
 		snapshot.poll.issueComments[key] = forgejoCachedCommentsEntry{
 			fingerprint: fp,
 			items:       cloneForgejoComments(comments),
 			expiresAt:   storeNow.Add(ttl),
+			lastUsedAt:  storeNow,
 		}
 		snapshot.poll.mu.Unlock()
 	}
@@ -721,6 +782,8 @@ func forgejoListCommitChecks(ctx context.Context, client *forge.ForgejoClient, p
 		now := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
 		if entry, ok := snapshot.poll.commitChecks[key]; ok && now.Before(entry.expiresAt) {
+			entry.lastUsedAt = now
+			snapshot.poll.commitChecks[key] = entry
 			cloned := cloneForgejoCommitChecks(entry.items)
 			snapshot.poll.mu.Unlock()
 			snapshot.mu.Lock()
@@ -744,10 +807,18 @@ func forgejoListCommitChecks(ctx context.Context, client *forge.ForgejoClient, p
 	if snapshot.poll != nil && forgejoCommitChecksCacheableAcrossTicks(checks, pr.UpdatedAt, fetchStarted) {
 		storeNow := snapshot.poll.currentTime()
 		snapshot.poll.mu.Lock()
-		snapshot.poll.pruneLocked(storeNow)
+		pruneForgejoPollCacheMap(
+			snapshot.poll.commitChecks,
+			key,
+			storeNow,
+			snapshot.poll.cap(),
+			func(v forgejoCachedChecksEntry) time.Time { return v.expiresAt },
+			func(v forgejoCachedChecksEntry) time.Time { return v.lastUsedAt },
+		)
 		snapshot.poll.commitChecks[key] = forgejoCachedChecksEntry{
-			items:     cloneForgejoCommitChecks(checks),
-			expiresAt: storeNow.Add(forgejoCommitChecksTerminalTTL),
+			items:      cloneForgejoCommitChecks(checks),
+			expiresAt:  storeNow.Add(forgejoCommitChecksTerminalTTL),
+			lastUsedAt: storeNow,
 		}
 		snapshot.poll.mu.Unlock()
 	}

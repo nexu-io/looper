@@ -334,9 +334,9 @@ func TestForgejoCommitChecksDoNotHidePermissionOrTransportErrors(t *testing.T) {
 			}))
 			defer server.Close()
 			checks, err := newForgejoTestClient(t, server.URL).ListCommitChecks(context.Background(), "head")
-			if code == http.StatusNotFound || code == http.StatusMethodNotAllowed {
+			if code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == http.StatusForbidden {
 				if err != nil || len(checks) != 1 || checks[0].State != "FAILURE" {
-					t.Fatalf("checks = %#v, %v; unavailable Actions must preserve external checks", checks, err)
+					t.Fatalf("checks = %#v, %v; unavailable or forbidden Actions must preserve external checks", checks, err)
 				}
 				return
 			}
@@ -345,6 +345,38 @@ func TestForgejoCommitChecksDoNotHidePermissionOrTransportErrors(t *testing.T) {
 				t.Fatalf("error = %v, want HTTP %d", err, code)
 			}
 		})
+	}
+}
+
+func TestForgejoCommitChecksActionsForbiddenFallsBackCleanlyWhenNoStatuses(t *testing.T) {
+	t.Parallel()
+	statusCalls := 0
+	actionsCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/acme/looper/commits/head/status":
+			statusCalls++
+			_, _ = w.Write([]byte(`{"state":"","sha":"head","total_count":0,"statuses":[]}`))
+		case "/api/v1/repos/acme/looper/actions/runs":
+			actionsCalls++
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"token does not have required scope read:actions"}`))
+		default:
+			t.Errorf("unexpected request %s", r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	checks, err := newForgejoTestClient(t, server.URL).ListCommitChecks(context.Background(), "head")
+	if err != nil {
+		t.Fatalf("ListCommitChecks() error = %v, want nil when /actions/runs returns 403", err)
+	}
+	if statusCalls != 1 || actionsCalls != 1 {
+		t.Fatalf("calls = (status=%d, actions=%d), want (1, 1)", statusCalls, actionsCalls)
+	}
+	if len(checks) != 0 {
+		t.Fatalf("checks = %#v, want empty", checks)
 	}
 }
 
