@@ -1,4 +1,4 @@
-bin/
-.restate-looper/
-restate-data/
-restate-looper
+/bin/
+/.restate-looper/
+/restate-data/
+/restate-looper
