@@ -106,7 +106,7 @@ func runServe(args []string) (err error) {
 	if err != nil {
 		return err
 	}
-	ch := &channel{ledger: facts, repos: map[string]bool{}}
+	ch := &channel{ledger: facts, repos: map[string]bool{}, runIn: strings.ToLower(*runIn)}
 	for _, slug := range strings.Split(*repos, ",") {
 		ch.repos[strings.ToLower(strings.TrimSpace(slug))] = true
 	}
