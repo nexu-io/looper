@@ -231,6 +231,15 @@ func TestHear(t *testing.T) {
 	if got := hear(); len(got) != 4 || len(*woken) != 2 {
 		t.Fatal(got, *woken)
 	}
+	// Somebody rewrites a review, and its event comes after we have read it.
+	src.reviews[0] = `{"id":2,"state":"DISMISSED","body":"not fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`
+	hear()
+	if _, err := c.Receive("pull_request_review", "late", []byte(`{"action":"edited","sender":{"login":"ann"},"pull_request":{"number":3},"repository":{"full_name":"nexu-io/looper"},"review":{"id":2,"state":"commented","body":"not fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}}`), at); err != nil {
+		t.Fatal(err)
+	}
+	if got := hear(); len(got) != 5 || len(*woken) != 3 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return f.Kind == "review-edited" && strings.HasSuffix(f.Text, "not fine") }) {
+		t.Fatal(got, *woken)
+	}
 }
 
 func TestCatchUp(t *testing.T) {

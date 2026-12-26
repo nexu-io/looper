@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -125,8 +126,13 @@ func (it *eventItem) comment(kind string, edited bool) ledger.Fact {
 	return f
 }
 
-func (it *eventItem) review() ledger.Fact {
-	return ledger.Fact{ID: fmt.Sprintf("review-%d", it.ID), Kind: "review-submitted", By: it.User.Login, At: it.SubmittedAt, Link: it.Link, Commit: it.CommitID, Text: strings.TrimSpace(strings.ToLower(it.State) + "\n" + it.Body)}
+// review is one version of a review. GitHub does not say when it was edited, so its words tell versions apart.
+func (it *eventItem) review(edited bool) ledger.Fact {
+	f := ledger.Fact{ID: fmt.Sprintf("review-%d", it.ID), Kind: "review-submitted", By: it.User.Login, At: it.SubmittedAt, Link: it.Link, Commit: it.CommitID, Text: strings.TrimSpace(strings.ToLower(it.State) + "\n" + it.Body)}
+	if edited {
+		f.ID, f.Kind = fmt.Sprintf("%s-%x", f.ID, sha256.Sum256([]byte(it.Body)))[:len(f.ID)+9], "review-edited"
+	}
+	return f
 }
 
 var notKind = regexp.MustCompile(`[^a-z0-9.]+`)
@@ -166,8 +172,8 @@ func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f
 		f = p.Comment.comment(kind, p.Action == "edited")
 	case p.Comment != nil:
 		f.Link, f.Text = p.Comment.Link, "The comment is gone: "+p.Comment.Link
-	case p.Review != nil && p.Action == "submitted":
-		f = p.Review.review()
+	case p.Review != nil && (p.Action == "submitted" || p.Action == "edited"):
+		f = p.Review.review(p.Action == "edited")
 	case item != nil && p.Action == "opened":
 		f = item.opened()
 	case item != nil && p.Action == "closed":
@@ -290,10 +296,21 @@ func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter
 	}
 	return source.Reviews(ctx, m.Repo, m.Number, func(raw json.RawMessage) error {
 		var it eventItem
-		if err := json.Unmarshal(raw, &it); err != nil || it.SubmittedAt.Before(since) {
+		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
-		_, err := c.add(m, it.review(), false)
+		f := it.review(false)
+		known, err := c.version(m, f.ID)
+		if err != nil || known == "" && it.SubmittedAt.Before(since) {
+			return err
+		}
+		if _, before, _ := strings.Cut(known, "\n"); known != "" {
+			if _, now, _ := strings.Cut(ledger.HideSecrets(f.Text), "\n"); now == before { // whether it still counts is no new word
+				return nil
+			}
+			f = it.review(true)
+		}
+		_, err = c.add(m, f, false)
 		return err
 	})
 }

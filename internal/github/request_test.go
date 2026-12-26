@@ -68,6 +68,8 @@ func (h *requestHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"message":"Updating"}`)
 	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
+	case strings.HasSuffix(path, "/reactions"):
+		_, _ = io.WriteString(w, `{"id":98,"content":"eyes"}`)
 	default:
 		_, _ = io.WriteString(w, `{"id":99,"html_url":"there"}`)
 	}
@@ -167,6 +169,18 @@ func TestRequest(t *testing.T) {
 			}
 		} else if sent != tc.sent {
 			t.Errorf("sent %s\nwant %s", sent, tc.sent)
+		}
+	}
+}
+
+// To take something back, Looper needs GitHub's number for it, also when there is no link.
+func TestRequestSaysWhatItMade(t *testing.T) {
+	t.Parallel()
+	_, c := newRequestHub(t)
+	for _, tc := range [][3]string{{"issues/7/labels", `{"labels":["bug"]}`, "\nid 99 there"}, {"issues/7/reactions", `{"content":"eyes"}`, "\nid 98"}} {
+		did, err := c.Request(t.Context(), "o/r", 7, "abc", "main", &Request{Method: "POST", Path: tc[0], Fields: tc[1]})
+		if err != nil || !strings.HasSuffix(did, tc[2]) {
+			t.Errorf("%s: %q %v", tc[0], did, err)
 		}
 	}
 }

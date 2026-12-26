@@ -117,10 +117,10 @@ func (p *call) send(ctx context.Context) (string, error) {
 		Number int    `json:"number"`
 		Link   string `json:"html_url"`
 	}
-	if json.Unmarshal(out, &made) != nil || made.Link == "" {
+	if json.Unmarshal(out, &made) != nil || made.ID == 0 {
 		return "", nil
 	}
-	return fmt.Sprintf("id %d %s", made.ID, made.Link), nil
+	return strings.TrimSpace(fmt.Sprintf("id %d %s", made.ID, made.Link)), nil // a reaction has no link
 }
 
 // write sends one request and returns the answer, whatever its shape.
