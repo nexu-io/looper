@@ -9,6 +9,7 @@ on:
     inputs:
       repository: {required: true, type: string}
       commit: {required: true, type: string}
+      base: {required: true, type: string} # the branch the pull request goes into
       script: {required: true, type: string}
 
 permissions: {}
@@ -24,8 +25,12 @@ jobs:
         env:
           REPOSITORY: ${{ inputs.repository }}
           COMMIT: ${{ inputs.commit }}
+          BASE: ${{ inputs.base }}
           SCRIPT: ${{ inputs.script }}
         run: |
           git init -q "$HOME/code" && cd "$HOME/code"
-          git fetch -q --depth 1 "https://github.com/$REPOSITORY.git" "$COMMIT" && git checkout -q FETCH_HEAD
+          git remote add origin "https://github.com/$REPOSITORY.git"
+          git fetch -q --no-tags --filter=blob:none origin "$COMMIT" "+refs/heads/$BASE:refs/remotes/origin/$BASE"
+          git checkout -q --detach "$COMMIT"
+          git worktree add -q --detach ../base "$(git merge-base "$COMMIT" "origin/$BASE")"
           exec bash -c "$SCRIPT" 2>&1
