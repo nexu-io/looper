@@ -77,7 +77,7 @@ func runServe(args []string) (err error) {
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	callsPerHour := fs.Int("calls-per-hour", 60, "Model calls allowed per hour for all repositories together; a review counts twice")
+	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts twice")
 
 	if err := fs.Parse(args); err != nil {
 		return err
