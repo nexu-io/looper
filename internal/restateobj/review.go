@@ -155,7 +155,7 @@ func (r Reviewer) observe(ctx context.Context, owner, repo string, number int) (
 	if again.HeadRefOID != meta.HeadRefOID {
 		return observedPR{}, fmt.Errorf("PR head moved from %s to %s while reading it", meta.HeadRefOID, again.HeadRefOID)
 	}
-	return observedPR{Metadata: meta, Diff: diff}, nil
+	return observedPR{Metadata: again, Diff: diff}, nil
 }
 
 func (r Reviewer) run(ctx context.Context, owner, repo string, order ReviewOrder, obs observedPR, prev ReviewState) (*codexrpc.ReviewReport, error) {

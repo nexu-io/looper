@@ -16,14 +16,11 @@ import (
 	"restate-looper/internal/restateobj"
 )
 
-// headPR is an open pull request whose current commit is whatever the function says; "ended" closes it.
-type headPR func() string
+// headPR is a pull request whose current commit and state are whatever the function says.
+type headPR func() (head, state string)
 
 func (h headPR) FetchPRMetadata(_ context.Context, _, _ string, n int) (*ghclient.PRMetadata, error) {
-	state, head := "open", h()
-	if head == "ended" {
-		state = "closed"
-	}
+	head, state := h()
 	return &ghclient.PRMetadata{Number: n, State: state, HeadRefOID: head}, nil
 }
 
@@ -36,7 +33,7 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 	var mu sync.Mutex
 	var seen []codexrpc.ReviewRequest
 	view, real, broken := "abc", "abc", true
-	get := func(s *string) func() string { return func() string { mu.Lock(); defer mu.Unlock(); return *s } }
+	openReads := -1 // the pull request ends after this many reads; negative means never
 	set := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
 	calls := func() int { mu.Lock(); defer mu.Unlock(); return len(seen) }
 	// A file where the output directory should be, so writing the result always fails.
@@ -47,7 +44,9 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 	env := startRestateEnv(t, ctx, restateobj.Matter{
 		Dir: t.TempDir(), Batch: 50 * time.Millisecond, LimitBucket: "b", Repository: emptyRepo,
 		PullRequest: func(_ context.Context, _, _ string, n int) (*ghclient.PRView, error) {
-			return openPR(n, get(&view)()), nil
+			mu.Lock()
+			defer mu.Unlock()
+			return openPR(n, view), nil
 		},
 		// Asks for a review whenever something other than a review result happened.
 		Decide: func(_ context.Context, in restateobj.View) (restateobj.Decision, int64, error) {
@@ -57,7 +56,15 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 			return restateobj.Decision{Steps: []restateobj.Step{{Action: "review", Instructions: "look at the lock"}}}, 1, nil
 		},
 		Reviewer: restateobj.Reviewer{
-			Observer: headPR(get(&real)), PolicyHash: "p", Dir: notADir, Limit: &restateobj.AcquireReq{Tokens: 1, Capacity: 10, RefillPerHour: 1},
+			Observer: headPR(func() (string, string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if openReads == 0 {
+					return real, "closed"
+				}
+				openReads--
+				return real, "open"
+			}), PolicyHash: "p", Dir: notADir, Limit: &restateobj.AcquireReq{Tokens: 1, Capacity: 10, RefillPerHour: 1},
 			Review: func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -135,12 +142,12 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 		t.Fatalf("outcomes %q, %d calls", got, calls()-before)
 	}
 
-	// It ended between the decision and the review.
-	set(func() { view, real = "late", "ended" })
+	// It ended, at the same commit, while the review was reading it.
+	set(func() { view, real, openReads = "late", "late", 1 })
 	if ask("stale"); calls() != before {
 		t.Fatal("paid for a review of an ended pull request")
 	}
-	set(func() { view, real, broken = "bad", "bad", true })
+	set(func() { view, real, broken, openReads = "bad", "bad", true, -1 })
 
 	// Three failures on one commit are the limit, however often it asks.
 	ask("failed")
