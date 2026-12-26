@@ -18,7 +18,7 @@ type AskRequest struct {
 }
 
 // AskJSON runs one turn on a fresh read-only thread, decodes the answer into out, and
-// returns the total tokens used.
+// returns the tokens used, without cached ones.
 func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) (int64, error) {
 	ephemeral := true
 	th, err := c.StartThread(ctx, ThreadStartParams{
@@ -39,7 +39,7 @@ func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) 
 	}
 	var tokens int64
 	if res.TokenUsage != nil {
-		tokens = res.TokenUsage.Total.TotalTokens
+		tokens = res.TokenUsage.Total.Fresh()
 	}
 	if res.Status == TurnStatusFailed {
 		if res.Error != nil && res.Error.Message != "" {

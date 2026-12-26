@@ -14,13 +14,13 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// Comments and labels are the only writes ActIn allows.
+// Comments, labels and new issues are the only writes ActIn allows.
 var (
-	addPath    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/[0-9]+/(comments|labels)$`)
+	addPath    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues(/[0-9]+/(comments|labels))?$`)
 	removePath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/[0-9]+/labels/[^/]+$`)
 )
 
-// actGuardTransport lets comments and labels through for the listed repos and blocks every other write.
+// actGuardTransport lets those through for the listed repos and blocks every other write.
 type actGuardTransport struct {
 	repos []string // lowercase owner/repo
 	next  http.RoundTripper
@@ -42,7 +42,7 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return t.next.RoundTrip(req)
 }
 
-// CanAct reports whether Looper may comment and label in owner/repo.
+// CanAct reports whether Looper may comment, label and open issues in owner/repo.
 func (c *Client) CanAct(slug string) bool {
 	return slices.Contains(c.actIn, strings.ToLower(slug))
 }
@@ -84,6 +84,33 @@ func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int
 		return "", err
 	}
 	return posted.HTMLURL, nil
+}
+
+// OpenIssueOnce opens an issue unless one opened after since already carries key.
+func (c *Client) OpenIssueOnce(ctx context.Context, owner, repo, key string, since time.Time, title, body string) (string, error) {
+	if !c.CanAct(owner + "/" + repo) {
+		return "", fmt.Errorf("%w: opening an issue in %s/%s", ErrWriteBlocked, owner, repo)
+	}
+	marker := "<!-- looper:" + key + " -->"
+	opts := &gh.IssueListByRepoOptions{State: "all", Since: since.Add(-time.Minute), ListOptions: gh.ListOptions{PerPage: 100}}
+	for page := 1; page > 0; {
+		opts.Page = page
+		recent, resp, err := c.writeGH.Issues.ListByRepo(ctx, owner, repo, opts)
+		if err != nil {
+			return "", fmt.Errorf("check for an earlier issue: %w", err)
+		}
+		for _, is := range recent {
+			if is.GetUser().GetLogin() == c.Login() && strings.Contains(is.GetBody(), marker) {
+				return is.GetHTMLURL(), nil
+			}
+		}
+		page = resp.NextPage
+	}
+	is, _, err := c.writeGH.Issues.Create(ctx, owner, repo, &gh.IssueRequest{Title: &title, Body: gh.Ptr(strings.TrimSpace(body) + "\n\n" + marker)})
+	if err != nil {
+		return "", fmt.Errorf("open issue: %w", err)
+	}
+	return is.GetHTMLURL(), nil
 }
 
 // ErrUnknownLabel is returned for labels the repository does not have or Looper may not touch.

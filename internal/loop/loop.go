@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -62,6 +61,7 @@ type Loop struct {
 	World  World
 	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
 	Review Reviewer
+	Report func(error) // told about every failure of Looper itself
 
 	Batch        time.Duration // lets a burst of events become one judgment
 	Retry        time.Duration // wait after a failure
@@ -112,7 +112,7 @@ func (l *Loop) Start(ctx context.Context) error {
 		}
 		for _, m := range matters {
 			if err := l.Wake(m); err != nil { // one damaged folder must not stop the rest
-				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.Report(fmt.Errorf("%s: %w", m, err))
 			}
 		}
 	}
@@ -162,13 +162,13 @@ func (l *Loop) alarm(m ledger.Matter, at time.Time) {
 			again, err := l.look(m)
 			busy.free()
 			if err != nil && l.ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.Report(fmt.Errorf("%s: %w", m, err))
 				again = time.Now().Add(l.Retry)
 			}
 			if !again.IsZero() {
 				l.alarm(m, again)
 			} else if err := l.Wake(m); err != nil {
-				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.Report(fmt.Errorf("%s: %w", m, err))
 				l.alarm(m, time.Now().Add(l.Retry))
 			}
 		})
@@ -329,7 +329,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, l.ctx.Err() // shutting down is not a failure of the model
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[loop] %s: judgment failed: %v\n", m, err)
+		l.Report(fmt.Errorf("%s: judgment failed: %w", m, err))
 		return again, l.record(m, ledger.Fact{ID: id, Kind: kindFailed, Quiet: true, Text: err.Error()})
 	}
 	if m.Number == 0 && j.NextCheckMinutes <= 0 {

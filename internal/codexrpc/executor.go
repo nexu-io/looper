@@ -62,9 +62,7 @@ type ReviewReport struct {
 	FilesReviewed    []string                 `json:"files_reviewed"`
 	ThreadID         string                   `json:"thread_id,omitempty"`
 	TurnID           string                   `json:"turn_id,omitempty"`
-	InputTokens      int64                    `json:"input_tokens"`
-	OutputTokens     int64                    `json:"output_tokens"`
-	TotalTokens      int64                    `json:"total_tokens"`
+	Tokens           int64                    `json:"tokens"` // without cached ones
 	BlockedApprovals []BlockedApprovalAttempt `json:"blocked_approvals,omitempty"`
 	ProtocolTrace    []string                 `json:"protocol_trace,omitempty"`
 	CodexHandshake   *InitializeResponse      `json:"codex_handshake,omitempty"`

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -114,7 +113,7 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
 	l.goDo(func() {
 		err := l.review(m, asked)
 		if err != nil && l.ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "[loop] review of %s: %v\n", m, err)
+			l.Report(fmt.Errorf("review of %s: %w", m, err))
 			select { // the request is still open
 			case <-time.After(l.Retry):
 			case <-l.ctx.Done():
@@ -125,7 +124,7 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
 		l.mu.Unlock()
 		if l.ctx.Err() == nil {
 			if err := l.Wake(m); err != nil {
-				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.Report(fmt.Errorf("%s: %w", m, err))
 				l.alarm(m, time.Now().Add(l.Retry))
 			}
 		}
@@ -200,13 +199,16 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	}
 	report, err := l.Review.run(l.ctx, req)
 	if err != nil {
+		if l.ctx.Err() == nil {
+			l.Report(fmt.Errorf("review of %s failed: %w", m, err))
+		}
 		return result(kindReviewFailed, err.Error())
 	}
 	raw, err := json.MarshalIndent(report.Opinion, "", " ")
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, report.TotalTokens)
+	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, report.Tokens)
 	return result(kindReview, string(raw))
 }
 

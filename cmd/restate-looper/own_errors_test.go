@@ -1,0 +1,53 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestOwnErrorsWakeOnceAndShowHowLongTheyLast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, woken := newTestChannel(t)
+		for i := range 180 { // every ten minutes, for 30 hours
+			c.report(errors.New("o/r#" + string(rune('0'+i%10)) + ": judgment failed: turn 01a2-" + strings.Repeat("7", i%5+1) + " EOF\nmore"))
+			time.Sleep(10 * time.Minute)
+		}
+		if n := len(factsOf(t, c, 0)); n != 30 || len(*woken) != 1 {
+			t.Fatal(n, *woken)
+		}
+		c.report(errors.New("something else"))
+		time.Sleep(25 * time.Hour)
+		c.report(errors.New("something else"))
+		if len(*woken) != 3 {
+			t.Fatal(*woken)
+		}
+		c.repos = map[string]bool{"o/r": true}
+		c.report(errors.New("nobody here can fix Looper"))
+		if n := len(factsOf(t, c, 0)); n != 32 {
+			t.Fatal(n)
+		}
+	})
+}
+
+func TestACrashIsReportedOnce(t *testing.T) {
+	defer func() { _ = debug.SetCrashOutput(nil, debug.CrashOptions{}) }()
+	c, _ := newTestChannel(t)
+	path := filepath.Join(t.TempDir(), "crash")
+	if err := os.WriteFile(path, []byte("panic: boom\n\ngoroutine 1 [running]:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := c.watchForCrash(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fs := factsOf(t, c, 0); len(fs) != 1 || !strings.Contains(fs[0].Text, "panic: boom") || fs[0].Quiet {
+		t.Fatalf("%+v", fs)
+	}
+}

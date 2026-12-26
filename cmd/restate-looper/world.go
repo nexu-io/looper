@@ -104,6 +104,11 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 		}
 		return strings.Join(step.Labels, ", "), nil
 	}
+	if step.Action == "open_issue" {
+		title, body, _ := strings.Cut(strings.TrimSpace(step.Text), "\n")
+		url, err := w.OpenIssueOnce(ctx, owner, repo, key, since, strings.TrimLeft(title, "# "), body)
+		return url + "\n" + step.Text, final(err)
+	}
 	url, err := w.CommentOnce(ctx, owner, repo, m.Number, key, since, step.Text)
 	return url + "\n" + step.Text, final(err)
 }
@@ -129,7 +134,7 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "ask_human", "close", "fix"),
+			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "close", "fix"),
 			"to":     text, "why": text, "text": text, "labels": list(text),
 		})),
 	}))
@@ -144,7 +149,7 @@ func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir s
 	executor := &codexrpc.CodexReviewExecutor{Client: rt.CodexClient, PoliciesDir: policiesDir, Model: model}
 	return &loop.Loop{
 		Ledger: facts, World: w,
-		Batch: 20 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 30,
+		Batch: 20 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
 			Observer: w, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {

@@ -33,7 +33,10 @@ type State struct {
 }
 
 // publicActions are visible to everyone on GitHub.
-var publicActions = []string{"reply", "ask_human", "label"}
+var publicActions = []string{"reply", "ask_human", "label", openIssue}
+
+// openIssue belongs to the repository alone: one place that sees everything opens no duplicates.
+const openIssue = "open_issue"
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
 // place where Looper changes anything outside.
@@ -75,6 +78,10 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return l.leaveNote(m, id, step)
 	case step.Action != "review" && !slices.Contains(publicActions, step.Action):
 		return notDone("only recorded as a proposal"), nil
+	case step.Action == openIssue && m.Number != 0:
+		return notDone("only the repository opens issues; leave it a note"), nil
+	case step.Action == openIssue:
+		return l.actInPublic(m, id, st.lastAt.Seen, step)
 	case m.Number == 0:
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}

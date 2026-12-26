@@ -18,6 +18,7 @@ channel ──► ledger ──► wake ──► model ──► gate ──►
 - **Gate** (`internal/loop/gate.go`): the only place that changes anything outside. It checks the current state, permission and limits, acts, and records the outcome. The model never holds a key.
 - **Review** (`internal/loop/review.go`): a second model, which does not see what the first one thinks, judges the code of one commit.
 - **Channel** (`cmd/restate-looper/events.go`): turns what GitHub reports into facts, without a model. The first start reads the repository's whole history quietly; once a day it reads what changed, in case an event was missed. Review summaries are only known from events, because GitHub cannot list them for a whole repository.
+- **Own errors** (`cmd/restate-looper/own_errors.go`): when the instance looks after Looper's own repository, its failures and crashes are facts there too. The same error is kept once an hour and wakes the repository when it is new that day.
 
 **After a crash** Looper reads the ledger again: steps without an outcome are carried out (or judged again if more than an hour has passed), requested reviews without a result are run, and alarms are set. Comments carry a hidden key, so one that was posted but not recorded is not posted twice. `TestPowerCutAnywhere` stops the process at every write and every call to the outside.
 
@@ -25,8 +26,8 @@ One process per work directory. Back up `<work-dir>/ledger`: GitHub's facts can 
 
 ## Safety Boundaries
 
-- **Shadow mode by default (`--shadow=true`)**: every write to GitHub fails, except comments and labels in repositories named by `--act-in`. Bare mirrors cannot push.
-- **Comments and labels (`--act-in owner/repo`)**: off by default, and refused without GitHub App credentials, so Looper never speaks as a person. At most 30 a day (UTC) per repository. `--reserved-labels` names prefixes it must leave alone. What Looper itself caused is recorded but wakes nobody.
+- **Shadow mode by default (`--shadow=true`)**: every write to GitHub fails, except comments, labels and new issues in repositories named by `--act-in`. Bare mirrors cannot push.
+- **Comments, labels and new issues (`--act-in owner/repo`)**: off by default, and refused without GitHub App credentials, so Looper never speaks as a person. Only the repository matter opens issues, so there is one place that checks for duplicates. At most 1000 public steps a day (UTC) per repository. `--reserved-labels` names prefixes it must leave alone. What Looper itself caused is recorded but wakes nobody, except a new issue, which is looked after like any other.
 - **Cost**: `--calls-per-hour` bounds the model calls of all repositories together (a review counts twice). In each pull request a commit is reviewed once per review policy, with at most 3 attempts. Calls and public steps are recorded before they are made, so a crash cannot make room for more.
 - **Secrets**: `setup-app` saves credentials with `0600` permissions and never prints them. Known key formats are removed before a fact is stored.
 - **Sandbox**: checkouts have no symlinks, hooks or fsmonitor. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only its own folder and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Inside it the model may use any command; nothing can be approved to run outside it, and commands do not see the service's environment variables.

@@ -64,7 +64,7 @@ Examples:
 
 // --- serve subcommand ---
 
-func runServe(args []string) error {
+func runServe(args []string) (err error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle; events from other repos are ignored")
 	pollEvery := fs.Duration("poll-deliveries", 15*time.Second, "How often to pull App webhook deliveries from GitHub (0 disables; needs App credentials)")
@@ -73,7 +73,7 @@ func runServe(args []string) error {
 	workDir := fs.String("work-dir", ".restate-looper", "Local working directory for mirrors, worktrees, and shadow artifacts")
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
-	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments and change labels, even in shadow mode")
+	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments, change labels and open issues, even in shadow mode")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
@@ -115,6 +115,7 @@ func runServe(args []string) error {
 	}
 	ch := &channel{ledger: facts, self: rt.GHClient.Login(), repos: map[string]bool{}}
 	l := newLoop(rt, facts, *policiesDir, *model, *workDir)
+	l.Report = ch.report
 	l.CallsPerHour = *callsPerHour
 	repoIDs := map[int64]bool{}
 	for _, slug := range strings.Split(*repos, ",") {
@@ -129,6 +130,14 @@ func runServe(args []string) error {
 		}
 		repoIDs[id], ch.repos[slug], l.Repos = true, true, append(l.Repos, slug)
 	}
+	if err := ch.watchForCrash(filepath.Join(*workDir, "crash")); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			ch.report(fmt.Errorf("could not start: %w", err))
+		}
+	}()
 	// From here on every delivery is kept until it is read, so nothing falls in between.
 	var puller *deliveryPuller
 	if appCreds != nil && *pollEvery > 0 {
@@ -150,12 +159,12 @@ func runServe(args []string) error {
 	if err := catchUp(); err != nil {
 		return err
 	}
+	ch.wake = l.Wake
 	if err := l.Start(ctx); err != nil {
 		return err
 	}
 	defer l.Wait()
 	defer stop()
-	ch.wake = l.Wake
 	fmt.Printf("[serve] looking after %s (auth=%s shadow=%v policy=%s)\n", strings.Join(l.Repos, ", "), rt.GHClient.AuthMode(), *shadow, l.Review.PolicyHash())
 	if credsFile != "" {
 		fmt.Printf("[serve] loaded GitHub App credentials from %s (%s)\n", credsFile, appCreds.RedactedSummary())
@@ -167,7 +176,7 @@ func runServe(args []string) error {
 				return
 			case <-tick.C:
 				if err := catchUp(); err != nil {
-					fmt.Fprintf(os.Stderr, "[events] catch-up failed, will retry tomorrow: %v\n", err)
+					ch.report(fmt.Errorf("daily catch-up, will retry tomorrow: %w", err))
 				}
 			}
 		}
