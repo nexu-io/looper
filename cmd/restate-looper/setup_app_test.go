@@ -320,7 +320,7 @@ func TestWebhookHandlerHMACFromAppCreds(t *testing.T) {
 	if forwardedDelivery != "deliv-719-valid" {
 		t.Fatalf("expected idempotency-key deliv-719-valid, got %q", forwardedDelivery)
 	}
-	if !strings.Contains(forwardedPath, "/Steward/") || !strings.HasSuffix(forwardedPath, "/OnEvent/send") {
+	if !strings.HasPrefix(forwardedPath, "/Matter/") || !strings.HasSuffix(forwardedPath, "/OnEvent/send") {
 		t.Fatalf("unexpected Restate target path: %q", forwardedPath)
 	}
 }

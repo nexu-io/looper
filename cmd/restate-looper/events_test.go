@@ -126,3 +126,37 @@ func TestToSignalKeepsTheNewestWords(t *testing.T) {
 		t.Fatalf("check signal: %+v", s)
 	}
 }
+
+func TestEventsGoToTheMatterTheyBelongTo(t *testing.T) {
+	t.Parallel()
+	const pull, repo = "Matter/o%2Fr%239", "Steward/o%2Fr"
+	for _, c := range []struct{ event, payload, target, kind string }{
+		{"pull_request", `{"pull_request":{"number":9}}`, pull, ""},
+		{"issue_comment", `{"issue":{"number":9,"pull_request":{"url":"x"}},"comment":{"body":"hi"}}`, pull, ""},
+		{"issue_comment", `{"issue":{"number":9},"comment":{"body":"hi"}}`, repo, ""},
+		{"push", `{}`, repo, ""},
+		{"check_run", `{"check_run":{"status":"in_progress","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
+		{"check_run", `{"check_run":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
+		{"check_run", `{"check_run":{"status":"completed","conclusion":"failure","pull_requests":[{"number":9}]}}`, pull, "ci_failed"},
+		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_passed"},
+		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"timed_out"}}`, repo, "ci_failed"},
+	} {
+		var p eventPayload
+		if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
+			t.Fatal(err)
+		}
+		s := toSignal(c.event, "g", p, time.Now())
+		to := address("o/r", p, s)
+		if _, ok := to[c.target]; !ok || len(to) != 1 || s.Kind != c.kind {
+			t.Errorf("%s %s went to %v as %q", c.event, c.payload, to, s.Kind)
+		}
+	}
+	var p eventPayload
+	if err := json.Unmarshal([]byte(`{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9},{"number":10}]}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	to := address("o/r", p, toSignal("check_suite", "g", p, time.Now()))
+	if len(to) != 2 || to[pull].Number != 9 || to["Matter/o%2Fr%2310"].Number != 10 {
+		t.Errorf("one commit in two pull requests went to %v", to)
+	}
+}

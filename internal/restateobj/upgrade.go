@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// RestartUnfinished starts over the Steward and ItemLedger work an older build left half done.
+// RestartUnfinished starts over the work on matters an older build left half done.
 // Restate resumes work by replaying its recorded steps, and refuses forever if the new code
 // takes different steps. Call it before the new build accepts work, so nothing moves meanwhile.
 // Finished steps of that work run again, which can repeat one model call.
@@ -18,7 +18,7 @@ import (
 // It can be interrupted anywhere and called again: work that was killed but not yet started
 // over is found through Restate's own record. Work an operator killed is started over too.
 func RestartUnfinished(ctx context.Context, adminURL string) (int, error) {
-	const ours = `SELECT id FROM sys_invocation WHERE target_service_name IN ('Steward', 'ItemLedger') AND `
+	const ours = `SELECT id FROM sys_invocation WHERE target_service_name IN ('Steward', 'Matter') AND `
 	killed, err := invocationIDs(ctx, adminURL, ours+`completion_failure LIKE '%killed%'
 		AND id NOT IN (SELECT restarted_from FROM sys_invocation WHERE restarted_from IS NOT NULL)`)
 	if err != nil {
