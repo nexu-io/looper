@@ -1,0 +1,31 @@
+# Runs a script of Looper's reviewer against one commit of a pull request, on a machine of GitHub's
+# that is thrown away afterwards. The code is not trusted, so there is nothing here to take: no
+# secrets, no permissions, and a branch of its own, so that what it caches reaches nobody else.
+name: Run code for a review
+
+on:
+  push: # GitHub only knows a workflow outside the default branch once it has run
+  workflow_dispatch:
+    inputs:
+      repository: {required: true, type: string}
+      commit: {required: true, type: string}
+      script: {required: true, type: string}
+
+permissions: {}
+
+jobs:
+  run:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Script
+        shell: bash
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          COMMIT: ${{ inputs.commit }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          git init -q "$HOME/code" && cd "$HOME/code"
+          git fetch -q --depth 1 "https://github.com/$REPOSITORY.git" "$COMMIT" && git checkout -q FETCH_HEAD
+          exec bash -c "$SCRIPT" 2>&1
