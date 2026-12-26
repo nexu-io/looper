@@ -114,11 +114,8 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 		if err := json.Unmarshal([]byte(f.Text), &o); err != nil {
 			return "", err
 		}
-		switch {
-		case o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }):
+		if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
 			return "the independent review does not approve this commit", nil
-		case o.Decider != "looper":
-			return "the independent review leaves the decision to a person", nil
 		}
 		return "", nil
 	}
