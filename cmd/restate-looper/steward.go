@@ -32,12 +32,17 @@ var decisionSchema = json.RawMessage(`{
   }
 }`)
 
-func newSteward(rt *appRuntime, policiesDir, model, workDir string) *restateobj.Steward {
+// modelBucket is the quota shared by every model call.
+const modelBucket = "llm-global"
+
+func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restateobj.AcquireReq) *restateobj.Steward {
 	dir := filepath.Join(workDir, "steward")
 	return &restateobj.Steward{
-		Snapshot:   rt.GHClient.SnapshotRepo,
-		Permission: rt.GHClient.Permission,
-		Dir:        dir,
+		LimitBucket: modelBucket,
+		Limit:       &limit,
+		Snapshot:    rt.GHClient.SnapshotRepo,
+		Permission:  rt.GHClient.Permission,
+		Dir:         dir,
 		Decide: func(ctx context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
 			var d restateobj.Decision
 			// Read each time, so editing the policy takes effect without a restart.

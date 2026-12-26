@@ -141,7 +141,7 @@ func runServe(args []string) error {
 
 	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
 	if rt.CodexClient != nil {
-		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir))
+		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}))
 	} else {
 		return errors.New("serve needs --live-codex=true: the model decides what to do")
 	}
@@ -673,7 +673,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		Charter:         charter,
 		PolicyHash:      cfg.PolicyHash,
 		ShadowDir:       filepath.Join(absWorkDir, "shadow"),
-		RateLimitBucket: "llm-global",
+		RateLimitBucket: modelBucket,
 		RateLimitRequest: restateobj.AcquireReq{
 			Tokens:        1,
 			Capacity:      cfg.RLCapacity,

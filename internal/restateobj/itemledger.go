@@ -274,6 +274,11 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	if headSHA == "" {
 		headSHA = ev.HeadSHA
 	}
+	if ev.EventType == "steward" && ev.HeadSHA != "" && ev.HeadSHA != headSHA {
+		// The PR moved on after the steward looked. Its instructions may not fit the new code.
+		return HandleResult{EntityKey: entityKey, DeliveryID: ev.DeliveryID, HeadSHA: headSHA, PolicyHash: policyHash, Status: "stale", Skipped: true,
+			Reason: fmt.Sprintf("PR head moved from %s to %s before the review started", ev.HeadSHA, headSHA)}, nil
+	}
 	state.Owner = ev.Owner
 	state.Repo = ev.Repo
 	state.PRNumber = ev.PRNumber
@@ -491,7 +496,7 @@ func (l *ItemLedger) Review(ctx restate.ObjectContext, ev GitHubEvent) error {
 	if err != nil && !restate.IsTerminalError(err) {
 		return err
 	}
-	sig := Signal{DeliveryID: ev.DeliveryID, Event: reviewFinished, Action: res.Status, Number: ev.PRNumber, Sender: "looper", Text: res.Reason}
+	sig := Signal{DeliveryID: ev.DeliveryID, Event: reviewFinished, Action: res.Status, Number: ev.PRNumber, HeadSHA: ev.HeadSHA, Sender: "looper", Text: res.Reason}
 	if err != nil {
 		sig.Action, sig.Text = "failed", err.Error()
 	} else if res.Review != nil {
