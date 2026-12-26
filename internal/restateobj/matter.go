@@ -350,24 +350,27 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 		next(retry, true) // the signals stay pending
 		return nil
 	}
-	closed := m.pull && view.PullRequest.State != "open"
 	tellRepo := func(up PullUpdate) {
 		up.Number = number
 		restate.ObjectSend(ctx, repoService, repoKey, "OnPullRequest").Send(up)
 	}
-	end := func() {
+	if m.pull && view.PullRequest.State != "open" {
+		// Nothing left to do here. What the ending, or words written after it, mean for other
+		// work is the repository's call.
 		if !st.Ended {
 			st.Ended = true
 			tellRepo(PullUpdate{Ended: true, Signal: endSignal(view.PullRequest, &st, now)})
 		}
-	}
-	st.Ended = st.Ended && closed
-	if closed && !slices.ContainsFunc(st.Pending, Signal.spoken) {
-		end() // nothing left to decide here; what it means for other work is the repository's call
+		for _, sig := range st.Pending {
+			if sig.spoken() {
+				restate.ObjectSend(ctx, repoService, repoKey, "OnEvent").Send(sig)
+			}
+		}
 		st.Pending = nil
 		rest()
 		return nil
 	}
+	st.Ended = false
 
 	if m.Limit != nil {
 		// The same quota as reviews, so all repos together stay within one budget.
@@ -434,7 +437,7 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 	}, restate.WithName("journal"), restate.WithMaxRetryAttempts(3)); err != nil {
 		fmt.Fprintf(os.Stderr, "[matter] journal write failed: %v\n", err)
 	}
-	if m.pull && !closed {
+	if m.pull {
 		up := PullUpdate{Latest: Followed{Assessment: d.Assessment, WaitingFor: d.WaitingFor, At: now}}
 		if d.Report != nil {
 			raw, err := json.Marshal(d.Report)
@@ -445,15 +448,9 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 		}
 		tellRepo(up)
 	}
-	if closed {
-		end()
-	}
-	switch {
-	case len(st.Pending) > 0:
+	if len(st.Pending) > 0 {
 		next(time.Second, true)
-	case closed:
-		rest()
-	default:
+	} else {
 		next(checkDelay(d.NextCheckMinutes), false)
 	}
 	return nil
@@ -533,9 +530,9 @@ func (m *Matter) look(ctx context.Context, v View, owner, repo string, number in
 	return v, nil
 }
 
-// spoken is true for words someone wrote, as opposed to things that happened.
+// spoken is true for words a person wrote, as opposed to things that happened.
 func (s Signal) spoken() bool {
-	return strings.HasSuffix(s.Event, "_comment") || s.Event == "pull_request_review" || s.Event == "repository_note"
+	return strings.HasSuffix(s.Event, "_comment") || s.Event == "pull_request_review"
 }
 
 // endSignal tells the repository that a pull request is over, with what may depend on it.
@@ -560,10 +557,7 @@ func endSignal(pr *ghclient.PRView, st *MatterState, now time.Time) *Signal {
 func (m *Matter) judge(step Step, v View, review ReviewState) string {
 	possible := slices.Contains(v.Acts, step.Action)
 	if m.pull {
-		switch {
-		case step.Action == "review" && v.PullRequest.State != "open":
-			return "rejected: the pull request is closed"
-		case step.Action == "review" && slices.Contains([]string{review.Asked, review.Done}, m.Reviewer.id(v.PullRequest.HeadSHA)):
+		if step.Action == "review" && slices.Contains([]string{review.Asked, review.Done}, m.Reviewer.id(v.PullRequest.HeadSHA)) {
 			return "skipped: this commit was already sent for review"
 		}
 	} else {

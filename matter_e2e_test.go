@@ -173,18 +173,17 @@ func TestE2EPullRequestWaitsReportsAndEnds(t *testing.T) {
 	if pullCalls != calls || len(st.Followed) != 0 || sig.Event != "pull_request_ended" || !strings.Contains(sig.Text, "merged. #8 is built on its branch. Last assessment: needs an order") {
 		t.Fatalf("%d model calls for the ending, following %+v, signal %+v", pullCalls-calls, st.Followed, sig)
 	}
-	next = restateobj.Decision{Steps: []restateobj.Step{{Action: "review"}}}
 	mu.Unlock()
 
-	// Someone still talks there: it answers, but the repository is not told of the ending twice.
-	pull.send(restateobj.Signal{DeliveryID: "talk", Event: "issue_comment"})
-	if got := outcomes(pull.waitTurn(4)); got[0] != "rejected: the pull request is closed" {
-		t.Fatalf("outcomes %q", got)
+	// Someone still talks there: the repository hears it, and the ending is not told twice.
+	pull.send(restateobj.Signal{DeliveryID: "late-ci", Event: "check_suite", Kind: "ci_passed"})
+	pull.send(restateobj.Signal{DeliveryID: "talk", Event: "issue_comment", Text: "this broke my build"})
+	repo.waitTurn(3)
+	mu.Lock()
+	if got := repoViews[2].Signals; pullCalls != calls || len(got) != 1 || got[0].Text != "this broke my build" {
+		t.Fatalf("%d model calls after the end, the repository saw %+v", pullCalls-calls, got)
 	}
-	time.Sleep(time.Second)
-	if st := repo.state(); st.Turn != 2 || len(st.Pending) != 0 {
-		t.Fatalf("a comment after the end woke the repository: %+v", st)
-	}
+	mu.Unlock()
 
 	// Reopened: it is followed again, and can end again.
 	set(func() { pr.State = "open"; next = restateobj.Decision{Assessment: "back"} })
@@ -192,7 +191,7 @@ func TestE2EPullRequestWaitsReportsAndEnds(t *testing.T) {
 	repo.waitFor("the reopened pull request", func(st restateobj.MatterState) bool { return st.Followed[7].Assessment == "back" })
 	set(func() { pr.State = "closed" })
 	pull.send(restateobj.Signal{DeliveryID: "close", Event: "pull_request", Action: "closed"})
-	repo.waitTurn(3)
+	repo.waitTurn(4)
 }
 
 func TestE2ERepositoryStopsWhenRemoved(t *testing.T) {
