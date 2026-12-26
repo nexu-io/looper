@@ -129,9 +129,9 @@ For GitHub live sandbox tests, prefer `LOOPER_E2E_GITHUB_SANDBOX_REPO`; `LOOPER_
    - A short description of the change and motivation
    - A link to the related issue, if any
    - Notes on testing and any user-facing impact
-5. Be responsive to review feedback. Push fixes as additional commits; we'll squash on merge if appropriate.
+5. Be responsive to review feedback. Push fixes as additional commits; they are squashed on merge.
 
-CI (`.github/workflows/ci.yml`) must be green before a PR can merge.
+Merging is automatic. The Looper GitHub App (`looper-rsi`) reviews every pull request that is not a draft. Once it approves the latest commit and CI (`.github/workflows/ci.yml`) is green, it puts the pull request into the merge queue, which tests it together with the newest `main` and merges it. Nobody else can merge, including administrators. A new commit needs a new approval. Resolve all review discussions, or the merge waits for them.
 
 ## Reporting bugs
 
