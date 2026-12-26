@@ -38,9 +38,9 @@ Restate Ingress (:8080) ──► ItemLedger/<github:owner/repo:pr#N> (Virtual O
 
 ## Safety Boundaries
 
-- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked` whenever `Shadow == true`. Bare mirrors hard-disable push (`no_push`), and `CharterGuard` rejects mutating actions and `.github/workflows/` modifications.
+- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked` whenever `Shadow == true`. Bare mirrors hard-disable push (`no_push`), and `CharterGuard` rejects mutating actions.
 - **Secret Hygiene**: `setup-app` saves GitHub App credentials with `0700` directory and `0600` file permissions and never prints or logs `pem`, `webhook_secret`, or `client_secret`.
-- **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Codex runs with `sandbox="read-only"`, `sandboxPolicy={type:"readOnly", networkAccess:false}`, `approvalPolicy="untrusted"`, `approvalsReviewer="user"`, and fail-closed approval rejection.
+- **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only the checkout and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
 - **Reference Repo Untouched**: `--reference-repo` is passed strictly to `git clone --bare --reference-if-able` and never mutated.
 
 ## Usage

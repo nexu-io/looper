@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -64,8 +65,12 @@ func TestRealCodexAppServerHandshake(t *testing.T) {
 	}
 	t.Logf("Verified non-LLM thread/list RPC: returned %d thread(s), nextCursor=%v", len(listResp.Data), listResp.NextCursor != nil)
 
+	cwd, err := os.Getwd() // not a temp directory: the permission profile denies those
+	if err != nil {
+		t.Fatal(err)
+	}
 	thrResp, err := client.StartThread(ctx, ThreadStartParams{
-		Cwd:                   "/tmp",
+		Cwd:                   cwd,
 		DeveloperInstructions: "Read-only handshake probe.",
 	})
 	if err != nil {
