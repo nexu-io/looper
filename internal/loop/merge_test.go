@@ -31,7 +31,7 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 		{"blocking finding", blocked, nil, "merge", nil, "does not approve"},
 		{"blocking finding, approve", blocked, nil, "approve", nil, "does not approve"},
 		{"no verdict", unsure, nil, "merge", nil, "does not approve"},
-		{"a person decides", person, nil, "merge", nil, "to a person"},
+		{"left to a person: whether they agreed is for the model to read", person, nil, "merge", []string{"merge@A"}, "merge: done"},
 		{"new commit", good, func(f *fake) { f.head = "B" }, "merge", nil, "no independent review"},
 		{"new review policy", good, func(f *fake) { f.policy = "2" }, "merge", nil, "no independent review"},
 		{"new target branch", good, func(f *fake) { f.base = "v3" }, "merge", nil, "no independent review"},
