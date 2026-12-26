@@ -180,8 +180,13 @@ func (l *Loop) runReviews(m ledger.Matter, st *state) error {
 			return err
 		}
 		head, _, _ := strings.Cut(asked.Commit, "@")
-		// The review may have been asked for before the push it is about was reported.
-		replaced := len(pushes) > 0 && pushes[len(pushes)-1].Seen.After(e.Seen) && pushes[len(pushes)-1].Commit != head
+		// The review may have been asked for before the push it is about was reported, and pushes
+		// can be reported in the wrong order.
+		replaced := false
+		if len(pushes) > 0 {
+			last := slices.MaxFunc(pushes, func(a, b ledger.Fact) int { return a.At.Compare(b.At) })
+			replaced = last.Seen.After(e.Seen) && last.Commit != head
+		}
 		l.startReview(m, e, replaced)
 	}
 	return nil

@@ -33,6 +33,7 @@ type fake struct {
 	actOff  bool
 	base    string
 	draft   bool
+	updated time.Time
 	noMerge bool           // people merge into this branch
 	acted   []string       // path@commit
 	posted  map[string]int // matter and text -> how often
@@ -61,7 +62,7 @@ func newFake(t *testing.T) *fake {
 func (f *fake) Present(context.Context, ledger.Matter, []string) (Present, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return Present{Goals: "be good", Now: "now", Head: f.head}, nil
+	return Present{Goals: "be good", Now: "now", Head: f.head, Updated: f.updated}, nil
 }
 func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	f.mu.Lock()
@@ -69,7 +70,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft, MayMerge: !f.noMerge}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft, Updated: f.updated}, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
@@ -91,6 +92,7 @@ func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (strin
 		return "", err
 	}
 	f.mu.Lock()
+	f.updated = time.Now()
 	f.acted = append(f.acted, s.Request.Path+"@"+now.Head)
 	f.posted[m.String()+" "+s.Text]++
 	f.mu.Unlock()

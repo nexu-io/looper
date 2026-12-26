@@ -14,11 +14,12 @@ import (
 
 // Present is a matter as GitHub shows it now.
 type Present struct {
-	Goals  string            // LOOPER.md, or what stands in for it
-	You    string            // the account Looper posts as
-	People map[string]string // login -> repository permission
-	Now    any               // shown as JSON
-	Head   string            // the current commit of a pull request
+	Goals   string            // LOOPER.md, or what stands in for it
+	You     string            // the account Looper posts as
+	People  map[string]string // login -> repository permission
+	Now     any               // shown as JSON
+	Head    string            // the current commit of a pull request
+	Updated time.Time         // when a pull request last changed
 
 	Requests []string // what may be done to it on GitHub
 
@@ -31,7 +32,7 @@ const (
 
 // prompt shows the matter's facts, oldest first so that most of it stays the same from one look
 // to the next, and then the present.
-func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error) {
+func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present, err error) {
 	isNew := map[string]bool{}
 	for _, f := range st.news {
 		isNew[f.ID] = true
@@ -47,7 +48,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 		}
 		f, err := l.Ledger.Read(m, e)
 		if err != nil {
-			return "", "", err
+			return "", present, err
 		}
 		s := render(f, isNew[f.ID])
 		room -= len(s)
@@ -57,12 +58,12 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 		}
 	}
 	slices.Reverse(shown)
-	present, err := l.World.Present(l.ctx, m, who)
+	present, err = l.World.Present(l.ctx, m, who)
 	if err != nil {
-		return "", "", err
+		return "", present, err
 	}
 	if err := l.writeIndex(m.Repo); err != nil {
-		return "", "", err
+		return "", present, err
 	}
 
 	folder := "repo"
@@ -78,7 +79,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 	}
 	now, err := json.Marshal(map[string]any{"you": present.You, "people": present.People, "actionsThatHappen": acts, "github": present.Now})
 	if err != nil {
-		return "", "", err
+		return "", present, err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
@@ -89,7 +90,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 	if len(present.Requests) > 0 {
 		fmt.Fprintf(&b, "\n# Requests you can make\n\n%s\n", strings.Join(present.Requests, "\n"))
 	}
-	return b.String(), present.Head, nil
+	return b.String(), present, nil
 }
 
 func render(f ledger.Fact, isNew bool) string {

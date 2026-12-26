@@ -76,7 +76,13 @@ func TestADecisionMadeEarlyNeedsACleanReview(t *testing.T) {
 		"human":       {change: func(o *codexrpc.Opinion) { o.Decider = "human" }},
 		"not enough":  {change: func(o *codexrpc.Opinion) { o.Enough = false }},
 		"not approve": {change: func(o *codexrpc.Opinion) { o.Verdict = "comment" }},
-		"a comment":   {during: func(f *fake, l *Loop) { f.add(l, pr, "c", "comment", "wait, do not merge") }},
+		"a failed check nobody waits for": {during: func(f *fake, l *Loop) {
+			if _, err := f.l.Add(pr, ledger.Fact{ID: "ci", Kind: "ci-failed", At: time.Now(), Commit: "A"}); err != nil {
+				f.t.Fatal(err)
+			}
+		}},
+		"a comment not reported yet": {during: func(f *fake, _ *Loop) { f.mu.Lock(); defer f.mu.Unlock(); f.updated = time.Now() }},
+		"a comment":                  {during: func(f *fake, l *Loop) { f.add(l, pr, "c", "comment", "wait, do not merge") }},
 		"a comment at the last moment": {during: func(f *fake, l *Loop) {
 			time.Sleep(14*time.Second + 999*time.Millisecond)
 			f.add(l, pr, "c", "comment", "wait, do not merge")
@@ -143,6 +149,30 @@ func TestOnlyTheNewestCodeIsReviewed(t *testing.T) {
 		pass(5 * time.Minute)
 		if f.reviews() != start+2 || f.most != 1 || f.count(pr, kindReview) != 2 || f.count(pr, kindReviewFailed) != 1 {
 			t.Fatal(f.reviews(), f.most, f.kinds(pr))
+		}
+	})
+}
+
+func TestPushesReportedInTheWrongOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.reading, f.review = time.Minute, func() (*codexrpc.Opinion, error) { return clean(), nil }
+		l, stop := f.run()
+		defer stop()
+		before := time.Now()
+		pass(time.Second)
+		f.push(l, "C")
+		pass(5 * time.Second)
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "late", Kind: kindPushed, At: before, Commit: "B"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Wake(pr); err != nil {
+			t.Fatal(err)
+		}
+		pass(5 * time.Minute)
+		if f.reviews() != 1 || f.count(pr, kindReview) != 1 {
+			t.Fatal(f.reviews(), f.kinds(pr))
 		}
 	})
 }

@@ -35,13 +35,14 @@ type Step struct {
 
 // Judgment is the model's answer each time it looks at a matter.
 type Judgment struct {
-	Assessment       string   `json:"assessment"`
-	Steps            []Step   `json:"steps"`
-	WaitingFor       []string `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
-	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
-	Head             string   `json:"head,omitempty"`   // set by code: the commit it was looking at
-	Through          string   `json:"through"`          // set by code: the last fact it could know of
-	Tokens           int64    `json:"tokens"`           // set by code
+	Assessment       string    `json:"assessment"`
+	Steps            []Step    `json:"steps"`
+	WaitingFor       []string  `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
+	NextCheckMinutes int       `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
+	Head             string    `json:"head,omitempty"`   // set by code: the commit it was looking at
+	Updated          time.Time `json:"updated,omitzero"` // set by code: when that pull request had last changed
+	Through          string    `json:"through"`          // set by code: the last fact it could know of
+	Tokens           int64     `json:"tokens"`           // set by code
 }
 
 // Kinds of facts written here. The rest come from channels.
@@ -384,7 +385,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if n := len(st.entries); n > 0 {
 		through = st.entries[n-1].Name
 	}
-	prompt, head, err := l.prompt(m, st)
+	prompt, present, err := l.prompt(m, st)
 	if err != nil {
 		return again, err // GitHub could not be read; nothing was spent
 	}
@@ -405,7 +406,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if m.Number == 0 && j.NextCheckMinutes <= 0 {
 		j.NextCheckMinutes = int(maxCheck / time.Minute) // a repository is never over
 	}
-	j.Through, j.Tokens, j.Head = through, tokens, head
+	j.Through, j.Tokens, j.Head, j.Updated = through, tokens, present.Head, present.Updated
 	raw, err := json.MarshalIndent(j, "", " ")
 	if err != nil {
 		return again, err

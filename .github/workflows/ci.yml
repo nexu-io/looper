@@ -19,8 +19,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # When nothing was merged since the pull request was tested, the queue holds the very same files.
-      # Only a passed run of this pull request's current commit counts. Whatever is unclear is tested.
+      # If the queue holds the very same files the pull request was tested with, testing them again tells
+      # nothing new. That is so whenever the git tree is the same, whatever the base or the group. Only a
+      # passed run of the current commit counts, and whatever is unclear is tested.
       - name: Look for a passed test of the same files
         id: same
         if: github.event_name == 'merge_group'

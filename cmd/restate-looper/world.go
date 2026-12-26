@@ -35,11 +35,13 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		raw, _ := os.ReadFile(filepath.Join(w.workDir, "goals", owner+"__"+repo+".md"))
 		p.Goals = string(raw)
 	}
-	pull, mayMerge := false, false
+	mayMerge := false
+	var now ghclient.Status
 	if m.Number != 0 {
-		if _, pull, _, _, _, err = w.OpenState(ctx, owner, repo, m.Number); err != nil {
+		if now, err = w.Status(ctx, owner, repo, m.Number); err != nil {
 			return p, err
 		}
+		p.Updated = now.Updated // read before the rest, so nothing in between is missed
 	}
 	switch {
 	case m.Number == 0:
@@ -51,7 +53,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		for _, pr := range s.OpenPRs {
 			who = append(who, pr.Author)
 		}
-	case pull:
+	case now.Pull:
 		v, err := w.ViewPR(ctx, owner, repo, m.Number)
 		if err != nil {
 			return p, err
@@ -66,7 +68,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		p.Now, who = v, append(who, v.Author)
 	}
 	if w.CanAct(m.Repo) {
-		p.Requests = ghclient.Requests(m.Number, pull, mayMerge)
+		p.Requests = ghclient.Requests(m.Number, now.Pull, mayMerge)
 	}
 	for _, login := range who {
 		if _, done := p.People[login]; done || login == "" {
@@ -81,7 +83,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
-	s.Open, s.Pull, s.Draft, s.Head, s.Base, err = w.OpenState(ctx, owner, repo, m.Number)
+	s.Status, err = w.Status(ctx, owner, repo, m.Number)
 	s.MayMerge = s.Pull && w.MayMerge(m.Repo, s.Base)
 	return s, final(err)
 }

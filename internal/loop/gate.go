@@ -33,12 +33,7 @@ type World interface {
 
 // State is what a step depends on.
 type State struct {
-	Open bool
-	Pull bool
-	Head string // the current commit of a pull request
-
-	Base     string // the branch it goes into
-	Draft    bool
+	ghclient.Status
 	MayMerge bool // Looper may approve and merge into this pull request's branch
 }
 
@@ -77,7 +72,7 @@ func (st *state) unconfirmed() string {
 		switch {
 		case f.Kind == kindReview || f.Kind == kindReviewFailed:
 			result = &st.news[i]
-		case st.wakes(f):
+		case st.wakes(f) || f.Kind == "ci-failed" && f.Commit == st.last.Head:
 			return overtaken
 		}
 	}
@@ -96,6 +91,15 @@ func (st *state) unconfirmed() string {
 	return ""
 }
 
+// released says whether an earlier step that waited for the review was carried out.
+func (st *state) released() bool {
+	return slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
+		id, i, _ := strings.Cut(e.ID, ".")
+		n, err := strconv.Atoi(i)
+		return id == st.lastAt.ID && err == nil && strings.HasPrefix(e.Kind, "did-") && st.last.Steps[n].AfterReview
+	})
+}
+
 func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
 	var f ledger.Fact
 	tried, _, err := l.before(m, st, id)
@@ -105,6 +109,17 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 	if step.AfterReview && !tried {
 		if why := st.unconfirmed(); why != "" {
 			return l.record(m, ledger.Fact{ID: id, Kind: kindNotDone, Quiet: true, Text: step.Action + ": " + why})
+		}
+		// Somebody may have spoken without it being reported yet. What Looper does itself moves the
+		// time too, so only the first step that waited is held against it.
+		if !st.released() {
+			now, err := try(l, func() (State, error) { return l.World.State(l.ctx, m) })
+			if err != nil && !errors.Is(err, ErrFinal) {
+				return err
+			}
+			if err != nil || !now.Updated.Equal(st.last.Updated) {
+				return l.record(m, ledger.Fact{ID: id, Kind: kindNotDone, Quiet: true, Text: step.Action + ": " + overtaken})
+			}
 		}
 	}
 	if time.Since(st.lastAt.Seen) > staleAfter {
