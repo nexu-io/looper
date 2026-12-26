@@ -939,8 +939,8 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 		if err != nil {
 			return nil, err
 		}
-		if res.Status == TurnStatusFailed {
-			msg := "codex review turn failed"
+		if res.Status != TurnStatusCompleted {
+			msg := fmt.Sprintf("codex review turn ended as %q", res.Status)
 			if res.Error != nil && res.Error.Message != "" {
 				msg = res.Error.Message
 			}

@@ -19,4 +19,5 @@ Non-negotiable hard boundaries enforced by `restate-looper` for `nexu-io/looper`
 
 5. **Bounded Spend & Retries**
    - Every `(repo, pr, head_sha, policy_hash)` is reviewed at most once on success.
+   - An attempt is one whole review, which may take two model turns; the shared quota is charged for both.
    - Attempts per `head_sha` and global token/API rate budgets are enforced durably before invoking any model executor.
