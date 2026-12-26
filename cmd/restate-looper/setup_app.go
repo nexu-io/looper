@@ -118,7 +118,7 @@ func buildAppManifest(name, webhookURL string, port int, callbackURL ...string) 
 			"contents":      "write",
 			"issues":        "write",
 			"pull_requests": "write",
-			"checks":        "read",
+			"checks":        "write",
 			"statuses":      "read",
 			"metadata":      "read",
 		},
@@ -130,6 +130,7 @@ func buildAppManifest(name, webhookURL string, port int, callbackURL ...string) 
 			"pull_request_review_comment",
 			"check_suite",
 			"check_run",
+			"push",
 		},
 	}, nil
 }

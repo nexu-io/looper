@@ -17,6 +17,7 @@ import (
 	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
+	"restate-looper/internal/loop"
 )
 
 func main() {
@@ -134,6 +135,13 @@ func runServe(args []string) (err error) {
 	defer rt.Close()
 
 	ch.self = rt.GHClient.Login()
+	ch.pushed = func(repo, ref, sha, by string) error {
+		err := final(rt.GHClient.Queued(ctx, repo, ref, sha, by))
+		if errors.Is(err, loop.ErrFinal) {
+			return fmt.Errorf("%w: %w", errBadEvent, err)
+		}
+		return err
+	}
 	l := newLoop(rt, facts, *policiesDir, *model, *workDir)
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce

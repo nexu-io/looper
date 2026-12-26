@@ -65,7 +65,7 @@ func TestSetupAppManifestJSONAndOrgActionURL(t *testing.T) {
 		"contents":      "write",
 		"issues":        "write",
 		"pull_requests": "write",
-		"checks":        "read",
+		"checks":        "write",
 		"statuses":      "read",
 		"metadata":      "read",
 	}
@@ -86,6 +86,7 @@ func TestSetupAppManifestJSONAndOrgActionURL(t *testing.T) {
 		"pull_request_review_comment",
 		"check_suite",
 		"check_run",
+		"push",
 	}
 	if strings.Join(manifest.DefaultEvents, ",") != strings.Join(wantEvents, ",") {
 		t.Fatalf("default_events mismatch:\ngot:  %v\nwant: %v", manifest.DefaultEvents, wantEvents)

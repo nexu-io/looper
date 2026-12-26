@@ -125,7 +125,7 @@ func (c *Client) Approve(ctx context.Context, owner, repo string, number int, he
 		}
 		for _, r := range page {
 			if r.GetUser().GetLogin() == c.Login() && r.GetState() == "APPROVED" && r.GetCommitID() == head {
-				return r.GetHTMLURL(), nil
+				return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
 			}
 		}
 		if resp.NextPage == 0 {
@@ -139,7 +139,7 @@ func (c *Client) Approve(ctx context.Context, owner, repo string, number int, he
 	if err != nil {
 		return "", fmt.Errorf("approve: %w", err)
 	}
-	return r.GetHTMLURL(), nil
+	return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
 }
 
 // Merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
@@ -188,16 +188,17 @@ func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int
 	if pr.State != "OPEN" {
 		return "", fmt.Errorf("%w: it is no longer open", ErrRefused)
 	}
+	// The check goes first and each part is tried whatever the others say: any of them can stop it.
 	vars := map[string]any{"id": pr.ID}
+	errs := []error{c.setCheck(ctx, owner, repo, base, head, false)}
 	if pr.AutoMergeRequest != nil {
-		if err := c.graphQL(ctx, owner+"/"+repo, mutNoAuto, vars, nil); err != nil {
-			return "", err
-		}
+		errs = append(errs, c.graphQL(ctx, owner+"/"+repo, mutNoAuto, vars, nil))
 	}
 	if pr.MergeQueueEntry != nil {
-		if err := c.graphQL(ctx, owner+"/"+repo, mutDequeue, vars, nil); err != nil {
-			return "", err
-		}
+		errs = append(errs, c.graphQL(ctx, owner+"/"+repo, mutDequeue, vars, nil))
 	}
-	return "it will not be merged for now", nil
+	if err := errors.Join(errs...); err != nil {
+		return "", err
+	}
+	return "it will not be merged until it is approved again", nil
 }

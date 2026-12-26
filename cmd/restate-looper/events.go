@@ -27,6 +27,7 @@ type channel struct {
 	self   string          // our own account; its actions are recorded but wake nobody
 	repos  map[string]bool // lowercase owner/repo
 	wake   func(ledger.Matter) error
+	pushed func(repo, ref, sha, by string) error // told about every push
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -68,6 +69,9 @@ type checkItem struct {
 	PullRequests []struct {
 		Number int `json:"number"`
 	} `json:"pull_requests"`
+	App struct {
+		Slug string `json:"slug"`
+	} `json:"app"`
 }
 
 type eventPayload struct {
@@ -76,7 +80,8 @@ type eventPayload struct {
 		Login string `json:"login"`
 	} `json:"sender"`
 	Repository struct {
-		FullName string `json:"full_name"`
+		FullName      string `json:"full_name"`
+		DefaultBranch string `json:"default_branch"`
 	} `json:"repository"`
 	Issue       *eventItem `json:"issue"`
 	PullRequest *eventItem `json:"pull_request"`
@@ -89,6 +94,7 @@ type eventPayload struct {
 	} `json:"label"`
 	Reason  string `json:"reason"` // why it left the merge queue
 	Ref     string `json:"ref"`
+	After   string `json:"after"`
 	Commits []struct {
 		ID      string `json:"id"`
 		Message string `json:"message"`
@@ -144,6 +150,9 @@ func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f
 			numbers = append(numbers, pr.Number)
 		}
 		f.Kind, f.Link, f.Commit = ciKind(event, c), c.Link, c.HeadSHA
+		if c.App.Slug != "" {
+			f.By = c.App.Slug + "[bot]"
+		}
 		f.Text = strings.Join(strings.Fields(strings.Join([]string{event, c.Name, c.Status, c.Conclusion}, " ")), " ")
 	case p.Comment != nil && p.Action != "deleted":
 		kind := "comment"
@@ -207,13 +216,21 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	if !c.repos[repo] {
 		return false, nil
 	}
+	if event == "push" && c.pushed != nil {
+		if err := c.pushed(repo, p.Ref, p.After, p.Sender.Login); err != nil {
+			return false, err
+		}
+	}
+	if event == "workflow_run" || event == "workflow_job" || event == "push" && ghclient.IsQueueRef(p.Ref) {
+		return false, nil // checks and pull requests say the same
+	}
 	numbers, f := p.facts(event, guid, at)
 	if len(numbers) == 0 {
 		numbers = []int{0}
 	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
-		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, false); err != nil {
+		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, event == "push" && p.Ref != "refs/heads/"+p.Repository.DefaultBranch); err != nil {
 			return false, err
 		}
 	}

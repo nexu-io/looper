@@ -109,7 +109,7 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 func TestEventsBecomeFacts(t *testing.T) {
 	t.Parallel()
 	c, woken := newTestChannel(t)
-	const repo = `,"repository":{"full_name":"Nexu-IO/looper"}}`
+	const repo = `,"repository":{"full_name":"Nexu-IO/looper","default_branch":"main"}}`
 	for i, e := range []struct{ event, body string }{
 		{"pull_request", `{"action":"opened","sender":{"login":"ann"},"pull_request":{"number":7,"title":"T","body":"B","user":{"login":"ann"}}`},
 		{"issue_comment", `{"action":"created","sender":{"login":"bob"},"issue":{"number":7,"title":"T","pull_request":{}},"comment":{"id":5,"body":"please\nlook","user":{"login":"bob"},"html_url":"L"}`},
@@ -225,5 +225,37 @@ func TestCatchUp(t *testing.T) {
 	}
 	if !src.since[0].IsZero() || time.Since(src.since[1]) > 2*time.Hour {
 		t.Fatal(src.since)
+	}
+}
+
+// What checks and pull requests already say wakes nobody, and the queue's own branches are passed on.
+func TestEventsThatRepeatOthers(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	var pushed []string
+	c.pushed = func(repo, ref, sha, by string) error {
+		pushed = append(pushed, strings.Join([]string{repo, ref, sha, by}, " "))
+		return nil
+	}
+	for i, e := range []struct{ event, body string }{
+		{"workflow_run", `{"action":"completed","sender":{"login":"ann"}`},
+		{"workflow_job", `{"action":"queued","sender":{"login":"ann"}`},
+		{"push", `{"ref":"refs/heads/feat/x","after":"a","sender":{"login":"ann"}`},
+		{"push", `{"ref":"refs/heads/gh-readonly-queue/main/pr-7-abc","after":"b","sender":{"login":"github-merge-queue[bot]"}`},
+		{"check_run", `{"action":"completed","sender":{"login":"ann"},"check_run":{"name":"Looper","status":"completed","conclusion":"success","app":{"slug":"looper"},"pull_requests":[]}`},
+	} {
+		if _, err := c.Receive(e.event, fmt.Sprint(i), []byte(e.body+`,"repository":{"full_name":"nexu-io/looper","default_branch":"main"}}`), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*woken) != 0 || len(factsOf(t, c, 0)) != 2 {
+		t.Errorf("woken %v, facts %+v", *woken, factsOf(t, c, 0))
+	}
+	if want := []string{"nexu-io/looper refs/heads/feat/x a ann", "nexu-io/looper refs/heads/gh-readonly-queue/main/pr-7-abc b github-merge-queue[bot]"}; !slices.Equal(pushed, want) {
+		t.Errorf("passed on %q", pushed)
+	}
+	c.pushed = func(string, string, string, string) error { return errors.New("502") }
+	if _, err := c.Receive("push", "z", []byte(`{"ref":"refs/heads/x","repository":{"full_name":"nexu-io/looper"}}`), time.Now()); err == nil {
+		t.Error("a failure was forgotten instead of tried again")
 	}
 }
