@@ -37,8 +37,9 @@ type Reviewer struct {
 // maxAttempts bounds the reviews of one commit that may fail, paid or not.
 const maxAttempts = 100
 
-// covers names what a review was about: a commit, read under one version of the policy.
-func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash() }
+// covers names what a review was about: a commit and the branch it goes into, which together make
+// the diff, read under one version of the policy.
+func (r Reviewer) covers(head, base string) string { return head + "@" + r.PolicyHash() + "@" + base }
 
 // openReviews lists requests without a result.
 func (st *state) openReviews() (out []ledger.Entry) {
@@ -72,7 +73,7 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 	if !now.Pull {
 		return notDone("only a pull request has code to review"), nil
 	}
-	subject := l.Review.covers(now.Head)
+	subject := l.Review.covers(now.Head, now.Base)
 	earlier, err := l.facts(m, kindReviewAsked, kindReviewRun)
 	if err != nil {
 		return ledger.Fact{}, err
@@ -97,6 +98,31 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 		return notDone("reviewing this commit already failed %d times", n), nil
 	}
 	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
+}
+
+// reviewMissing says what the independent review of this commit lacks for approving or merging it.
+func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
+	reviews, err := l.facts(m, kindReview)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range slices.Backward(reviews) {
+		if f.Commit != l.Review.covers(now.Head, now.Base) {
+			continue
+		}
+		var o codexrpc.Opinion
+		if err := json.Unmarshal([]byte(f.Text), &o); err != nil {
+			return "", err
+		}
+		switch {
+		case o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }):
+			return "the independent review does not approve this commit", nil
+		case o.Decider != "looper":
+			return "the independent review leaves the decision to a person", nil
+		}
+		return "", nil
+	}
+	return "this commit has no independent review yet", nil
 }
 
 // failed reports whether a requested review ended without an opinion.
@@ -191,8 +217,8 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 		}
 		return err
 	}
-	if l.Review.covers(head) != asked.Commit {
-		return result(kindReviewFailed, "the review policy changed before the review started")
+	if l.Review.covers(head, req.BaseRef) != asked.Commit {
+		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
 	}
 	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {

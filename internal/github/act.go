@@ -13,16 +13,20 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// Comments, labels and new issues are the only writes ActIn allows.
+// Comments, labels and new issues are the only writes ActIn allows. MergeInto adds reviews and the
+// queries in merge.go.
 var allowedWrites = map[string]*regexp.Regexp{
 	http.MethodPost:   regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(labels|issues|issues/[0-9]+/(comments|labels))$`),
 	http.MethodPatch:  regexp.MustCompile(`^/repos/([^/]+/[^/]+)/labels/[^/]+$`),
 	http.MethodDelete: regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(issues/[0-9]+/)?labels/[^/]+$`),
 }
 
+var reviewPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls/[0-9]+/reviews$`)
+
 // actGuardTransport lets those through for the listed repos and blocks every other write.
 type actGuardTransport struct {
 	repos []string // lowercase owner/repo
+	merge []string // lowercase owner/repo:branch
 	next  http.RoundTripper
 }
 
@@ -30,14 +34,27 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if req.Method == http.MethodGet || req.Method == http.MethodHead {
 		return t.next.RoundTrip(req)
 	}
+	path := req.URL.EscapedPath()
+	if req.Method == http.MethodPost {
+		if path == graphQLPath && t.mayMergeIn(graphQLRepo(req.Context())) && allowedGraphQL(req) {
+			return t.next.RoundTrip(req)
+		}
+		if m := reviewPath.FindStringSubmatch(path); m != nil && t.mayMergeIn(m[1]) {
+			return t.next.RoundTrip(req)
+		}
+	}
 	var m []string
 	if allowed := allowedWrites[req.Method]; allowed != nil {
-		m = allowed.FindStringSubmatch(req.URL.EscapedPath())
+		m = allowed.FindStringSubmatch(path)
 	}
 	if m == nil || !slices.Contains(t.repos, strings.ToLower(m[1])) {
 		return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
 	}
 	return t.next.RoundTrip(req)
+}
+
+func (t *actGuardTransport) mayMergeIn(slug string) bool {
+	return slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, strings.ToLower(slug)+":") })
 }
 
 // CanAct reports whether Looper may comment, label and open issues in owner/repo.

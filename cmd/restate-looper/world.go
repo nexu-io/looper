@@ -40,7 +40,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 	}
 	pull := false
 	if m.Number != 0 {
-		if _, pull, _, err = w.OpenState(ctx, owner, repo, m.Number); err != nil {
+		if _, pull, _, _, err = w.OpenState(ctx, owner, repo, m.Number); err != nil {
 			return p, err
 		}
 	}
@@ -59,7 +59,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		if err != nil {
 			return p, err
 		}
-		p.Now, p.Head, who = v, v.HeadSHA, append(who, v.Author)
+		p.Now, p.Head, p.MayMerge, who = v, v.HeadSHA, w.MayMerge(m.Repo, v.Base), append(who, v.Author)
 	default:
 		v, err := w.ViewIssue(ctx, owner, repo, m.Number)
 		if err != nil {
@@ -80,7 +80,8 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
-	s.Open, s.Pull, s.Head, err = w.OpenState(ctx, owner, repo, m.Number)
+	s.Open, s.Pull, s.Head, s.Base, err = w.OpenState(ctx, owner, repo, m.Number)
+	s.MayMerge = s.Pull && w.MayMerge(m.Repo, s.Base)
 	return s, final(err)
 }
 
@@ -89,7 +90,7 @@ var refusals = []int{http.StatusForbidden, http.StatusNotFound, http.StatusNotAc
 // final marks what GitHub refused for good. Rate limits have their own error types.
 func final(err error) error {
 	var refused *gh.ErrorResponse
-	if errors.Is(err, ghclient.ErrWriteBlocked) || errors.Is(err, ghclient.ErrUnknownLabel) ||
+	if errors.Is(err, ghclient.ErrWriteBlocked) || errors.Is(err, ghclient.ErrUnknownLabel) || errors.Is(err, ghclient.ErrRefused) ||
 		errors.As(err, &refused) && slices.Contains(refusals, refused.Response.StatusCode) {
 		return errors.Join(loop.ErrFinal, err)
 	}
@@ -108,8 +109,19 @@ func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (str
 	return before, final(err)
 }
 
-func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, step loop.Step) (string, error) {
+func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now loop.State, step loop.Step) (string, error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
+	switch step.Action {
+	case "approve":
+		url, err := w.Approve(ctx, owner, repo, m.Number, now.Head, now.Base, step.Text)
+		return url, final(err)
+	case "merge":
+		how, err := w.Merge(ctx, owner, repo, m.Number, now.Head, now.Base)
+		return how, final(err)
+	case "cancel_merge":
+		how, err := w.CancelMerge(ctx, owner, repo, m.Number, now.Head, now.Base)
+		return how, final(err)
+	}
 	if step.Action == "label" {
 		if err := w.ChangeLabels(ctx, owner, repo, m.Number, step.Labels); err != nil {
 			return "", final(err)
@@ -150,7 +162,7 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "edit_label", "close", "fix"),
+			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "edit_label", "approve", "merge", "cancel_merge", "close", "fix"),
 			"to":     text, "why": text, "text": text, "labels": list(text),
 			"labelChange": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
 				"name": text, "newName": text, "description": text, "color": text, "remove": map[string]any{"type": "boolean"},

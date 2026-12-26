@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,9 @@ type ClientConfig struct {
 	Shadow *bool
 	// ActIn lists owner/repo where comments, labels and new issues are allowed even in shadow mode.
 	ActIn []string
+	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
+	// repository must be in ActIn too.
+	MergeInto []string
 	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
 	ReservedLabels []string
 	// BaseURL optionally overrides the GitHub REST API base URL (e.g., for httptest servers).
@@ -161,6 +165,7 @@ type Client struct {
 	token          string
 	authMode       string
 	actIn          []string
+	mergeInto      []string
 	reservedLabels []string
 }
 
@@ -334,6 +339,17 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 			reserved = append(reserved, prefix)
 		}
 	}
+	var mergeInto []string
+	for _, target := range cfg.MergeInto {
+		if target = strings.TrimSpace(target); target == "" {
+			continue
+		}
+		slug, branch, _ := strings.Cut(target, ":")
+		if slug = strings.ToLower(slug); branch == "" || !slices.Contains(actIn, slug) {
+			return nil, fmt.Errorf("MergeInto %q must be owner/repo:branch of a repository in ActIn", target)
+		}
+		mergeInto = append(mergeInto, slug+":"+branch)
+	}
 	if len(actIn) > 0 && (appCreds == nil || appCreds.Slug == "") {
 		// Any other token belongs to a person, and Looper must never speak as one.
 		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
@@ -385,7 +401,7 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 		}
 		if shadow {
 			// The transport itself refuses everything except comments and labels in ActIn repos.
-			rt = &actGuardTransport{repos: actIn, next: rt}
+			rt = &actGuardTransport{repos: actIn, merge: mergeInto, next: rt}
 		}
 		httpClient := &http.Client{
 			Timeout: timeout,
@@ -420,6 +436,7 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	return &Client{
 		Shadow:         shadow,
 		actIn:          actIn,
+		mergeInto:      mergeInto,
 		reservedLabels: reserved,
 		gh:             metaClient,
 		diffGH:         diffClient,

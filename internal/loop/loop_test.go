@@ -25,21 +25,24 @@ var (
 
 // fake is GitHub and the model. What it did survives a restart of the loop.
 type fake struct {
-	t      *testing.T
-	l      *ledger.Ledger
-	mu     sync.Mutex
-	open   bool
-	head   string
-	actOff bool
-	posted map[string]int // by key
-	paid   int            // reviews that were run
-	asked  map[ledger.Matter][]string
-	judge  func(m ledger.Matter, nth int, prompt string) (Judgment, error)
-	review func() (*codexrpc.Opinion, error)
-	during func() // while the pull request is being read
-	down   bool   // GitHub does not answer
-	policy string
-	cut    func() error
+	t       *testing.T
+	l       *ledger.Ledger
+	mu      sync.Mutex
+	open    bool
+	head    string
+	actOff  bool
+	base    string
+	noMerge bool           // people merge into this branch
+	acted   []string       // action@commit
+	posted  map[string]int // by key
+	paid    int            // reviews that were run
+	asked   map[ledger.Matter][]string
+	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
+	review  func() (*codexrpc.Opinion, error)
+	during  func() // while the pull request is being read
+	down    bool   // GitHub does not answer
+	policy  string
+	cut     func() error
 }
 
 func newFake(t *testing.T) *fake {
@@ -62,17 +65,18 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Open: f.open, Pull: true, Head: f.head}, nil
+	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
 	return "as it was before " + s.Text, f.cut()
 }
-func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, _ Step) (string, error) {
+func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, now State, s Step) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
 	}
 	f.mu.Lock()
+	f.acted = append(f.acted, s.Action+"@"+now.Head)
 	f.posted[m.String()+" "+key] = 1 // CommentOnce recognises the key in one thread
 	f.mu.Unlock()
 	return "done", f.cut()
@@ -84,7 +88,7 @@ func (f *fake) FetchPRMetadata(context.Context, string, string, int) (*ghclient.
 	if f.open {
 		state = "open"
 	}
-	return &ghclient.PRMetadata{Number: 7, State: state, HeadRefOID: f.head}, nil
+	return &ghclient.PRMetadata{Number: 7, State: state, HeadRefOID: f.head, BaseRefName: f.base}, nil
 }
 func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error) {
 	if f.during != nil {
@@ -409,7 +413,7 @@ func TestReviewsStopAfterTooManyPaidFailures(t *testing.T) {
 		defer stop()
 		for i := range maxAttempts - 3 { // it failed this often before
 			for _, r := range []ledger.Fact{{ID: "", Kind: kindReviewAsked}, {ID: ".run1", Kind: kindReviewRun}, {ID: ".result", Kind: kindReviewFailed}} {
-				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), l.Review.covers("A"), true
+				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), l.Review.covers("A", f.base), true
 				if _, err := f.l.Add(pr, r); err != nil {
 					t.Fatal(err)
 				}
@@ -900,9 +904,9 @@ type unsure struct {
 	tries atomic.Int32
 }
 
-func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, s Step) (string, error) {
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, s Step) (string, error) {
 	if u.tries.Add(1) == 1 {
 		return "", errors.New("timeout")
 	}
-	return u.fake.Act(ctx, m, key, since, s)
+	return u.fake.Act(ctx, m, key, since, now, s)
 }

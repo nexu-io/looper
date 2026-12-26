@@ -1,0 +1,161 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// mergeServer is a GitHub with one pull request.
+type mergeServer struct {
+	mu      sync.Mutex
+	pr      map[string]any
+	refuse  map[string]string // mutation -> error type
+	reviews []map[string]any
+	calls   []string
+	badAuth bool
+}
+
+func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/installation"):
+		_, _ = io.WriteString(w, `{"id":1}`)
+	case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+	case r.URL.Path == "/graphql":
+		s.badAuth = s.badAuth || r.Header.Get("Authorization") != "token t" // the App itself cannot read a pull request
+		var in struct {
+			Query     string
+			Variables map[string]any
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		if strings.HasPrefix(in.Query, "query") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": s.pr}}})
+			return
+		}
+		name := in.Query[strings.Index(in.Query, "{")+1:]
+		name = name[:strings.Index(name, "(")]
+		head, _ := in.Variables["head"].(string)
+		if in.Variables["id"] != "ID" || head != "" && !strings.Contains(in.Query, "pullRequestId:$id,expectedHeadOid:$head") {
+			name += " is not pinned"
+		}
+		s.calls = append(s.calls, name+" "+head)
+		if s.refuse[name] == "TIMEOUT" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if s.refuse[name] == "MOVED" { // to another branch, just now
+			s.pr["baseRefName"], s.refuse[name] = "main", "UNPROCESSABLE"
+		}
+		if kind := s.refuse[name]; kind != "" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{"type": kind, "message": name + " says no"}}})
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{}}`)
+	case r.Method == http.MethodGet:
+		_ = json.NewEncoder(w).Encode(s.reviews)
+	default:
+		var in map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		s.calls = append(s.calls, r.Method+" "+r.URL.Path+" "+in["event"].(string)+" "+in["commit_id"].(string))
+		s.reviews = append(s.reviews, map[string]any{"state": "APPROVED", "commit_id": in["commit_id"], "html_url": "u", "user": map[string]any{"login": "bot[bot]"}})
+		_, _ = io.WriteString(w, `{"html_url":"u"}`)
+	}
+}
+
+func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
+	ctx := context.Background()
+	key := generateTestRSAKeyPEM(t)
+	open := func(more map[string]any) map[string]any {
+		pr := map[string]any{"id": "ID", "state": "OPEN", "baseRefName": "v2/x", "headRefOid": "H", "isMergeQueueEnabled": true}
+		for k, v := range more {
+			pr[k] = v
+		}
+		return pr
+	}
+	merge := func(c *Client) (string, error) { return c.Merge(ctx, "O", "r", 5, "H", "v2/x") }
+	cancel := func(c *Client) (string, error) { return c.CancelMerge(ctx, "o", "r", 5, "H", "v2/x") }
+	approveTwice := func(c *Client) (string, error) {
+		if _, err := c.Approve(ctx, "o", "r", 5, "H", "v2/x", "fine"); err != nil {
+			return "", err
+		}
+		return c.Approve(ctx, "o", "r", 5, "H", "v2/x", "fine")
+	}
+	enqueue, auto := "enqueuePullRequest", "enablePullRequestAutoMerge"
+	for _, c := range []struct {
+		name   string
+		pr     map[string]any
+		refuse map[string]string
+		do     func(*Client) (string, error)
+		calls  []string
+		out    string
+		err    error
+	}{
+		{"queue", open(nil), nil, merge, []string{enqueue + " H"}, "in the merge queue", nil},
+		{"not ready for the queue", open(nil), map[string]string{enqueue: "UNPROCESSABLE"}, merge, []string{enqueue + " H", auto + " H"}, "GitHub merges it", nil},
+		{"no queue", open(map[string]any{"isMergeQueueEnabled": false}), nil, merge, []string{auto + " H"}, "GitHub merges it", nil},
+		{"nothing required", open(map[string]any{"isMergeQueueEnabled": false}), map[string]string{auto: "UNPROCESSABLE"}, merge, []string{auto + " H"}, "", ErrRefused},
+		{"already queued", open(map[string]any{"mergeQueueEntry": map[string]any{"id": "q"}}), nil, merge, nil, "in the merge queue", nil},
+		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, nil, "GitHub merges it", nil},
+		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "merged", nil},
+		{"new commit", open(map[string]any{"headRefOid": "I"}), nil, merge, nil, "", ErrRefused},
+		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, []string{enqueue + " H"}, "", ErrWriteBlocked},
+		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
+		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
+		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
+		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H"}, "u", nil},
+		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"disablePullRequestAutoMerge ", "dequeuePullRequest "}, "will not", nil},
+		{"cancel too late", open(map[string]any{"state": "MERGED"}), nil, cancel, nil, "", ErrRefused},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := &mergeServer{pr: c.pr, refuse: c.refuse}
+			srv := httptest.NewServer(s)
+			defer srv.Close()
+			cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r", "o/quiet"}, MergeInto: []string{"O/r:v2/x", "o/r:v3", ""}, DisableGHCLI: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.do(cl)
+			if !errors.Is(err, c.err) || (err == nil) != (c.err == nil) || !strings.HasPrefix(out, c.out) && !strings.Contains(out, c.out) || !slices.Equal(s.calls, c.calls) || s.badAuth {
+				t.Fatalf("%q %v, calls %q", out, err, s.calls)
+			}
+			// The transport itself refuses everything else.
+			if err := cl.graphQL(ctx, "o/r", `mutation{deleteRef(input:{refId:"x"}){clientMutationId}}`, nil, nil); !errors.Is(err, ErrWriteBlocked) {
+				t.Fatalf("another mutation went through: %v", err)
+			}
+			if err := cl.graphQL(ctx, "o/quiet", mutNoAuto, map[string]any{"id": "ID"}, nil); !errors.Is(err, ErrWriteBlocked) {
+				t.Fatalf("another repository went through: %v", err)
+			}
+			for _, path := range []string{"repos/o/quiet/pulls/5/reviews", "repos/o/r/pulls/5/merge", "repos/o/r/pulls/5/reviews/1/events"} {
+				req, _ := cl.writeGH.NewRequest("POST", path, nil)
+				if _, err := cl.writeGH.Do(ctx, req, nil); !errors.Is(err, ErrWriteBlocked) {
+					t.Fatalf("%s went through: %v", path, err)
+				}
+			}
+		})
+	}
+	s := &mergeServer{pr: open(nil), refuse: map[string]string{enqueue: "UNPROCESSABLE", auto: "TIMEOUT"}}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merge(cl); err == nil || errors.Is(err, ErrRefused) {
+		t.Fatalf("an outage after the queue refused must be tried again: %v", err)
+	}
+	if _, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, ActIn: []string{"o/r"}, MergeInto: []string{"o/other:main"}, DisableGHCLI: true}); err == nil {
+		t.Fatal("merging was allowed in a repository Looper may not act in")
+	}
+}

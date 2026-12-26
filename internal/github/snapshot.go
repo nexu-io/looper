@@ -210,20 +210,20 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	return v, err
 }
 
-// OpenState says whether an issue or pull request is open, and a pull request's current commit.
-func (c *Client) OpenState(ctx context.Context, owner, repo string, number int) (open, pull bool, head string, err error) {
+// OpenState says whether an issue or pull request is open, and a pull request's current commit and target branch.
+func (c *Client) OpenState(ctx context.Context, owner, repo string, number int) (open, pull bool, head, base string, err error) {
 	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
-		return false, false, "", fmt.Errorf("get #%d: %w", number, err)
+		return false, false, "", "", fmt.Errorf("get #%d: %w", number, err)
 	}
 	if open = it.GetState() == "open"; !it.IsPullRequest() {
-		return open, false, "", nil
+		return open, false, "", "", nil
 	}
 	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
-		return false, true, "", fmt.Errorf("get pull request #%d: %w", number, err)
+		return false, true, "", "", fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	return pr.GetState() == "open", true, pr.GetHead().GetSHA(), nil
+	return pr.GetState() == "open", true, pr.GetHead().GetSHA(), pr.GetBase().GetRef(), nil
 }
 
 const permissionTTL = time.Hour
