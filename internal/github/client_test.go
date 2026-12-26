@@ -285,6 +285,8 @@ func TestGitNeverUsesAPersonsLogin(t *testing.T) {
 	for name, file := range map[string][2]string{
 		"helper":  {".gitconfig", "[credential]\n\thelper = \"!f() { echo username=me; echo password=mine; }; f\"\n"},
 		"netrc":   {".netrc", "machine 127.0.0.1 login me password mine\n"},
+		"count":   {"none", ""},
+		"params":  {"none", ""},
 		"askpass": {"ask", "#!/bin/sh\necho mine\n"},
 	} {
 		home := t.TempDir()
@@ -293,8 +295,16 @@ func TestGitNeverUsesAPersonsLogin(t *testing.T) {
 		}
 		t.Setenv("HOME", home)
 		t.Setenv("GIT_ASKPASS", "")
-		if name == "askpass" {
+		header := "Authorization: Basic bWU6bWluZQ=="
+		switch name {
+		case "askpass":
 			t.Setenv("GIT_ASKPASS", filepath.Join(home, file[0]))
+		case "count":
+			t.Setenv("GIT_CONFIG_COUNT", "1")
+			t.Setenv("GIT_CONFIG_KEY_0", "http.extraHeader")
+			t.Setenv("GIT_CONFIG_VALUE_0", header)
+		case "params":
+			t.Setenv("GIT_CONFIG_PARAMETERS", "'http.extraHeader'='"+header+"'")
 		}
 		if _, err := git(t.Context(), "ls-remote", srv.URL+"/x.git"); err == nil {
 			t.Errorf("%s: expected a refusal", name)
