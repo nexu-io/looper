@@ -137,9 +137,9 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, _ codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, _ codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 			if err := f.cut(); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			f.mu.Lock()
 			f.paid++
@@ -154,17 +154,13 @@ func (f *fake) loop() *Loop {
 			f.readers--
 			f.mu.Unlock()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, 0, ctx.Err()
 			}
-			o := &codexrpc.Opinion{Verdict: "approve"}
-			var err error
-			if f.review != nil {
-				o, err = f.review()
+			if f.review == nil {
+				return &codexrpc.Opinion{Verdict: "approve"}, 0, nil
 			}
-			if err != nil {
-				return nil, err
-			}
-			return &codexrpc.ReviewReport{Opinion: *o}, nil
+			o, err := f.review()
+			return o, 0, err
 		}},
 	}
 }

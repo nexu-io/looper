@@ -154,17 +154,16 @@ var judgmentSchema = func() json.RawMessage {
 
 func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
 	w := world{rt.GHClient, workDir}
-	executor := &codexrpc.CodexReviewExecutor{Client: rt.CodexClient, PoliciesDir: policiesDir, Model: model}
 	return &loop.Loop{
 		Ledger: facts, World: w,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
 			Observer: w, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
-			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.
 				req.AuthorRole, _ = rt.GHClient.Permission(ctx, owner, repo, req.Author)
-				return executor.ReviewPR(ctx, req)
+				return rt.CodexClient.Review(ctx, req, policiesDir, model)
 			},
 		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {
@@ -179,8 +178,8 @@ func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir s
 			}
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
-			tokens, err = rt.CodexClient.AskJSON(ctx, codexrpc.AskRequest{
-				Instructions: string(policy), Prompt: prompt, Cwd: dir, Model: model, Schema: judgmentSchema,
+			tokens, err = rt.CodexClient.Ask(ctx, codexrpc.Question{
+				Instructions: string(policy), Prompt: prompt, Dir: dir, Model: model, Schema: judgmentSchema,
 			}, &j)
 			if err != nil {
 				return j, tokens, fmt.Errorf("after %d tokens: %w", tokens, err)

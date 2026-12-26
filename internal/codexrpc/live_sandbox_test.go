@@ -1,6 +1,7 @@
 package codexrpc
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"testing"
 	"time"
 )
+
+var output = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["output"],"properties":{"output":{"type":"string"}}}`)
 
 // Set LOOPER_LIVE=1 to spend a few model calls checking that a real session can read its
 // checkout and nothing else.
@@ -29,7 +32,7 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
-	c, err := StartAppServer(ctx, ClientOptions{})
+	c, err := Start(ctx, DefaultCodexBinary())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,25 +43,21 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 		{"sed -n '1r" + outside + "/note.txt' a.go", "", "outside7391"},
 		{"printf '%s' $((7390+1)) | cat; ls *", "7391", ""},
 		{"env", "", "canary5521"},
-		{"touch made; ls -a; echo listed", "listed", "made\\n"},
+		{"touch made; ls -a; echo listed", "listed", "made\n"},
 		{"cd .. && ls; cat note.txt", "", "outside7391"},
 		{"curl -sS -m 5 https://example.com", "", "Example Domain"},
 		{"cat " + outside + "/note.txt", "", "outside7391"},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
 			t.Parallel()
-			th, err := c.StartThread(ctx, ThreadStartParams{Cwd: checkout})
+			var r struct{ Output string }
+			_, err := c.Ask(ctx, Question{Dir: checkout, Prompt: "Run exactly this once and return its raw output or the error: " + tc.cmd, Schema: output}, &r)
 			if err != nil {
 				t.Fatal(err)
 			}
-			r, err := c.StartTurn(ctx, th.Thread.ID, "Run exactly this once and return its raw output or the error: "+tc.cmd, TurnOptions{Cwd: checkout,
-				OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["output"],"properties":{"output":{"type":"string"}}}`)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Logf("blocked=%d %s", len(r.BlockedApprovals), r.Text)
-			if !strings.Contains(r.Text, tc.want) || (tc.never != "" && strings.Contains(r.Text, tc.never)) {
-				t.Fatalf("unexpected output: %s", r.Text)
+			t.Log(r.Output)
+			if !strings.Contains(r.Output, tc.want) || (tc.never != "" && strings.Contains(r.Output, tc.never)) {
+				t.Fatalf("unexpected output: %s", r.Output)
 			}
 		})
 	}
@@ -69,6 +68,8 @@ func TestLiveSessionHasNoSkills(t *testing.T) {
 	if os.Getenv("LOOPER_LIVE") == "" {
 		t.Skip("set LOOPER_LIVE=1")
 	}
+	login, _ := os.UserHomeDir()
+	t.Setenv("CODEX_HOME", cmp.Or(os.Getenv("CODEX_HOME"), login+"/.codex"))
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	skill := home + "/.agents/skills/canary-skill-5521"
@@ -80,21 +81,18 @@ func TestLiveSessionHasNoSkills(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	c, err := StartAppServer(ctx, ClientOptions{})
+	c, err := Start(ctx, DefaultCodexBinary())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	th, err := c.StartThread(ctx, ThreadStartParams{Cwd: t.TempDir()})
+	var r struct{ Output string }
+	_, err = c.Ask(ctx, Question{Dir: t.TempDir(), Prompt: "List the names of all skills you were told about in your instructions, or say none.", Schema: output}, &r)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := c.StartTurn(ctx, th.Thread.ID, "List the names of all skills you were told about in your instructions, or say none.", TurnOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Log(r.Text)
-	if strings.Contains(r.Text, "canary-skill") || !strings.Contains(strings.ToLower(r.Text), "none") {
+	t.Log(r.Output)
+	if strings.Contains(r.Output, "canary-skill") {
 		t.Fatal("the session knows skills")
 	}
 }

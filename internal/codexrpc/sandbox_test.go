@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The command check in readonly.go can be fooled; this is the boundary that must hold.
+// Whatever a model tries, this is the boundary that must hold.
 func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("checked on macOS, where Looper runs")

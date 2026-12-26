@@ -225,7 +225,7 @@ type runtimeConfig struct {
 type appRuntime struct {
 	GHClient    *ghclient.Client
 	Mirrors     *ghclient.MirrorManager
-	CodexClient *codexrpc.AppServerClient
+	CodexClient *codexrpc.Client
 }
 
 func (r *appRuntime) Close() {
@@ -270,7 +270,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		Mirrors:  mirrors,
 	}
 
-	rt.CodexClient, err = codexrpc.StartAppServer(ctx, codexrpc.ClientOptions{Binary: cfg.CodexBin})
+	rt.CodexClient, err = codexrpc.Start(ctx, cfg.CodexBin)
 	if err != nil {
 		return nil, fmt.Errorf("start shared codex app-server: %w", err)
 	}

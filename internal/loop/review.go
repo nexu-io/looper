@@ -30,7 +30,7 @@ type WorktreePreparer interface {
 type Reviewer struct {
 	Observer   PRObserver
 	Worktrees  WorktreePreparer // nil skips the checkout
-	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error)
+	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
 	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
 
@@ -306,15 +306,15 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if !ok {
 		return errNoCalls
 	}
-	report, err := l.Review.run(ctx, req)
+	opinion, tokens, err := l.Review.run(ctx, req)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}
-	raw, err := json.MarshalIndent(report.Opinion, "", " ")
+	raw, err := json.MarshalIndent(opinion, "", " ")
 	if err != nil {
 		return err
 	}
-	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, report.Tokens)
+	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, tokens)
 	return result(kindReview, string(raw))
 }
 
@@ -382,7 +382,7 @@ func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req
 }
 
 // run turns a panic into an error, like judge.
-func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest) (report *codexrpc.ReviewReport, err error) {
+func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("panic: %v", p)
