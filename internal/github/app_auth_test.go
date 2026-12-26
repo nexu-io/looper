@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -136,7 +135,6 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 		installLookups atomic.Int64
 		tokenMints     atomic.Int64
 		issueListCalls atomic.Int64
-		reviewPosts    atomic.Int64
 		commentPosts   atomic.Int64
 	)
 
@@ -209,25 +207,6 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 		})
 	})
 
-	mux.HandleFunc("/repos/nexu-io/looper/pulls/719/reviews", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		reviewPosts.Add(1)
-		body, _ := io.ReadAll(r.Body)
-		if !strings.Contains(string(body), "Advisory review") {
-			t.Errorf("unexpected review body: %s", string(body))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":       55501,
-			"state":    "COMMENTED",
-			"html_url": "https://github.com/nexu-io/looper/pull/719#pullrequestreview-55501",
-		})
-	})
-
 	mux.HandleFunc("/repos/nexu-io/looper/issues/715/comments", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -285,21 +264,14 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 	}
 
 	// Write methods MUST fail closed with ErrWriteBlocked when Shadow == true.
-	if _, err := shadowClient.PostReview(context.Background(), "nexu-io", "looper", 719, ReviewPublishRequest{
-		Body:  "Advisory review",
-		Event: "COMMENT",
-	}); !errors.Is(err, ErrWriteBlocked) {
-		t.Fatalf("expected ErrWriteBlocked from PostReview in shadow mode, got %v", err)
-	}
 	if _, err := shadowClient.PostComment(context.Background(), "nexu-io", "looper", 715, "Triage plan"); !errors.Is(err, ErrWriteBlocked) {
 		t.Fatalf("expected ErrWriteBlocked from PostComment in shadow mode, got %v", err)
 	}
-	if reviewPosts.Load() != 0 || commentPosts.Load() != 0 {
-		t.Fatalf("expected 0 write HTTP calls in shadow mode, got reviews=%d comments=%d",
-			reviewPosts.Load(), commentPosts.Load())
+	if commentPosts.Load() != 0 {
+		t.Fatalf("expected no write HTTP calls in shadow mode, got %d", commentPosts.Load())
 	}
 
-	// 2. Explicit Shadow == false client: PostReview and PostComment succeed via GitHub App auth.
+	// 2. Explicit Shadow == false client: PostComment succeeds via GitHub App auth.
 	writeClient, err := NewClient(context.Background(), ClientConfig{
 		AppCredsPath: credsPath,
 		Shadow:       BoolPtr(false),
@@ -313,21 +285,6 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 		t.Fatalf("expected writeClient.Shadow == false")
 	}
 
-	rev, err := writeClient.PostReview(context.Background(), "nexu-io", "looper", 719, ReviewPublishRequest{
-		CommitID: "abc123",
-		Body:     "Advisory review from looper-rsi",
-		Event:    "COMMENT",
-		Comments: []ReviewCommentDraft{
-			{Path: "internal/foo.go", Line: 10, Body: "Check error handling."},
-		},
-	})
-	if err != nil {
-		t.Fatalf("PostReview(Shadow=false): %v", err)
-	}
-	if rev.ID != 55501 || rev.State != "COMMENTED" {
-		t.Fatalf("unexpected PublishedReview: %+v", rev)
-	}
-
 	cm, err := writeClient.PostComment(context.Background(), "nexu-io", "looper", 715, "RSI triage complete.")
 	if err != nil {
 		t.Fatalf("PostComment(Shadow=false): %v", err)
@@ -335,8 +292,7 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 	if cm.ID != 55502 {
 		t.Fatalf("unexpected PublishedComment: %+v", cm)
 	}
-	if reviewPosts.Load() != 1 || commentPosts.Load() != 1 {
-		t.Fatalf("expected 1 review POST and 1 comment POST, got reviews=%d comments=%d",
-			reviewPosts.Load(), commentPosts.Load())
+	if commentPosts.Load() != 1 {
+		t.Fatalf("expected 1 comment POST, got %d", commentPosts.Load())
 	}
 }

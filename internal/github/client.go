@@ -36,7 +36,7 @@ type ClientConfig struct {
 	// Takes precedence over AppCredsPath and Token.
 	AppCreds *AppCredentials
 	// Shadow enforces strict read-only shadow mode when nil or true (default: true).
-	// Write methods (PostReview, PostComment) and non-GET/HEAD requests are
+	// PostComment and non-GET/HEAD requests are
 	// strictly gated behind Shadow == false.
 	Shadow *bool
 	// ActIn lists owner/repo where comments and labels are allowed even in shadow mode.
@@ -143,29 +143,6 @@ type IssueSummary struct {
 	Recent        []CommentSummary `json:"recentComments,omitempty"` // set in repo snapshots
 	CreatedAt     time.Time        `json:"createdAt"`
 	UpdatedAt     time.Time        `json:"updatedAt"`
-}
-
-// ReviewCommentDraft represents an inline line comment submitted with PostReview.
-type ReviewCommentDraft struct {
-	Path string `json:"path"`
-	Line int    `json:"line"`
-	Body string `json:"body"`
-}
-
-// ReviewPublishRequest specifies a PR review to publish when Shadow == false.
-type ReviewPublishRequest struct {
-	CommitID string               `json:"commitId,omitempty"`
-	Body     string               `json:"body"`
-	Event    string               `json:"event"` // COMMENT, APPROVE, REQUEST_CHANGES
-	Comments []ReviewCommentDraft `json:"comments,omitempty"`
-}
-
-// PublishedReview represents the response from GitHub after creating a PR review.
-type PublishedReview struct {
-	ID          int64     `json:"id"`
-	State       string    `json:"state"`
-	HTMLURL     string    `json:"htmlUrl"`
-	SubmittedAt time.Time `json:"submittedAt"`
 }
 
 // PublishedComment represents the response from GitHub after creating an issue/PR comment.
@@ -655,55 +632,6 @@ func (c *Client) ListOpenIssues(ctx context.Context, owner, repo string, limit i
 		opts.Page = resp.NextPage
 	}
 	return out, nil
-}
-
-// PostReview publishes a pull request review on GitHub.
-// Strictly gated behind Shadow == false; returns ErrWriteBlocked in shadow mode.
-func (c *Client) PostReview(ctx context.Context, owner, repo string, prNum int, req ReviewPublishRequest) (*PublishedReview, error) {
-	if c.Shadow {
-		return nil, fmt.Errorf("%w: PostReview on %s/%s#%d requires Shadow == false", ErrWriteBlocked, owner, repo, prNum)
-	}
-	if owner == "" || repo == "" || prNum <= 0 {
-		return nil, fmt.Errorf("invalid PR coordinates: owner=%q repo=%q pr=%d", owner, repo, prNum)
-	}
-	event := strings.ToUpper(strings.TrimSpace(req.Event))
-	if event == "" {
-		event = "COMMENT"
-	}
-	reviewReq := &gh.PullRequestReviewRequest{
-		Body:  gh.Ptr(req.Body),
-		Event: gh.Ptr(event),
-	}
-	if strings.TrimSpace(req.CommitID) != "" {
-		reviewReq.CommitID = gh.Ptr(strings.TrimSpace(req.CommitID))
-	}
-	if len(req.Comments) > 0 {
-		drafts := make([]*gh.DraftReviewComment, 0, len(req.Comments))
-		for _, cm := range req.Comments {
-			if cm.Path == "" || cm.Line <= 0 || strings.TrimSpace(cm.Body) == "" {
-				continue
-			}
-			drafts = append(drafts, &gh.DraftReviewComment{
-				Path: gh.Ptr(cm.Path),
-				Line: gh.Ptr(cm.Line),
-				Body: gh.Ptr(cm.Body),
-			})
-		}
-		if len(drafts) > 0 {
-			reviewReq.Comments = drafts
-		}
-	}
-
-	created, _, err := c.writeGH.PullRequests.CreateReview(ctx, owner, repo, prNum, reviewReq)
-	if err != nil {
-		return nil, fmt.Errorf("post review %s/%s#%d: %w", owner, repo, prNum, err)
-	}
-	return &PublishedReview{
-		ID:          created.GetID(),
-		State:       created.GetState(),
-		HTMLURL:     created.GetHTMLURL(),
-		SubmittedAt: created.GetSubmittedAt().Time,
-	}, nil
 }
 
 // PostComment publishes an issue or pull request comment on GitHub.
