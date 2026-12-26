@@ -175,12 +175,13 @@ func (p *call) elsewhere() error {
 	return fmt.Errorf("%w: %s does not belong to #%d", ErrRefused, p.asked.Path, p.number)
 }
 
-func (p *call) ownReview(context.Context) error {
+// own refuses to change what others wrote.
+func (p *call) own(ctx context.Context) error {
 	it, _ := p.was[0].(map[string]any)
 	if by, _ := it["user"].(map[string]any); by["login"] != p.Login() {
-		return fmt.Errorf("%w: review %s is not Looper's own", ErrRefused, p.vars["id"])
+		return fmt.Errorf("%w: %s is not Looper's own", ErrRefused, p.vars["id"])
 	}
-	return nil
+	return p.ofThis(ctx)
 }
 
 // ownRun wants a check of exactly this pull request. Other branches can have the same commit, and

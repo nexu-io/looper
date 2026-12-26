@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ type World interface {
 	State(ctx context.Context, m ledger.Matter) (State, error)
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
+	// Agreed says whether a person approves merging this commit, after a review left it to one.
+	Agreed(ctx context.Context, m ledger.Matter, head string, since time.Time) (bool, error)
 	// Needs says what a public step needs, or that it is not allowed at all.
 	Needs(m ledger.Matter, step Step) (ghclient.Needs, error)
 	// Before describes what the step will change and GitHub will not remember, so it can be undone.
@@ -167,7 +170,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			return ledger.Fact{Kind: kindMovedOn, Text: "GitHub gave no answer, so it may have happened, wholly or in part. See how it is now, then decide again."}, nil
 		}
 		if m.Number == 0 {
-			return l.actInPublic(m, id, State{}, step)
+			return l.actInPublic(m, id, State{}, step, l.PublicPerDay)
 		}
 	default:
 		return notDone("only recorded as a proposal"), nil
@@ -188,6 +191,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
 	case needs == ghclient.Reviewed && now.Draft:
 		return notDone("it is a draft"), nil
+	case needs == ghclient.Branch: // taking a merge back must never wait for tomorrow
+		return l.actInPublic(m, id, now, step, math.MaxInt)
 	case needs == ghclient.Reviewed:
 		// Somebody may have objected since this was decided, even a moment ago.
 		if err = l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err == nil {
@@ -206,7 +211,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			return notDone("%s", missing), err
 		}
 	}
-	return l.actInPublic(m, id, now, step)
+	return l.actInPublic(m, id, now, step, l.PublicPerDay)
 }
 
 // before reports whether a public step was already sent, on whatever day, and whether another step
@@ -245,7 +250,7 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	return ledger.Fact{Kind: "note-left", Text: "left at " + to.String()}, l.Wake(to)
 }
 
-func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
+func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step, limit int) (ledger.Fact, error) {
 	// Reserved before acting, so a crash in between cannot make room for one more. Each day it is
 	// tried on counts.
 	today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -262,7 +267,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step) (le
 		}
 		reservation.Text = before
 		one := func(kind string) int { return map[string]int{kindActing: 1}[kind] }
-		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, l.PublicPerDay, one)
+		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, limit, one)
 	}
 	if err != nil {
 		return ledger.Fact{}, err

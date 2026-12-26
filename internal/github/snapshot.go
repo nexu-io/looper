@@ -249,15 +249,6 @@ func (c *Client) FetchPR(ctx context.Context, owner, repo string, number int) (*
 	return p, nil
 }
 
-// FetchPRDiff reads what a pull request changes.
-func (c *Client) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
-	diff, _, err := c.diffGH.PullRequests.GetRaw(ctx, owner, repo, number, gh.RawOptions{Type: gh.Diff})
-	if err != nil {
-		return "", fmt.Errorf("get the diff of #%d: %w", number, err)
-	}
-	return diff, nil
-}
-
 func (c *Client) files(ctx context.Context, owner, repo string, number int) (out []string, err error) {
 	files, err := pages(allFiles, func(at gh.ListOptions) ([]*gh.CommitFile, *gh.Response, error) {
 		return c.gh.PullRequests.ListFiles(ctx, owner, repo, number, &at)

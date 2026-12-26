@@ -41,9 +41,6 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 			"/repos/o/r/commits/abc/check-runs": `{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure"}]}`,
 			"/repos/o/r/pulls/7/comments":       `[{"id":1,"body":"old","original_position":3},{"id":2,"body":"now","position":4,"original_position":3,"original_line":9},{"id":3,"body":"on the file"}]`,
 		}[r.URL.Path]
-		if strings.Contains(r.Header.Get("Accept"), "diff") {
-			body = "diff"
-		}
 		if strings.HasSuffix(r.URL.Path, "/files") {
 			body = `[{"filename":"a.go"}]`
 			if r.URL.Query().Get("page") == "1" {
@@ -78,11 +75,8 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 		if len(p.Comments) != 2 || p.Comments[0].ID != 2 || p.Comments[0].Line != 9 || p.Comments[1].ID != 3 {
 			t.Fatalf("comments on code that is gone do not count: %+v", p.Comments)
 		}
-		if diff, err := c.FetchPRDiff(t.Context(), "o", "r", 7); err != nil || diff != "diff" {
-			t.Fatal(diff, err)
-		}
 	}
-	if full.Load() != 6 || unchanged.Load() != 6 {
+	if full.Load() != 5 || unchanged.Load() != 5 {
 		t.Fatalf("%d full answers, %d unchanged", full.Load(), unchanged.Load())
 	}
 }
@@ -136,7 +130,7 @@ func TestSignsInAsTheAppAndChangesNothingUnasked(t *testing.T) {
 	if found.Load() != 1 || minted.Load() != 1 {
 		t.Errorf("signed in %d times with %d tokens", found.Load(), minted.Load())
 	}
-	for name, client := range map[string]*gh.Client{"reads": c.gh, "diffs": c.diffGH, "acts": c.writeGH} {
+	for name, client := range map[string]*gh.Client{"reads": c.gh, "acts": c.writeGH} {
 		for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
 			req, _ := client.NewRequest(method, "repos/o/r/issues/7/comments", map[string]string{"body": "no"})
 			if _, err := client.Do(t.Context(), req, nil); !errors.Is(err, ErrWriteBlocked) {
@@ -219,13 +213,22 @@ func TestCheckout(t *testing.T) {
 	if err := os.Symlink("/etc/hosts", filepath.Join(work, "link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(work, ".gitattributes"), []byte("*.go -diff\n*.txt working-tree-encoding=UTF-16\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	first := commit("one")
+	run(work, "push", "origin", "HEAD:refs/heads/v2/x")
 	c := &Checkouts{Dir: filepath.Join(tmp, "own"), Remote: origin}
-	see := func(sha, want string) {
+	see := func(sha, want, change string) {
 		t.Helper()
-		dir, remove, err := c.Checkout(t.Context(), "o/r", 7, sha)
+		dir, remove, err := c.Checkout(t.Context(), "o/r", 7, sha, "v2/x")
 		if err != nil {
 			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, DiffFile))
+		diff := string(raw)
+		if err != nil || (change == "") != (diff == "") || !strings.Contains(diff, change) {
+			t.Errorf("%s changes %.500q", want, diff)
 		}
 		if got, _ := os.ReadFile(filepath.Join(dir, "a.go")); string(got) != want {
 			t.Errorf("%q instead of %q", got, want)
@@ -238,10 +241,19 @@ func TestCheckout(t *testing.T) {
 			t.Errorf("still there: %v", err)
 		}
 	}
-	see(first, "one")
+	see(first, "one", "")
 	second := commit("two")
-	see(second, "two")
-	see(first, "one") // the commit asked for, not the latest
+	see(second, "two", "-one\n\\ No newline at end of file\n+two")
+	see(first, "one", "") // the commit asked for, not the latest
+	third := commit("three")
+	see(second, "two", "+two") // and its own diff, whatever the pull request shows meanwhile
+	for i := range 301 {       // GitHub shows 300
+		if err := os.WriteFile(filepath.Join(work, fmt.Sprint("f", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	see(commit("many"), "many", "0\t0\tf300\n")
+	see(third, "three", "+three")
 	bare := filepath.Join(c.Dir, "mirrors", "o", "r.git")
 	if to := run(tmp, "--git-dir", bare, "remote", "get-url", "--push", "origin"); to != "no_push" {
 		t.Errorf("would push to %s", to)
@@ -250,8 +262,13 @@ func TestCheckout(t *testing.T) {
 		t.Errorf("git still knows of folders that are gone:\n%s", list)
 	}
 	for slug, sha := range map[string]string{"o/r": strings.Repeat("0", 40), "../r": first, "o/..": first, "o/r/x": first} {
-		if _, _, err := c.Checkout(t.Context(), slug, 7, sha); err == nil {
+		if _, _, err := c.Checkout(t.Context(), slug, 7, sha, "v2/x"); err == nil {
 			t.Errorf("%s at %s must fail", slug, sha)
+		}
+	}
+	for sha, base := range map[string]string{"--output=x": "v2/x", second: "gone"} {
+		if _, _, err := c.Checkout(t.Context(), "o/r", 7, sha, base); err == nil {
+			t.Errorf("%s into %s must fail", sha, base)
 		}
 	}
 }

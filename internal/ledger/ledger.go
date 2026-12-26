@@ -228,7 +228,7 @@ func (l *Ledger) Matters(repo string) ([]Matter, error) {
 }
 
 var secrets = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=\s:,-]|\\[nrt])*` + // never past a quote, so JSON stays JSON
-	`|\b(sk-[A-Za-z0-9_-]{20,}|gh[opsur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
+	`|(\\[nrt]|\\u[0-9a-f]{4}|\b)(?:sk-[A-Za-z0-9_-]{20,}|gh[opsur]_[A-Za-z0-9_.-]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`) // in JSON a new line ends with a letter
 
 // HideSecrets removes well-known key formats: the ledger is kept for good and shown to models.
-func HideSecrets(s string) string { return secrets.ReplaceAllString(s, "[secret removed]") }
+func HideSecrets(s string) string { return secrets.ReplaceAllString(s, "${1}[secret removed]") }

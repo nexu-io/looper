@@ -100,6 +100,19 @@ func TestSecretsStayOut(t *testing.T) {
 	if strings.Contains(out, "MII") || strings.Contains(out, "aaaa") || back["d"] != "kept" || !strings.HasSuffix(back["a"], " ok") {
 		t.Fatal(out)
 	}
+	jwt := "ey" + "JhbGciOiJIUzI1NiJ9.ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNpZw"
+	for _, secret := range []string{jwt, "gh" + "s_12345_" + jwt} {
+		if out := HideSecrets("before\n" + secret + " after"); out != "before\n[secret removed] after" {
+			t.Errorf("%q", out)
+		}
+		// A step of the model has its request's fields as JSON in JSON, and in it a new line is a letter.
+		for in, once := secret, 0; once < 3; once++ {
+			raw, _ := json.Marshal("<x>\n" + in)
+			if in = string(raw); strings.Contains(HideSecrets(in), "ey"+"J") {
+				t.Errorf("%s", HideSecrets(in))
+			}
+		}
+	}
 	if out := HideSecrets(key + "\nafter: words"); strings.Contains(out, "MII") {
 		t.Fatal(out)
 	}

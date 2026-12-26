@@ -21,9 +21,8 @@ func TestRefusedReadsAreFinal(t *testing.T) {
 		}
 		w := world{Client: c}
 		_, meta := w.FetchPR(t.Context(), "o", "r", 1)
-		_, diff := w.FetchPRDiff(t.Context(), "o", "r", 1)
 		_, state := w.State(t.Context(), ledger.Matter{Repo: "o/r", Number: 1})
-		for i, err := range []error{meta, diff, state} {
+		for i, err := range []error{meta, state} {
 			if err == nil || errors.Is(err, loop.ErrFinal) != want {
 				t.Errorf("%d, read %d: %v", status, i, err)
 			}

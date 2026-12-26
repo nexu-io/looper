@@ -42,7 +42,11 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 		{"blocking finding", blocked, nil, "merge", nil, "does not approve"},
 		{"blocking finding, approve", blocked, nil, "approve", nil, "does not approve"},
 		{"no verdict", unsure, nil, "merge", nil, "does not approve"},
-		{"left to a person: whether they agreed is for the model to read", person, nil, "merge", []string{"merge@A"}, "github: done"},
+		{"left to a person", person, nil, "merge", nil, "leaves this to a person"},
+		{"left to a person, approve", person, nil, "approve", nil, "leaves this to a person"},
+		{"they agree", person, func(f *fake) { f.agreed = "A" }, "merge", []string{"merge@A"}, "github: done"},
+		{"they agreed to other code", person, func(f *fake) { f.agreed = "B" }, "merge", nil, "leaves this to a person"},
+		{"agreeing does not lift a blocking finding", blocked, func(f *fake) { f.agreed = "A" }, "merge", nil, "does not approve"},
 		{"new commit", good, func(f *fake) { f.head = "B" }, "merge", nil, "no independent review"},
 		{"new review policy", good, func(f *fake) { f.policy = "2" }, "merge", nil, "no independent review"},
 		{"new target branch", good, func(f *fake) { f.base = "v3" }, "merge", nil, "no independent review"},
@@ -176,4 +180,27 @@ func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Ste
 		w.after = nil
 	}
 	return did, err
+}
+
+// The daily limit bounds what Looper starts, not what it takes back.
+func TestTakingAMergeBackIsNeverOverTheLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{say("one"), say("two"), ask("cancel")}}, nil
+		}
+		l := f.loop()
+		l.PublicPerDay = 1
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); l.Wait() }()
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(time.Minute)
+		if got := f.did(); !slices.Equal(got, []string{"comments@A", "cancel@A"}) {
+			t.Error(got)
+		}
+	})
 }

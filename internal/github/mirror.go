@@ -25,8 +25,11 @@ type Checkouts struct {
 
 var plainSlug = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*/[A-Za-z0-9_-][A-Za-z0-9._-]*$`)
 
-// Checkout puts one commit of a pull request into a new folder.
-func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha string) (dir string, remove func(), err error) {
+// DiffFile is where Checkout says what the commit changes in the target branch: a list of files and the diff.
+const DiffFile = ".looper.diff"
+
+// Checkout puts one commit of a pull request into a new folder, with a DiffFile.
+func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error) {
 	if !plainSlug.MatchString(slug) || number <= 0 {
 		return "", nil, fmt.Errorf("no pull request %s#%d", slug, number)
 	}
@@ -35,7 +38,7 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha s
 	if err != nil {
 		return "", nil, err
 	}
-	fetch := []string{"--git-dir", bare, "fetch", "--no-tags", "origin", fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number)}
+	fetch := []string{"--git-dir", bare, "fetch", "--no-tags", "origin", fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number), fmt.Sprintf("+refs/heads/%s:refs/looper/base/%d", base, number)}
 	for try := 1; ; try++ {
 		if _, err = git(ctx, fetch...); err == nil {
 			break
@@ -54,7 +57,12 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha s
 		_ = os.RemoveAll(dir)
 		_, _ = git(context.Background(), "--git-dir", bare, "worktree", "prune")
 	}
-	if _, err := git(ctx, "--git-dir", bare, "worktree", "add", "--detach", "--force", dir, sha); err != nil {
+	_, err = git(ctx, "--git-dir", bare, "worktree", "add", "--detach", "--force", dir, sha)
+	if err == nil {
+		// Asked of the bare copy, git takes no advice from the pull request on what to show.
+		_, err = git(ctx, "--git-dir", bare, "diff", "--numstat", "--patch", "--output="+filepath.Join(dir, DiffFile), fmt.Sprintf("refs/looper/base/%d...%s", number, sha))
+	}
+	if err != nil {
 		gone()
 		return "", nil, err
 	}

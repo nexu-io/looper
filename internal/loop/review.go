@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -17,15 +20,14 @@ import (
 // PRObserver reads a pull request (implemented by *github.Client).
 type PRObserver interface {
 	FetchPR(ctx context.Context, owner, repo string, number int) (*ghclient.PR, error)
-	FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error)
 }
 
 // Reviewer gives an independent judgment of one commit. It gets the material and its own last
 // review, not what the matter's model thinks.
 type Reviewer struct {
 	Observer PRObserver
-	// Checkout puts one commit of a pull request into a folder. nil skips it.
-	Checkout   func(ctx context.Context, slug string, number int, sha string) (dir string, remove func(), err error)
+	// Checkout puts one commit of a pull request into a folder.
+	Checkout   func(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error)
 	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
 	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
@@ -121,6 +123,11 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 		for _, a := range acting {
 			if a.At.After(f.At) && time.Since(a.At) < time.Hour && strings.Contains(a.Text, "/update-branch") {
 				return "the branch was told to update after this review and may still change; look again in an hour", nil
+			}
+		}
+		if o.Decider != "looper" {
+			if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
+				return "the independent review leaves this to a person, and none with write access has approved this commit on GitHub or, as its author, answered in a comment since", err
 			}
 		}
 		return "", nil
@@ -343,10 +350,6 @@ func (l *Loop) instructions(m ledger.Matter, askedID string) (string, error) {
 func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req *codexrpc.ReviewRequest) (stale string, cleanup func(), err error) {
 	cleanup = func() {}
 	owner, repo, _ := strings.Cut(m.Repo, "/")
-	// The diff is fetched by number, so the pull request is read after it: what counts is the last look.
-	if req.Diff, err = r.Observer.FetchPRDiff(ctx, owner, repo, m.Number); err != nil {
-		return "", cleanup, err
-	}
 	pr, err := r.Observer.FetchPR(ctx, owner, repo, m.Number)
 	if err != nil {
 		return "", cleanup, err
@@ -358,16 +361,19 @@ func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req
 		return fmt.Sprintf("the head moved from %s to %s before the review started", head, pr.HeadSHA), cleanup, nil
 	}
 	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, pr.Number, pr.Title, pr.Body, pr.Author
-	req.HeadSHA, req.BaseRef, req.ChangedFiles = head, pr.Base, pr.AllFiles
-	if r.Checkout == nil {
-		return "", cleanup, nil
-	}
-	dir, remove, err := r.Checkout(ctx, m.Repo, m.Number, head)
+	req.HeadSHA, req.BaseRef = head, pr.Base
+	dir, remove, err := r.Checkout(ctx, m.Repo, m.Number, head, pr.Base)
 	if err != nil {
 		return "", cleanup, err
 	}
-	req.WorktreePath = dir
-	return "", remove, nil
+	diff, err := os.Open(filepath.Join(dir, ghclient.DiffFile))
+	if err != nil {
+		return "", remove, err
+	}
+	defer diff.Close()
+	start, err := io.ReadAll(io.LimitReader(diff, 1<<20)) // more than the prompt has room for
+	req.WorktreePath, req.Diff = dir, string(start)
+	return "", remove, err
 }
 
 // run turns a panic into an error, like judge.
