@@ -95,7 +95,7 @@ func newRequestHub(t *testing.T) (*requestHub, *Client) {
 	}}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/r", ""}, ReservedLabels: []string{"looper:", ""}, DisableGHCLI: true})
+	c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/r", ""}, ReservedLabels: []string{"looper:", ""}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,14 +287,14 @@ func TestNoUpdateOfASharedBranch(t *testing.T) {
 	}
 }
 
-func TestActInNeverUsesAPersonalToken(t *testing.T) {
+func TestActInNeedsTheApp(t *testing.T) {
 	t.Setenv("GITHUB_TOKEN", "personal")
-	for _, creds := range []*AppCredentials{nil, {ID: 1, PEM: generateTestRSAKeyPEM(t)}} {
-		if _, err := NewClient(t.Context(), ClientConfig{AppCreds: creds, ActIn: []string{"o/r"}}); err == nil {
+	for _, creds := range []*App{nil, {ID: 1, PEM: generateTestRSAKeyPEM(t)}} {
+		if _, err := NewClient(ClientConfig{App: creds, ActIn: []string{"o/r"}}); err == nil {
 			t.Fatal("Looper would speak as a person")
 		}
 	}
-	if _, err := NewClient(t.Context(), ClientConfig{ActIn: []string{""}, DisableGHCLI: true}); err != nil {
+	if _, err := NewClient(ClientConfig{ActIn: []string{""}}); err != nil {
 		t.Fatalf("no repositories listed must still work: %v", err)
 	}
 }

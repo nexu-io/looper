@@ -142,7 +142,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 			s := &mergeServer{pr: c.pr, refuse: c.refuse}
 			srv := httptest.NewServer(s)
 			defer srv.Close()
-			cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r", "o/quiet"}, MergeInto: []string{"O/r:v2/x", "o/r:v3", ""}, DisableGHCLI: true})
+			cl, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r", "o/quiet"}, MergeInto: []string{"O/r:v2/x", "o/r:v3", ""}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 	s := &mergeServer{pr: open(nil), refuse: map[string]string{enqueue: "UNPROCESSABLE", auto: "TIMEOUT"}}
 	srv := httptest.NewServer(s)
 	defer srv.Close()
-	cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}, DisableGHCLI: true})
+	cl, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 	if _, err := cancel(cl); err == nil || Final(err) {
 		t.Fatalf("taking back must go on while a part had no answer, whatever else was refused: %v", err)
 	}
-	if _, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, ActIn: []string{"o/r"}, MergeInto: []string{"o/other:main"}, DisableGHCLI: true}); err == nil {
+	if _, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, ActIn: []string{"o/r"}, MergeInto: []string{"o/other:main"}}); err == nil {
 		t.Fatal("merging was allowed in a repository Looper may not act in")
 	}
 }
@@ -191,7 +191,7 @@ func TestQueuedPassesTheCheckOn(t *testing.T) {
 	s := &mergeServer{}
 	srv := httptest.NewServer(s)
 	defer srv.Close()
-	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}, DisableGHCLI: true})
+	c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}})
 	if err != nil {
 		t.Fatal(err)
 	}

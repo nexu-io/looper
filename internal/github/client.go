@@ -1,734 +1,129 @@
 package github
 
 import (
-	"bytes"
-	"context"
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
 	"github.com/gregjones/httpcache"
 )
 
-// ErrWriteBlocked is returned if any code attempts a non-GET/HEAD GitHub API request.
-var ErrWriteBlocked = errors.New("github client is strictly read-only: mutating HTTP methods are forbidden")
+// ErrWriteBlocked means no rule allows this change, so it was never sent.
+var ErrWriteBlocked = errors.New("not allowed to change this on GitHub")
 
-// BoolPtr returns a pointer to v (helper for ClientConfig.Shadow).
-func BoolPtr(v bool) *bool { return &v }
-
-// ClientConfig configures the GitHub client.
+// ClientConfig says who Looper is on GitHub and what it may do there.
 type ClientConfig struct {
-	// Token is an optional GitHub token kept strictly in host RAM.
-	// If empty and no AppCreds are provided, GITHUB_TOKEN, GH_TOKEN, and `gh auth token` are checked in order.
-	Token string
-	// AppCredsPath optionally points to a GitHub App credentials JSON file
-	// (e.g. ~/.restate-looper/secrets/github-app.json).
-	AppCredsPath string
-	// AppCreds optionally provides already-loaded GitHub App credentials.
-	// Takes precedence over AppCredsPath and Token.
-	AppCreds *AppCredentials
-	// Shadow enforces strict read-only shadow mode when nil or true (default: true).
-	// PostComment and non-GET/HEAD requests are
-	// strictly gated behind Shadow == false.
-	Shadow *bool
-	// ActIn lists owner/repo where comments, labels and new issues are allowed even in shadow mode.
+	// App is Looper's identity. Without it the client only reads what is public.
+	App *App
+	// ActIn lists owner/repo where Looper may send what the rules allow. Everywhere else it only reads.
 	ActIn []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
 	// repository must be in ActIn too.
 	MergeInto []string
 	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
 	ReservedLabels []string
-	// BaseURL optionally overrides the GitHub REST API base URL (e.g., for httptest servers).
+	// BaseURL is another address than api.github.com, for tests.
 	BaseURL string
-	// BaseTransport optionally overrides the underlying http.RoundTripper.
-	BaseTransport http.RoundTripper
-	// Timeout is the per-request HTTP timeout (defaults to 30s).
-	Timeout time.Duration
-	// DisableGHCLI skips shelling out to `gh auth token` when Token/env are unset.
-	DisableGHCLI bool
-	// MaxFiles caps the number of changed files listed for a PR (defaults to 300).
-	MaxFiles int
 }
 
-// ClientStats reports live HTTP and ETag 304 caching telemetry.
-type ClientStats struct {
-	Requests       int64 `json:"requests"`
-	Upstream200    int64 `json:"upstream200"`
-	NotModified304 int64 `json:"notModified304"`
-	CacheHits      int64 `json:"cacheHits"`
-}
-
-// ChangedFile describes a file modified in a pull request.
-type ChangedFile struct {
-	Filename  string `json:"filename"`
-	Status    string `json:"status"`
-	Additions int    `json:"additions"`
-	Deletions int    `json:"deletions"`
-	Changes   int    `json:"changes"`
-	Patch     string `json:"patch,omitempty"`
-}
-
-// CheckRunSummary summarizes a GitHub Check Run on the PR head commit.
-type CheckRunSummary struct {
-	Name       string `json:"name"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion,omitempty"`
-	HTMLURL    string `json:"htmlUrl,omitempty"`
-	DetailsURL string `json:"detailsUrl,omitempty"`
-}
-
-// CommentSummary summarizes an active PR review comment or issue comment.
-type CommentSummary struct {
-	ID              int64     `json:"id"`
-	Author          string    `json:"author"`
-	Path            string    `json:"path,omitempty"`
-	Line            int       `json:"line,omitempty"`
-	Body            string    `json:"body"`
-	CreatedAt       time.Time `json:"createdAt"`
-	IsReviewComment bool      `json:"isReviewComment"`
-	ReplyTo         int64     `json:"replyTo,omitempty"`
-	Resolved        bool      `json:"resolved,omitempty"`
-}
-
-// PRMetadata holds read-only pull request metadata, checks, files, and active comments.
-type PRMetadata struct {
-	Owner              string            `json:"owner"`
-	Repo               string            `json:"repo"`
-	Number             int               `json:"number"`
-	Title              string            `json:"title"`
-	Body               string            `json:"body"`
-	State              string            `json:"state"`
-	Merged             bool              `json:"merged"`
-	Labels             []string          `json:"labels,omitempty"`
-	Milestone          string            `json:"milestone,omitempty"`
-	HTMLURL            string            `json:"htmlUrl"`
-	HeadRefName        string            `json:"headRefName"`
-	HeadRepo           string            `json:"headRepo,omitempty"` // full name; empty if deleted
-	HeadRefOID         string            `json:"headRefOid"`
-	BaseRefName        string            `json:"baseRefName"`
-	Author             string            `json:"author"`
-	IsDraft            bool              `json:"isDraft"`
-	Mergeable          *bool             `json:"mergeable,omitempty"`
-	MergeableState     string            `json:"mergeableState,omitempty"`
-	ChangedFiles       int               `json:"changedFiles"`
-	Additions          int               `json:"additions"`
-	Deletions          int               `json:"deletions"`
-	Files              []ChangedFile     `json:"files"`
-	CheckRuns          []CheckRunSummary `json:"checkRuns"`
-	UnresolvedComments []CommentSummary  `json:"unresolvedComments"`
-	ETag               string            `json:"etag,omitempty"`
-	FromCache          bool              `json:"fromCache"`
-	FetchedAt          time.Time         `json:"fetchedAt"`
-}
-
-// IssueSummary summarizes an open GitHub issue or pull request returned by ListOpenIssues.
-type IssueSummary struct {
-	Number        int       `json:"number"`
-	Title         string    `json:"title"`
-	Body          string    `json:"body,omitempty"`
-	State         string    `json:"state"`
-	HTMLURL       string    `json:"htmlUrl"`
-	Author        string    `json:"author"`
-	Labels        []string  `json:"labels,omitempty"`
-	Milestone     string    `json:"milestone,omitempty"`
-	IsPullRequest bool      `json:"isPullRequest"`
-	Comments      int       `json:"comments"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
-}
-
-// Client is a GitHub REST client backed by go-github/v68, ghinstallation/v2 (when configured),
-// and gregjones/httpcache for automatic ETag / 304 Not Modified revalidation.
-// By default Shadow is true (strictly read-only); write methods require Shadow == false.
+// Client reads GitHub, and changes it only through Request, Queued and the rules.
 type Client struct {
-	permissions    sync.Map // owner/repo/login -> cachedPermission
-	Shadow         bool
-	gh             *gh.Client
-	diffGH         *gh.Client
-	writeGH        *gh.Client
-	maxFiles       int
-	stats          *clientMetrics
-	appAuth        *AppAuthTransport
-	appCreds       *AppCredentials
-	token          string
-	authMode       string
+	permissions    sync.Map   // owner/repo/login -> cachedPermission
+	gh, diffGH     *gh.Client // only read, with a cache
+	writeGH        *gh.Client // no cache, and lets only what a rule allows through
+	slug           string
 	actIn          []string
 	mergeInto      []string
 	reservedLabels []string
 }
 
-type clientMetrics struct {
-	requests       atomic.Int64
-	upstream200    atomic.Int64
-	notModified304 atomic.Int64
-	cacheHits      atomic.Int64
-}
+type roundTrip func(*http.Request) (*http.Response, error)
 
-type readOnlyGuardTransport struct {
-	next http.RoundTripper
-}
+func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func (t *readOnlyGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
-	}
-	return t.next.RoundTrip(req)
-}
-
-type authTransport struct {
-	token string
-	next  http.RoundTripper
-}
-
-func (t *authTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.token == "" || req.Header.Get("Authorization") != "" {
-		return t.next.RoundTrip(req)
-	}
-	cloned := req.Clone(req.Context())
-	cloned.Header.Set("Authorization", "Bearer "+t.token)
-	return t.next.RoundTrip(cloned)
-}
-
-type upstreamMetricsTransport struct {
-	metrics *clientMetrics
-	next    http.RoundTripper
-}
-
-func (t *upstreamMetricsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.next.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	switch resp.StatusCode {
-	case http.StatusNotModified:
-		t.metrics.notModified304.Add(1)
-	case http.StatusOK:
-		t.metrics.upstream200.Add(1)
-	}
-	return resp, nil
-}
-
-type outerMetricsTransport struct {
-	metrics *clientMetrics
-	next    http.RoundTripper
-}
-
-func (t *outerMetricsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.metrics.requests.Add(1)
-	// GitHub marks responses fresh for 60s. Revalidate every read instead (a cheap ETag 304
-	// when unchanged), otherwise new events and new head commits show up a minute late.
-	req = req.Clone(req.Context())
-	req.Header.Set("Cache-Control", "max-age=0")
-	resp, err := t.next.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.Header.Get(httpcache.XFromCache) == "1" {
-		t.metrics.cacheHits.Add(1)
-	}
-	return resp, nil
-}
-
-// ResolveToken resolves a GitHub token strictly in memory from explicit value,
-// GITHUB_TOKEN, GH_TOKEN, or `gh auth token`.
-func ResolveToken(ctx context.Context, explicit string, disableGHCLI bool) string {
-	if t := strings.TrimSpace(explicit); t != "" {
-		return t
-	}
-	if t := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); t != "" {
-		return t
-	}
-	if t := strings.TrimSpace(os.Getenv("GH_TOKEN")); t != "" {
-		return t
-	}
-	if disableGHCLI {
-		return ""
-	}
-	cliCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cliCtx, "gh", "auth", "token")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := cmd.Run(); err != nil {
-		return ""
-	}
-	return strings.TrimSpace(out.String())
-}
-
-// NewClient constructs a GitHub client with ETag 304 caching and optional GitHub App auth.
-// Shadow mode defaults to true (strictly read-only) unless cfg.Shadow is explicitly false.
-func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	maxFiles := cfg.MaxFiles
-	if maxFiles <= 0 {
-		maxFiles = 300
-	}
-	shadow := true
-	if cfg.Shadow != nil {
-		shadow = *cfg.Shadow
-	}
-	baseRT := cfg.BaseTransport
-	if baseRT == nil {
-		baseRT = http.DefaultTransport
-	}
-
-	var (
-		appCreds *AppCredentials
-		appAuth  *AppAuthTransport
-		token    string
-		authMode string
-		authRT   http.RoundTripper
-	)
-
-	if cfg.AppCreds != nil {
-		appCreds = cfg.AppCreds
-	} else if strings.TrimSpace(cfg.AppCredsPath) != "" {
-		loaded, err := LoadAppCredentials(cfg.AppCredsPath)
-		if err != nil {
-			return nil, fmt.Errorf("load github app credentials: %w", err)
+// cached reads through a cache, and refuses everything else. GitHub marks answers fresh for a
+// minute. Ask every time instead (free when nothing changed), or new commits show up late.
+func cached(next http.RoundTripper) http.RoundTripper {
+	cache := httpcache.NewMemoryCacheTransport()
+	cache.Transport = next
+	return roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
 		}
-		appCreds = loaded
-	}
+		req = req.Clone(req.Context())
+		req.Header.Set("Cache-Control", "max-age=0")
+		return cache.RoundTrip(req)
+	})
+}
 
-	if appCreds != nil {
-		tr, err := NewAppAuthTransport(appCreds, cfg.BaseURL, baseRT)
-		if err != nil {
-			return nil, err
-		}
-		appAuth = tr
-		authRT = tr
-		authMode = fmt.Sprintf("github-app:%s(id=%d)", appCreds.Slug, appCreds.ID)
-	} else {
-		token = ResolveToken(ctx, cfg.Token, cfg.DisableGHCLI)
-		authRT = &authTransport{
-			token: token,
-			next:  baseRT,
-		}
-		if token != "" {
-			authMode = "token"
-		} else {
-			authMode = "unauthenticated"
+func given(in []string) (out []string) {
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
 		}
 	}
+	return out
+}
 
-	metrics := &clientMetrics{}
-	var actIn []string
-	for _, slug := range cfg.ActIn {
-		if slug = strings.ToLower(strings.TrimSpace(slug)); slug != "" {
-			actIn = append(actIn, slug)
-		}
+func NewClient(cfg ClientConfig) (*Client, error) {
+	c := &Client{reservedLabels: given(cfg.ReservedLabels)}
+	for _, slug := range given(cfg.ActIn) {
+		c.actIn = append(c.actIn, strings.ToLower(slug))
 	}
-	var reserved []string
-	for _, prefix := range cfg.ReservedLabels {
-		if prefix = strings.TrimSpace(prefix); prefix != "" {
-			reserved = append(reserved, prefix)
-		}
-	}
-	var mergeInto []string
-	for _, target := range cfg.MergeInto {
-		if target = strings.TrimSpace(target); target == "" {
-			continue
-		}
+	for _, target := range given(cfg.MergeInto) {
 		slug, branch, _ := strings.Cut(target, ":")
-		if slug = strings.ToLower(slug); branch == "" || !slices.Contains(actIn, slug) {
+		if slug = strings.ToLower(slug); branch == "" || !c.CanAct(slug) {
 			return nil, fmt.Errorf("MergeInto %q must be owner/repo:branch of a repository in ActIn", target)
 		}
-		mergeInto = append(mergeInto, slug+":"+branch)
+		c.mergeInto = append(c.mergeInto, slug+":"+branch)
 	}
-	if len(actIn) > 0 && (appCreds == nil || appCreds.Slug == "") {
-		// Any other token belongs to a person, and Looper must never speak as one.
+	base, err := url.Parse(strings.TrimRight(cmp.Or(cfg.BaseURL, "https://api.github.com"), "/") + "/")
+	if err != nil {
+		return nil, fmt.Errorf("invalid BaseURL: %w", err)
+	}
+	login := http.DefaultTransport
+	if cfg.App != nil {
+		c.slug = cfg.App.Slug
+		if login, err = newAppLogin(cfg.App, base); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.actIn) > 0 && c.slug == "" {
 		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
 	}
-
-	configureBaseURL := func(client *gh.Client) error {
-		if cfg.BaseURL == "" {
-			return nil
-		}
-		normalized := strings.TrimRight(cfg.BaseURL, "/") + "/"
-		parsed, err := url.Parse(normalized)
-		if err != nil {
-			return fmt.Errorf("invalid github BaseURL %q: %w", cfg.BaseURL, err)
-		}
-		client.BaseURL = parsed
-		return nil
+	client := func(through http.RoundTripper) *gh.Client {
+		out := gh.NewClient(&http.Client{Timeout: 30 * time.Second, Transport: through})
+		out.BaseURL = base
+		return out
 	}
-
-	buildReadGH := func() (*gh.Client, error) {
-		cacheRT := httpcache.NewMemoryCacheTransport()
-		cacheRT.MarkCachedResponses = true
-		// Place readOnlyGuardTransport ABOVE authRT so:
-		// (1) all non-GET/HEAD API requests fail closed before touching auth or network;
-		// (2) ghinstallation/v2 can still POST /app/installations/{id}/access_tokens on baseRT.
-		cacheRT.Transport = &readOnlyGuardTransport{
-			next: &upstreamMetricsTransport{
-				metrics: metrics,
-				next:    authRT,
-			},
-		}
-		httpClient := &http.Client{
-			Timeout: timeout,
-			Transport: &outerMetricsTransport{
-				metrics: metrics,
-				next:    cacheRT,
-			},
-		}
-		client := gh.NewClient(httpClient)
-		if err := configureBaseURL(client); err != nil {
-			return nil, err
-		}
-		return client, nil
-	}
-
-	buildWriteGH := func() (*gh.Client, error) {
-		var rt http.RoundTripper = &upstreamMetricsTransport{
-			metrics: metrics,
-			next:    authRT,
-		}
-		if shadow {
-			// The transport itself refuses everything except comments and labels in ActIn repos.
-			rt = &actGuardTransport{repos: actIn, merge: mergeInto, next: rt}
-		}
-		httpClient := &http.Client{
-			Timeout: timeout,
-			Transport: &outerMetricsTransport{
-				metrics: metrics,
-				next:    rt,
-			},
-		}
-		client := gh.NewClient(httpClient)
-		if err := configureBaseURL(client); err != nil {
-			return nil, err
-		}
-		return client, nil
-	}
-
-	// Separate httpcache transports for JSON metadata vs raw diff avoid URL-key
-	// eviction collisions when both hit /repos/{owner}/{repo}/pulls/{number}
-	// with different Accept headers.
-	metaClient, err := buildReadGH()
-	if err != nil {
-		return nil, err
-	}
-	diffClient, err := buildReadGH()
-	if err != nil {
-		return nil, err
-	}
-	writeClient, err := buildWriteGH()
-	if err != nil {
-		return nil, err
-	}
-
-	return &Client{
-		Shadow:         shadow,
-		actIn:          actIn,
-		mergeInto:      mergeInto,
-		reservedLabels: reserved,
-		gh:             metaClient,
-		diffGH:         diffClient,
-		writeGH:        writeClient,
-		maxFiles:       maxFiles,
-		stats:          metrics,
-		appAuth:        appAuth,
-		appCreds:       appCreds,
-		token:          token,
-		authMode:       authMode,
-	}, nil
-}
-
-// AuthMode returns a non-secret description of the active authentication mode.
-func (c *Client) AuthMode() string {
-	if c == nil || c.authMode == "" {
-		return "unknown"
-	}
-	return c.authMode
-}
-
-// InstallationToken returns a repository-scoped GitHub App installation token when
-// authenticated as a GitHub App, or falls back to the configured static token.
-func (c *Client) InstallationToken(ctx context.Context, owner, repo string) (string, error) {
-	if c.appAuth != nil {
-		return c.appAuth.InstallationToken(ctx, owner, repo)
-	}
-	return c.token, nil
-}
-
-// Stats returns a snapshot of request and ETag 304 cache statistics.
-func (c *Client) Stats() ClientStats {
-	return ClientStats{
-		Requests:       c.stats.requests.Load(),
-		Upstream200:    c.stats.upstream200.Load(),
-		NotModified304: c.stats.notModified304.Load(),
-		CacheHits:      c.stats.cacheHits.Load(),
-	}
-}
-
-// RawHTTPClient exposes the read-only HTTP client (useful for tests asserting the read-only guard).
-func (c *Client) RawHTTPClient() *http.Client {
-	return c.gh.Client()
-}
-
-// FetchPRMetadata fetches pull request metadata, changed files, check runs, and active review comments.
-func (c *Client) FetchPRMetadata(ctx context.Context, owner, repo string, prNum int) (*PRMetadata, error) {
-	if owner == "" || repo == "" || prNum <= 0 {
-		return nil, fmt.Errorf("invalid PR coordinates: owner=%q repo=%q pr=%d", owner, repo, prNum)
-	}
-
-	pr, resp, err := c.gh.PullRequests.Get(ctx, owner, repo, prNum)
-	if err != nil {
-		return nil, fmt.Errorf("fetch PR %s/%s#%d: %w", owner, repo, prNum, err)
-	}
-
-	meta := &PRMetadata{
-		Owner:          owner,
-		Repo:           repo,
-		Number:         pr.GetNumber(),
-		Title:          pr.GetTitle(),
-		Body:           pr.GetBody(),
-		State:          pr.GetState(),
-		Merged:         pr.GetMerged(),
-		Milestone:      pr.GetMilestone().GetTitle(),
-		HeadRepo:       pr.GetHead().GetRepo().GetFullName(),
-		HTMLURL:        pr.GetHTMLURL(),
-		HeadRefName:    pr.GetHead().GetRef(),
-		HeadRefOID:     pr.GetHead().GetSHA(),
-		BaseRefName:    pr.GetBase().GetRef(),
-		Author:         pr.GetUser().GetLogin(),
-		IsDraft:        pr.GetDraft(),
-		Mergeable:      pr.Mergeable,
-		MergeableState: pr.GetMergeableState(),
-		ChangedFiles:   pr.GetChangedFiles(),
-		Additions:      pr.GetAdditions(),
-		Deletions:      pr.GetDeletions(),
-		FetchedAt:      time.Now().UTC(),
-	}
-	if resp != nil && resp.Response != nil {
-		meta.ETag = resp.Header.Get("ETag")
-		meta.FromCache = resp.Header.Get(httpcache.XFromCache) == "1"
-	}
-
-	for _, l := range pr.Labels {
-		meta.Labels = append(meta.Labels, l.GetName())
-	}
-
-	files, err := c.listPRFiles(ctx, owner, repo, prNum)
-	if err != nil {
-		return nil, err
-	}
-	meta.Files = files
-	if meta.ChangedFiles == 0 && len(files) > 0 {
-		meta.ChangedFiles = len(files)
-	}
-
-	if meta.HeadRefOID != "" {
-		checks, err := c.listCheckRuns(ctx, owner, repo, meta.HeadRefOID)
-		if err != nil {
-			return nil, err
-		}
-		meta.CheckRuns = checks
-	}
-
-	comments, err := c.listActiveReviewComments(ctx, owner, repo, prNum)
-	if err != nil {
-		return nil, err
-	}
-	meta.UnresolvedComments = comments
-
-	return meta, nil
-}
-
-// FetchPRDiff fetches the unified diff for a pull request via go-github GetRaw(Diff).
-func (c *Client) FetchPRDiff(ctx context.Context, owner, repo string, prNum int) (string, error) {
-	if owner == "" || repo == "" || prNum <= 0 {
-		return "", fmt.Errorf("invalid PR coordinates: owner=%q repo=%q pr=%d", owner, repo, prNum)
-	}
-	diff, _, err := c.diffGH.PullRequests.GetRaw(ctx, owner, repo, prNum, gh.RawOptions{Type: gh.Diff})
-	if err != nil {
-		return "", fmt.Errorf("fetch PR diff %s/%s#%d: %w", owner, repo, prNum, err)
-	}
-	return diff, nil
-}
-
-// ListOpenIssues lists open issues and pull requests for owner/repo sorted by most recently updated,
-// capped at limit (defaults to 10 if limit <= 0). Items with IsPullRequest == true are PRs.
-func (c *Client) ListOpenIssues(ctx context.Context, owner, repo string, limit int) ([]IssueSummary, error) {
-	if owner == "" || repo == "" {
-		return nil, fmt.Errorf("invalid repository coordinates: owner=%q repo=%q", owner, repo)
-	}
-	if limit <= 0 {
-		limit = 10
-	}
-	perPage := 100
-	if limit < perPage {
-		perPage = limit
-	}
-
-	var out []IssueSummary
-	opts := &gh.IssueListByRepoOptions{
-		State:       "open",
-		Sort:        "updated",
-		Direction:   "desc",
-		ListOptions: gh.ListOptions{PerPage: perPage, Page: 1},
-	}
-	for len(out) < limit {
-		issues, resp, err := c.gh.Issues.ListByRepo(ctx, owner, repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list open issues %s/%s: %w", owner, repo, err)
-		}
-		for _, iss := range issues {
-			out = append(out, issueSummary(iss))
-			if len(out) >= limit {
-				return out, nil
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return out, nil
-}
-
-func issueSummary(iss *gh.Issue) IssueSummary {
-	labels := make([]string, 0, len(iss.Labels))
-	for _, l := range iss.Labels {
-		if name := strings.TrimSpace(l.GetName()); name != "" {
-			labels = append(labels, name)
-		}
-	}
-	return IssueSummary{
-		Number:        iss.GetNumber(),
-		Title:         iss.GetTitle(),
-		Body:          iss.GetBody(),
-		State:         iss.GetState(),
-		HTMLURL:       iss.GetHTMLURL(),
-		Author:        iss.GetUser().GetLogin(),
-		Labels:        labels,
-		Milestone:     iss.GetMilestone().GetTitle(),
-		IsPullRequest: iss.IsPullRequest(),
-		Comments:      iss.GetComments(),
-		CreatedAt:     iss.GetCreatedAt().Time,
-		UpdatedAt:     iss.GetUpdatedAt().Time,
-	}
+	// A diff has the same URL as its pull request, so in one cache they would push each other out.
+	c.gh, c.diffGH = client(cached(login)), client(cached(login))
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, next: login})
+	return c, nil
 }
 
 // Login is the account Looper's comments appear under, or "" without a GitHub App.
 func (c *Client) Login() string {
-	if c.appCreds == nil || c.appCreds.Slug == "" {
+	if c.slug == "" {
 		return ""
 	}
-	return c.appCreds.Slug + "[bot]"
+	return c.slug + "[bot]"
 }
 
-func (c *Client) listPRFiles(ctx context.Context, owner, repo string, prNum int) ([]ChangedFile, error) {
-	var out []ChangedFile
-	opts := &gh.ListOptions{PerPage: 100, Page: 1}
-	for {
-		files, resp, err := c.gh.PullRequests.ListFiles(ctx, owner, repo, prNum, opts)
+// pages reads a list to its end, or until it has limit entries.
+func pages[T any](limit int, get func(gh.ListOptions) ([]T, *gh.Response, error)) (out []T, err error) {
+	for at := (gh.ListOptions{Page: 1, PerPage: 100}); at.Page > 0 && len(out) < limit; {
+		page, resp, err := get(at)
 		if err != nil {
-			return nil, fmt.Errorf("list PR files %s/%s#%d: %w", owner, repo, prNum, err)
+			return nil, err
 		}
-		for _, f := range files {
-			out = append(out, ChangedFile{
-				Filename:  f.GetFilename(),
-				Status:    f.GetStatus(),
-				Additions: f.GetAdditions(),
-				Deletions: f.GetDeletions(),
-				Changes:   f.GetChanges(),
-				Patch:     f.GetPatch(),
-			})
-			if len(out) >= c.maxFiles {
-				return out, nil
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+		out, at.Page = append(out, page...), resp.NextPage
 	}
-	return out, nil
-}
-
-func (c *Client) listCheckRuns(ctx context.Context, owner, repo, ref string) ([]CheckRunSummary, error) {
-	var out []CheckRunSummary
-	opts := &gh.ListCheckRunsOptions{ListOptions: gh.ListOptions{PerPage: 100, Page: 1}}
-	for {
-		res, resp, err := c.gh.Checks.ListCheckRunsForRef(ctx, owner, repo, ref, opts)
-		if err != nil {
-			// Check runs may return 403/404 for tokens lacking checks:read on some repos;
-			// degrade gracefully rather than failing read-only PR observation.
-			var ghErr *gh.ErrorResponse
-			if errors.As(err, &ghErr) && ghErr.Response != nil &&
-				(ghErr.Response.StatusCode == http.StatusForbidden || ghErr.Response.StatusCode == http.StatusNotFound) {
-				return out, nil
-			}
-			return nil, fmt.Errorf("list check runs %s/%s@%s: %w", owner, repo, ref, err)
-		}
-		if res != nil {
-			for _, cr := range res.CheckRuns {
-				out = append(out, CheckRunSummary{
-					Name:       cr.GetName(),
-					Status:     cr.GetStatus(),
-					Conclusion: cr.GetConclusion(),
-					HTMLURL:    cr.GetHTMLURL(),
-					DetailsURL: cr.GetDetailsURL(),
-				})
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return out, nil
-}
-
-func (c *Client) listActiveReviewComments(ctx context.Context, owner, repo string, prNum int) ([]CommentSummary, error) {
-	var out []CommentSummary
-	opts := &gh.PullRequestListCommentsOptions{
-		ListOptions: gh.ListOptions{PerPage: 100, Page: 1},
-	}
-	for {
-		comments, resp, err := c.gh.PullRequests.ListComments(ctx, owner, repo, prNum, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list PR review comments %s/%s#%d: %w", owner, repo, prNum, err)
-		}
-		for _, cm := range comments {
-			// Filter out comments that are clearly outdated on the current diff
-			// (GitHub REST sets position=nil while original_position!=nil for outdated review threads).
-			if cm.Position == nil && cm.OriginalPosition != nil {
-				continue
-			}
-			line := cm.GetLine()
-			if line == 0 {
-				line = cm.GetOriginalLine()
-			}
-			out = append(out, CommentSummary{
-				ID:              cm.GetID(),
-				Author:          cm.GetUser().GetLogin(),
-				Path:            cm.GetPath(),
-				Line:            line,
-				Body:            cm.GetBody(),
-				CreatedAt:       cm.GetCreatedAt().Time,
-				IsReviewComment: true,
-				ReplyTo:         cm.GetInReplyTo(),
-			})
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	return out, nil
+	return out[:min(limit, len(out))], nil
 }

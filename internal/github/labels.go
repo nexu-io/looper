@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -19,24 +20,19 @@ type Label struct {
 
 // labels lists what Looper may use, without the reserved labels, such as those that start other
 // automation. from is the cached client for looking and the write client before acting.
-func (c *Client) labels(ctx context.Context, from *gh.Client, owner, repo string) ([]Label, error) {
-	var out []Label
-	opts := &gh.ListOptions{PerPage: 100}
-	for {
-		page, resp, err := from.Issues.ListLabels(ctx, owner, repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list labels: %w", err)
-		}
-		for _, l := range page {
-			if !c.reserved(l.GetName()) {
-				out = append(out, Label{Name: l.GetName(), Description: l.GetDescription(), Color: l.GetColor()})
-			}
-		}
-		if resp.NextPage == 0 {
-			return out, nil
-		}
-		opts.Page = resp.NextPage
+func (c *Client) labels(ctx context.Context, from *gh.Client, owner, repo string) (out []Label, err error) {
+	all, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.Label, *gh.Response, error) {
+		return from.Issues.ListLabels(ctx, owner, repo, &at)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list labels: %w", err)
 	}
+	for _, l := range all {
+		if !c.reserved(l.GetName()) {
+			out = append(out, Label{Name: l.GetName(), Description: l.GetDescription(), Color: l.GetColor()})
+		}
+	}
+	return out, nil
 }
 
 // reserved ignores case, as GitHub does.
@@ -102,21 +98,18 @@ type Milestone struct {
 }
 
 func (c *Client) milestones(ctx context.Context, from *gh.Client, owner, repo string) (out []Milestone, err error) {
-	opts := &gh.MilestoneListOptions{State: "all", ListOptions: gh.ListOptions{PerPage: 100}}
-	for page := 1; page > 0; {
-		opts.Page = page
-		found, resp, err := from.Issues.ListMilestones(ctx, owner, repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list milestones: %w", err)
+	all, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.Milestone, *gh.Response, error) {
+		return from.Issues.ListMilestones(ctx, owner, repo, &gh.MilestoneListOptions{State: "all", ListOptions: at})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list milestones: %w", err)
+	}
+	for _, m := range all {
+		one := Milestone{Number: m.GetNumber(), Title: m.GetTitle(), Description: m.GetDescription(), State: m.GetState(), Open: m.GetOpenIssues(), Closed: m.GetClosedIssues()}
+		if m.DueOn != nil {
+			one.DueOn = m.DueOn.UTC().Format("2006-01-02")
 		}
-		for _, m := range found {
-			one := Milestone{Number: m.GetNumber(), Title: m.GetTitle(), Description: m.GetDescription(), State: m.GetState(), Open: m.GetOpenIssues(), Closed: m.GetClosedIssues()}
-			if m.DueOn != nil {
-				one.DueOn = m.DueOn.UTC().Format("2006-01-02")
-			}
-			out = append(out, one)
-		}
-		page = resp.NextPage
+		out = append(out, one)
 	}
 	return out, nil
 }

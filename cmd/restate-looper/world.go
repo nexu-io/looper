@@ -119,9 +119,9 @@ func request(step loop.Step) *ghclient.Request {
 	return &r
 }
 
-func (w world) FetchPRMetadata(ctx context.Context, owner, repo string, number int) (*ghclient.PRMetadata, error) {
-	meta, err := w.Client.FetchPRMetadata(ctx, owner, repo, number)
-	return meta, final(err)
+func (w world) FetchPR(ctx context.Context, owner, repo string, number int) (*ghclient.PR, error) {
+	pr, err := w.Client.FetchPR(ctx, owner, repo, number)
+	return pr, final(err)
 }
 
 func (w world) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
@@ -152,18 +152,18 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
-func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
-	w := world{rt.GHClient, workDir}
+func newLoop(client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
+	w := world{client, workDir}
 	return &loop.Loop{
 		Ledger: facts, World: w,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
-			Observer: w, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
+			Observer: w, Checkout: (&ghclient.Checkouts{Dir: workDir}).Checkout, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.
-				req.AuthorRole, _ = rt.GHClient.Permission(ctx, owner, repo, req.Author)
-				return rt.CodexClient.Review(ctx, req, policiesDir, model)
+				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
+				return codex.Review(ctx, req, policiesDir, model)
 			},
 		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {
@@ -178,7 +178,7 @@ func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir s
 			}
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
-			tokens, err = rt.CodexClient.Ask(ctx, codexrpc.Question{
+			tokens, err = codex.Ask(ctx, codexrpc.Question{
 				Instructions: string(policy), Prompt: prompt, Dir: dir, Model: model, Schema: judgmentSchema,
 			}, &j)
 			if err != nil {

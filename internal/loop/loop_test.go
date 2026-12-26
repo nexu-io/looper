@@ -98,14 +98,14 @@ func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (strin
 	f.mu.Unlock()
 	return "done", f.cut()
 }
-func (f *fake) FetchPRMetadata(context.Context, string, string, int) (*ghclient.PRMetadata, error) {
+func (f *fake) FetchPR(context.Context, string, string, int) (*ghclient.PR, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	state := "closed"
 	if f.open {
 		state = "open"
 	}
-	return &ghclient.PRMetadata{Number: 7, State: state, HeadRefOID: f.head, BaseRefName: f.base}, nil
+	return &ghclient.PR{State: state, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
 }
 func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error) {
 	if f.during != nil {
