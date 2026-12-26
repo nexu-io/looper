@@ -288,7 +288,7 @@ func TestWebhookHandlerHMACFromAppCreds(t *testing.T) {
 	}))
 	defer restateMock.Close()
 
-	h := newWebhookHandler(restateMock.URL, secret, "policy-abc")
+	h := newWebhookHandler(newEventForwarder(restateMock.URL, "policy-abc"), secret)
 	payload := []byte(`{"action":"synchronize","pull_request":{"number":719,"head":{"sha":"abc123"}},"repository":{"name":"looper","owner":{"login":"nexu-io"}}}`)
 
 	// Missing/invalid HMAC signature -> 401 Unauthorized.
@@ -313,13 +313,13 @@ func TestWebhookHandlerHMACFromAppCreds(t *testing.T) {
 	goodReq.Header.Set("X-Hub-Signature-256", validSig)
 	goodRec := httptest.NewRecorder()
 	h.ServeHTTP(goodRec, goodReq)
-	if goodRec.Code != http.StatusOK {
-		t.Fatalf("expected 200 for valid signed webhook, got %d: %s", goodRec.Code, goodRec.Body.String())
+	if goodRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid signed webhook, got %d: %s", goodRec.Code, goodRec.Body.String())
 	}
 	if forwardedDelivery != "deliv-719-valid" {
 		t.Fatalf("expected idempotency-key deliv-719-valid, got %q", forwardedDelivery)
 	}
-	if !strings.Contains(forwardedPath, "/ItemLedger/") || !strings.HasSuffix(forwardedPath, "/OnGitHubEvent") {
+	if !strings.Contains(forwardedPath, "/ItemLedger/") || !strings.HasSuffix(forwardedPath, "/OnGitHubEvent/send") {
 		t.Fatalf("unexpected Restate target path: %q", forwardedPath)
 	}
 }

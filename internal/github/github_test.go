@@ -266,7 +266,7 @@ func TestMirrorManagerReadOnlyWorktreeAndReferenceRepoUntouched(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 
-	gitRun(tmp, "init", "--bare", originBare)
+	gitRun(tmp, "init", "--bare", "-b", "main", originBare)
 	gitRun(tmp, "clone", originBare, workRepo)
 	if err := os.WriteFile(filepath.Join(workRepo, "README.md"), []byte("base\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -343,5 +343,34 @@ func TestMirrorManagerReadOnlyWorktreeAndReferenceRepoUntouched(t *testing.T) {
 	}
 	if _, err := os.Stat(wt.WorktreePath); !os.IsNotExist(err) {
 		t.Fatalf("expected worktree %s to be deleted after Cleanup, stat err=%v", wt.WorktreePath, err)
+	}
+}
+
+func TestReadsRevalidateDespiteGitHubMaxAge(t *testing.T) {
+	t.Parallel()
+	var hits, notModified atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("ETag", `"v1"`)
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			notModified.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":7}`))
+	}))
+	defer srv.Close()
+	client, err := NewClient(context.Background(), ClientConfig{BaseURL: srv.URL, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if id, err := client.RepositoryID(context.Background(), "nexu-io", "looper"); err != nil || id != 7 {
+			t.Fatalf("RepositoryID = %d, %v", id, err)
+		}
+	}
+	if hits.Load() != 2 || notModified.Load() != 1 {
+		t.Fatalf("expected the second read to revalidate with a 304: hits=%d 304=%d", hits.Load(), notModified.Load())
 	}
 }

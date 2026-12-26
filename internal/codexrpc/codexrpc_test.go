@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -21,7 +21,7 @@ import (
 // non-LLM `thread/list` RPC, and clean process shutdown with ZERO LLM tokens.
 func TestRealCodexAppServerHandshake(t *testing.T) {
 	bin := DefaultCodexBinary()
-	if _, err := os.Stat(bin); err != nil {
+	if _, err := exec.LookPath(bin); err != nil {
 		t.Fatalf("expected real codex binary at %q: %v", bin, err)
 	}
 
