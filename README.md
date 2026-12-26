@@ -5,7 +5,7 @@ Durable, read-only GitHub PR reviewer & RSI backlog runner built on **Restate Vi
 ## Architecture
 
 ```
-GitHub Webhook (/webhooks/github, HMAC-SHA256 + X-GitHub-Delivery)
+GitHub App events (delivery pull, or /webhooks/github push; keyed by X-GitHub-Delivery)
         │
         ▼  idempotency-key: <X-GitHub-Delivery>
 Restate Ingress (:8080) ──► ItemLedger/<github:owner/repo:pr#N> (Virtual Object, serialized per PR)
@@ -62,26 +62,20 @@ Pass `--org ""` to register the App under a personal GitHub account instead of a
 
 Whenever `~/.restate-looper/secrets/github-app.json` exists (or `--app-creds` is passed), `serve`, `run-pr`, and `rsi` automatically authenticate as the `looper-rsi` GitHub App via `ghinstallation/v2`, and `serve` automatically uses its `webhook_secret` for HMAC-SHA256 verification on `/webhooks/github`.
 
-### 2. Run Long-Lived Service + Webhook Ingress (`serve`)
+### 2. Run the long-lived service (`serve`)
 
 ```bash
 ./bin/restate-server --listen-mode tcp &
-go run ./cmd/restate-looper serve \
-  --listen :9080 \
-  --webhook-listen :8081 \
-  --restate-ingress http://127.0.0.1:8080 \
-  --app-creds ~/.restate-looper/secrets/github-app.json \
-  --shadow=true \
-  --live-codex=false
+go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true --live-codex=true
 ```
 
-Register the deployment with Restate Admin API:
+`serve` registers itself with Restate on startup.
 
-```bash
-curl -X POST http://127.0.0.1:9070/deployments \
-  -H 'content-type: application/json' \
-  -d '{"uri":"http://127.0.0.1:9080"}'
-```
+**How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 15s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
+
+Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-listen`. Both paths use the delivery GUID as the Restate idempotency key, so running both does not run an event twice.
+
+Only `pull_request` `opened`, `synchronize`, `reopened` and `ready_for_review` start a review.
 
 ### 3. Run Full Live End-to-End Shadow Review (`run-pr`)
 

@@ -71,13 +71,13 @@ func printUsage() {
 
 Usage:
   restate-looper setup-app [flags]   One-click GitHub App Manifest registration & 0600 credentials setup
-  restate-looper serve     [flags]   Run Restate Virtual Object service endpoint + GitHub Webhook HTTP ingress
+  restate-looper serve     [flags]   Run the Restate service and receive GitHub App events (pull by default, push optional)
   restate-looper run-pr    [flags]   Run full live end-to-end PR shadow review against local restate-server
   restate-looper rsi       [flags]   Run read-only RSI backlog triage & review across open Issues & PRs
 
 Examples:
   restate-looper setup-app --org nexu-io --name looper-rsi --webhook-url https://looper.example.com --port 18990 --out ~/.restate-looper/secrets/github-app.json
-  restate-looper serve --listen :9080 --webhook-listen :8081 --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --live-codex=false
+  restate-looper serve --repos nexu-io/looper --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --live-codex=false
   restate-looper run-pr --repo nexu-io/looper --pr 719 --app-creds ~/.restate-looper/secrets/github-app.json --reference-repo /Users/heggria/code/.repro/looper-src-20261224 --shadow=true --live-codex=false
   restate-looper rsi --repo nexu-io/looper --base-branch v2/restate-looper --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --limit 10
 `)
@@ -87,8 +87,11 @@ Examples:
 
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listenAddr := fs.String("listen", ":9080", "Restate sdk-go service endpoint listen address")
-	webhookListen := fs.String("webhook-listen", ":8081", "GitHub Webhook HTTP ingress listen address")
+	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle; events from other repos are ignored")
+	pollEvery := fs.Duration("poll-deliveries", 15*time.Second, "How often to pull App webhook deliveries from GitHub (0 disables; needs App credentials)")
+	restateAdmin := fs.String("restate-admin", "http://127.0.0.1:9070", "Restate Admin URL used to register this service on startup (empty skips)")
+	listenAddr := fs.String("listen", "127.0.0.1:9080", "Restate sdk-go service endpoint listen address")
+	webhookListen := fs.String("webhook-listen", "127.0.0.1:8081", "GitHub Webhook HTTP ingress listen address (empty disables push)")
 	restateIngress := fs.String("restate-ingress", "http://127.0.0.1:8080", "Restate Ingress base URL")
 	appCredsPath := fs.String("app-creds", ghclient.DefaultAppCredsPath(), "Path to GitHub App credentials JSON (auto-detected if present)")
 	webhookSecret := fs.String("webhook-secret", os.Getenv("GITHUB_WEBHOOK_SECRET"), "GitHub webhook HMAC-SHA256 secret (defaults to app-creds webhook_secret if present)")
@@ -136,7 +139,12 @@ func runServe(args []string) error {
 	defer rt.Close()
 
 	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	webhookHandler := newWebhookHandler(*restateIngress, effectiveSecret, policyHash)
+	forwarder := newEventForwarder(*restateIngress, policyHash)
+	forwarder.repos = map[string]bool{}
+	for _, slug := range strings.Split(*repos, ",") {
+		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
+	}
+	webhookHandler := newWebhookHandler(forwarder, effectiveSecret)
 	webhookHTTP := &http.Server{
 		Addr:              *webhookListen,
 		Handler:           webhookHandler,
@@ -154,13 +162,48 @@ func runServe(args []string) error {
 			errCh <- fmt.Errorf("restate service endpoint: %w", err)
 		}
 	}()
-	go func() {
-		fmt.Printf("[serve] GitHub Webhook ingress listening on %s (/webhooks/github -> %s; hmac=%s)\n",
-			*webhookListen, strings.TrimRight(*restateIngress, "/"), secretSource)
-		if err := webhookHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("webhook server: %w", err)
+	if *restateAdmin != "" {
+		if err := waitForTCP(ctx, *listenAddr, 15*time.Second); err != nil {
+			return err
 		}
-	}()
+		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
+			return err
+		}
+		names, err := registerRestateDeployment(ctx, *restateAdmin, "http://"+*listenAddr)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[serve] registered with Restate: %s\n", strings.Join(names, ", "))
+	}
+	if appCreds != nil && *pollEvery > 0 {
+		repoIDs := map[int64]bool{}
+		for slug := range forwarder.repos {
+			owner, repo, err := splitRepoSlug(slug)
+			if err != nil {
+				return err
+			}
+			id, err := rt.GHClient.RepositoryID(ctx, owner, repo)
+			if err != nil {
+				return err
+			}
+			repoIDs[id] = true
+		}
+		puller, err := newDeliveryPuller(rt.GHClient, forwarder, repoIDs, filepath.Join(*workDir, "delivery-cursor"), time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("[serve] pulling GitHub App deliveries every %s for %s\n", *pollEvery, *repos)
+		go puller.Run(ctx, *pollEvery)
+	}
+	if *webhookListen != "" {
+		go func() {
+			fmt.Printf("[serve] GitHub Webhook ingress listening on %s (/webhooks/github -> %s; hmac=%s)\n",
+				*webhookListen, strings.TrimRight(*restateIngress, "/"), secretSource)
+			if err := webhookHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("webhook server: %w", err)
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -677,10 +720,7 @@ type githubWebhookPayload struct {
 	} `json:"repository"`
 }
 
-func newWebhookHandler(restateIngressURL, secret, policyHash string) http.Handler {
-	ingressBase := strings.TrimRight(restateIngressURL, "/")
-	httpClient := &http.Client{Timeout: 10 * time.Minute}
-
+func newWebhookHandler(fwd *eventForwarder, secret string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -718,66 +758,22 @@ func newWebhookHandler(restateIngressURL, secret, policyHash string) http.Handle
 			return
 		}
 
-		var payload githubWebhookPayload
-		if err := json.Unmarshal(body, &payload); err != nil {
-			http.Error(w, "invalid json payload", http.StatusBadRequest)
+		outcome, err := fwd.Forward(r.Context(), eventType, deliveryID, body)
+		switch {
+		case errors.Is(err, errBadEvent):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-
-		owner := payload.Repository.Owner.Login
-		repo := payload.Repository.Name
-		var prNum int
-		var headSHA string
-		if payload.PullRequest != nil {
-			prNum = payload.PullRequest.Number
-			headSHA = payload.PullRequest.Head.SHA
-		} else if payload.Issue != nil && len(payload.Issue.PullRequest) > 0 && string(payload.Issue.PullRequest) != "null" {
-			prNum = payload.Issue.Number
-		}
-		if owner == "" || repo == "" || prNum <= 0 {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"ignored":true,"reason":"non_pr_event"}`))
-			return
-		}
-
-		entityKey := restateobj.BuildEntityKey(owner, repo, prNum)
-		ev := restateobj.GitHubEvent{
-			DeliveryID: deliveryID,
-			EventType:  eventType,
-			Action:     payload.Action,
-			Owner:      owner,
-			Repo:       repo,
-			PRNumber:   prNum,
-			HeadSHA:    headSHA,
-			PolicyHash: policyHash,
-		}
-		evBytes, err := json.Marshal(ev)
-		if err != nil {
-			http.Error(w, "marshal event failed", http.StatusInternalServerError)
-			return
-		}
-
-		targetURL := fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressBase, url.PathEscape(entityKey))
-		fwdReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(evBytes))
-		if err != nil {
-			http.Error(w, "build restate request failed", http.StatusInternalServerError)
-			return
-		}
-		fwdReq.Header.Set("Content-Type", "application/json")
-		fwdReq.Header.Set("idempotency-key", deliveryID)
-
-		resp, err := httpClient.Do(fwdReq)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("restate ingress error: %v", err), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(respBody)
+		w.WriteHeader(http.StatusAccepted)
+		if outcome == forwardIgnored {
+			_, _ = w.Write([]byte(`{"ignored":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"queued":true}`))
 	}
 
 	mux.HandleFunc("/webhooks/github", handler)
