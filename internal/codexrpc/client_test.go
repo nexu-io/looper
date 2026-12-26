@@ -1,0 +1,214 @@
+package codexrpc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// The real codex, without asking the model anything.
+func TestRealCodex(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	c, err := Start(ctx, DefaultCodexBinary())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.Version, PinnedCodexVersion) {
+		t.Errorf("%q is not the version this was checked with", c.Version)
+	}
+	dir, _ := os.Getwd() // the permission profile denies temporary directories
+	s, err := c.open(ctx, "Only a test.", dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.call(ctx, "thread/unsubscribe", map[string]any{"threadId": s.id}, nil); err != nil {
+		t.Error(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
+// codex is a fake at the other end of the pipes.
+type codex struct {
+	t       *testing.T
+	out     io.WriteCloser
+	mu      sync.Mutex
+	threads int
+	id      atomic.Int64
+	seen    map[string]int          // method -> how often
+	prompts map[string][]string     // by thread
+	waiting map[string]chan message // refusals by id
+	turn    func(x *codex, thread, prompt string)
+}
+
+func (x *codex) send(m map[string]any) {
+	raw, _ := json.Marshal(m)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	_, _ = x.out.Write(append(raw, '\n'))
+}
+
+func (x *codex) note(method, thread string, params map[string]any) {
+	params["threadId"] = thread
+	x.send(map[string]any{"method": method, "params": params})
+}
+
+func (x *codex) says(thread, text string) {
+	x.note("item/completed", thread, map[string]any{"item": map[string]any{"type": "agentMessage", "text": text}})
+}
+
+func (x *codex) ends(thread, status, why string) {
+	turn := map[string]any{"id": "turn", "status": status}
+	if why != "" {
+		turn["error"] = map[string]any{"message": why}
+	}
+	x.note("turn/completed", thread, map[string]any{"turn": turn})
+}
+
+// wants asks for something and returns the answer.
+func (x *codex) wants(id any, method, thread string) message {
+	raw, _ := json.Marshal(id)
+	answer := make(chan message, 1)
+	x.mu.Lock()
+	x.waiting[string(raw)] = answer
+	x.mu.Unlock()
+	x.send(map[string]any{"id": id, "method": method, "params": map[string]any{"threadId": thread, "command": "rm -rf /"}})
+	select {
+	case m := <-answer:
+		return m
+	case <-time.After(5 * time.Second):
+		x.t.Errorf("no answer to %s", method)
+		return message{}
+	}
+}
+
+func (x *codex) serve(in io.Reader) {
+	defer x.out.Close()
+	lines := bufio.NewScanner(in)
+	lines.Buffer(nil, 1<<20)
+	for lines.Scan() {
+		var m message
+		if err := json.Unmarshal(lines.Bytes(), &m); err != nil {
+			x.t.Error(err)
+		}
+		var p struct {
+			ThreadID, Permissions, ApprovalPolicy string
+			Input                                 []struct{ Text string }
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		x.mu.Lock()
+		x.seen[m.Method]++
+		if m.Method == "thread/start" {
+			x.threads++
+			p.ThreadID = fmt.Sprintf("thread-%d", x.threads)
+		}
+		answer := x.waiting[string(m.ID)]
+		x.mu.Unlock()
+		if (m.Method == "thread/start" || m.Method == "turn/start") && (p.Permissions != checkoutOnly || p.ApprovalPolicy != "never") {
+			x.t.Errorf("%s without the sandbox: %s", m.Method, m.Params)
+		}
+		switch {
+		case m.Method == "":
+			answer <- m
+		case m.ID != nil:
+			x.send(map[string]any{"id": m.ID, "result": map[string]any{"userAgent": "fake", "thread": map[string]any{"id": p.ThreadID}, "turn": map[string]any{"id": "turn"}}})
+			if m.Method == "turn/start" {
+				go x.turn(x, p.ThreadID, p.Input[0].Text)
+			}
+		}
+	}
+}
+
+func newCodex(t *testing.T, turn func(x *codex, thread, prompt string)) (*codex, *Client) {
+	in, toCodex := io.Pipe()
+	fromCodex, out := io.Pipe()
+	x := &codex{t: t, out: out, seen: map[string]int{}, waiting: map[string]chan message{}, turn: turn}
+	go x.serve(in)
+	c, err := connect(t.Context(), nil, fromCodex, toCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return x, c
+}
+
+// Many reviews share one process. Each gets its own answers, and nothing codex asks for is allowed.
+func TestReviewsAtTheSameTime(t *testing.T) {
+	x, c := newCodex(t, func(x *codex, thread, prompt string) {
+		for method, want := range refusals {
+			if got := x.wants(thread+method, method, thread); string(got.Result) != want {
+				t.Errorf("%s: %s %v", method, got.Result, got.Error)
+			}
+		}
+		if got := x.wants(int(x.id.Add(1)), "something/new", thread); got.Error == nil {
+			t.Errorf("an unknown request was granted: %s", got.Result)
+		}
+		x.says(thread, "I look at the files first.")
+		pr, _, _ := strings.Cut(prompt, "\n")
+		if !strings.HasPrefix(pr, "Review") {
+			pr = "settled"
+		}
+		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}]}`)
+		x.note("thread/tokenUsage/updated", thread, map[string]any{"tokenUsage": map[string]any{"total": map[string]any{"totalTokens": 1500, "cachedInputTokens": 500}}})
+		x.ends(thread, "completed", "")
+	})
+	var wg sync.WaitGroup
+	for n := range 10 {
+		wg.Go(func() {
+			o, tokens, err := c.Review(t.Context(), ReviewRequest{Repo: "o/r", PRNumber: n, WorktreePath: "/w"}, "../../policies", "")
+			if err != nil || o.Summary != "settled" || len(o.Findings) != 1 || o.Findings[0].Blocking || tokens != 1000 {
+				t.Errorf("%d: %+v %d %v", n, o, tokens, err)
+			}
+			var got struct{ Summary string }
+			if _, err := c.Ask(t.Context(), Question{Prompt: fmt.Sprintf("Review %d", n)}, &got); err != nil || got.Summary != fmt.Sprintf("Review %d", n) {
+				t.Errorf("%d: %+v %v", n, got, err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := c.Close(); err != nil {
+		t.Error(err)
+	}
+	if x.seen["initialized"] != 1 || x.seen["turn/start"] != 30 || x.seen["thread/unsubscribe"] != 20 {
+		t.Error(x.seen)
+	}
+}
+
+func TestAQuestionWithoutAnAnswer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		turn func(x *codex, thread, prompt string)
+		want string
+	}{
+		"failed":   {func(x *codex, thread, _ string) { x.ends(thread, "failed", "usage limit reached") }, "usage limit reached"},
+		"cut off":  {func(x *codex, thread, _ string) { x.says(thread, `{"a":1}`); x.ends(thread, "interrupted", "") }, "interrupted"},
+		"not JSON": {func(x *codex, thread, _ string) { x.says(thread, "Sorry."); x.ends(thread, "completed", "") }, "not the requested JSON"},
+		"died":     {func(x *codex, _, _ string) { _ = x.out.Close() }, "codex stopped"},
+	} {
+		_, c := newCodex(t, tc.turn)
+		if _, err := c.Ask(t.Context(), Question{}, &struct{}{}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", name, err)
+		}
+		_ = c.Close()
+	}
+
+	x, c := newCodex(t, func(*codex, string, string) {})
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := c.Ask(ctx, Question{}, &struct{}{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error(err)
+	}
+	_ = c.Close()
+	if x.seen["turn/interrupt"] != 1 {
+		t.Error("the model was left working")
+	}
+}
