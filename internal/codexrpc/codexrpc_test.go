@@ -138,6 +138,7 @@ type mockAppServer struct {
 	unsubscribed       map[string]bool
 	interrupted        map[string]bool
 	protocolViolations []string
+	prTags             sync.Map // thread -> PR line
 	stallTurns         bool
 }
 
@@ -368,9 +369,14 @@ func (m *mockAppServer) handleClientRequest(id json.RawMessage, method string, p
 			for _, line := range strings.Split(p.Input[0].Text, "\n") {
 				if strings.HasPrefix(line, "Review pull request #") {
 					prTag = strings.TrimSpace(line)
+					m.prTags.Store(p.ThreadID, prTag)
 					break
 				}
 			}
+		}
+		// A follow-up turn does not repeat the PR; the thread remembers it.
+		if tag, ok := m.prTags.Load(p.ThreadID); ok {
+			prTag = tag.(string)
 		}
 
 		// 1. Emit turn/started notification.
@@ -602,8 +608,8 @@ func TestConcurrentMultiThreadTurnAndFailClosedApprovals(t *testing.T) {
 		t.Fatalf("expected %d thread/unsubscribe calls, got %d", concurrency, unsubCount)
 	}
 
-	// Each of the 10 turns triggers 3 server approval requests = 30 total fail-closed denials.
-	const expectedApprovals = concurrency * 3
+	// Each review has findings, so it takes two turns (review, then settle), each with 3 denials.
+	const expectedApprovals = concurrency * 2 * 3
 	if len(approvalReplies) != expectedApprovals {
 		t.Fatalf("expected %d approval replies on server, got %d", expectedApprovals, len(approvalReplies))
 	}
@@ -676,8 +682,8 @@ func TestConcurrentMultiThreadTurnAndFailClosedApprovals(t *testing.T) {
 		if rep.TotalTokens <= 0 || rep.InputTokens <= 0 || rep.OutputTokens <= 0 {
 			t.Fatalf("review %d: expected non-zero token counts, got %+v", i, rep)
 		}
-		if len(rep.BlockedApprovals) != 3 {
-			t.Fatalf("review %d: expected 3 thread-scoped BlockedApprovals, got %d", i, len(rep.BlockedApprovals))
+		if len(rep.BlockedApprovals) != 6 {
+			t.Fatalf("review %d: expected 6 thread-scoped BlockedApprovals, got %d", i, len(rep.BlockedApprovals))
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ type TurnOptions struct {
 	Cwd          string
 	Model        string
 	OutputSchema json.RawMessage
+	ReadRoot     string // commands that only read below this directory are allowed
 	OnDelta      func(delta string)
 }
 
@@ -71,6 +73,7 @@ type rpcResult struct {
 }
 
 type turnSubscription struct {
+	readRoot         string
 	mu               sync.Mutex
 	threadID         string
 	turnID           string
@@ -316,6 +319,7 @@ func (c *AppServerClient) StartTurn(ctx context.Context, threadID, prompt string
 	}
 
 	sub := newTurnSubscription(threadID, opts.OnDelta)
+	sub.readRoot = opts.ReadRoot
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -778,6 +782,14 @@ func (c *AppServerClient) handleServerRequest(id json.RawMessage, method string,
 		cmdStr = "write:" + extracted.GrantRoot
 	}
 
+	if method == ServerReqCommandExecutionApproval && (extracted.Kind == "" || extracted.Kind == "command") &&
+		(len(extracted.Network) == 0 || string(extracted.Network) == "null") {
+		if sub := c.getTurnSub(threadID); sub != nil && readsOnlyInside(sub.readRoot, extracted.Cwd, cmdStr, extracted.CommandActions) {
+			_ = c.writeJSON(jsonRPCResponseOut{ID: id, Result: simpleDecisionResponse{Decision: "accept"}})
+			return
+		}
+	}
+
 	attempt := BlockedApprovalAttempt{
 		Timestamp: time.Now().UTC(),
 		Method:    method,
@@ -912,20 +924,40 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 		cancel()
 	}()
 
-	prompt := BuildReviewPrompt(req)
-	turnRes, err := e.Client.StartTurn(ctx, threadID, prompt, TurnOptions{
-		Cwd:   req.WorktreePath,
-		Model: model,
-	})
+	ask := func(prompt string) (*TurnResult, error) {
+		res, err := e.Client.StartTurn(ctx, threadID, prompt, TurnOptions{
+			Cwd:          req.WorktreePath,
+			Model:        model,
+			OutputSchema: reviewSchema,
+			ReadRoot:     req.WorktreePath,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if res.Status == TurnStatusFailed {
+			msg := "codex review turn failed"
+			if res.Error != nil && res.Error.Message != "" {
+				msg = res.Error.Message
+			}
+			return nil, fmt.Errorf("%s (thread=%s turn=%s)", msg, res.ThreadID, res.TurnID)
+		}
+		return res, nil
+	}
+	turnRes, err := ask(BuildReviewPrompt(req))
 	if err != nil {
 		return nil, err
 	}
-	if turnRes.Status == TurnStatusFailed {
-		msg := "codex review turn failed"
-		if turnRes.Error != nil && turnRes.Error.Message != "" {
-			msg = turnRes.Error.Message
+	// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
+	// model looks again as the maintainer and decides what is worth holding the merge for.
+	if first := ParseReviewReportJSON(turnRes.Text, req); len(first.Findings) > 0 {
+		if settle, rerr := os.ReadFile(filepath.Join(policiesDir, "settle.md")); rerr == nil {
+			blocked, trace := turnRes.BlockedApprovals, turnRes.ProtocolTrace
+			if turnRes, err = ask(string(settle)); err != nil {
+				return nil, err
+			}
+			turnRes.BlockedApprovals = append(blocked, turnRes.BlockedApprovals...)
+			turnRes.ProtocolTrace = append(trace, turnRes.ProtocolTrace...)
 		}
-		return nil, fmt.Errorf("%s (thread=%s turn=%s)", msg, turnRes.ThreadID, turnRes.TurnID)
 	}
 
 	report := ParseReviewReportJSON(turnRes.Text, req)

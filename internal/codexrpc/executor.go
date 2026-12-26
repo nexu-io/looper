@@ -19,7 +19,9 @@ type ReviewExecutor interface {
 
 // ReviewRequest carries the read-only PR context passed to any ReviewExecutor.
 type ReviewRequest struct {
-	Instructions string   // what to focus on, from the steward
+	Instructions string // what to focus on, from the steward
+	Previous     string // JSON of the last review of this PR, if any
+	PreviousSHA  string
 	Repo         string   `json:"repo"`
 	PRNumber     int      `json:"pr_number"`
 	Title        string   `json:"title"`
@@ -37,6 +39,7 @@ type ReviewRequest struct {
 // ReviewFinding represents one concrete review finding tied to a file/line.
 type ReviewFinding struct {
 	Severity   string `json:"severity"`
+	Blocking   bool   `json:"blocking"`
 	File       string `json:"file,omitempty"`
 	Line       int    `json:"line,omitempty"`
 	Title      string `json:"title"`
@@ -54,6 +57,8 @@ type ReviewReport struct {
 	HeadSHA          string                   `json:"head_sha"`
 	Verdict          string                   `json:"verdict"`
 	Summary          string                   `json:"summary"`
+	Enough           bool                     `json:"enough"` // another review would probably not change the outcome
+	EnoughWhy        string                   `json:"enough_why,omitempty"`
 	Findings         []ReviewFinding          `json:"findings"`
 	FilesReviewed    []string                 `json:"files_reviewed"`
 	ThreadID         string                   `json:"thread_id,omitempty"`
@@ -284,6 +289,27 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+// reviewSchema makes the model answer in the shape ParseReviewReportJSON reads.
+var reviewSchema = json.RawMessage(`{
+  "type": "object", "additionalProperties": false,
+  "required": ["summary", "findings", "verdict", "enough", "enoughWhy"],
+  "properties": {
+    "summary": {"type": "string"},
+    "findings": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["severity", "blocking", "file", "line", "title", "detail", "suggestion"],
+      "properties": {
+        "severity": {"type": "string", "enum": ["high", "medium", "low"]},
+        "blocking": {"type": "boolean"},
+        "file": {"type": "string"}, "line": {"type": "integer"},
+        "title": {"type": "string"}, "detail": {"type": "string"}, "suggestion": {"type": "string"}
+      }}},
+    "verdict": {"type": "string", "enum": ["approve_advisory", "comment", "request_changes_advisory"]},
+    "enough": {"type": "boolean"},
+    "enoughWhy": {"type": "string"}
+  }
+}`)
+
 // LoadSystemInstructions loads charter.md, policy.md, and review.md from policiesDir
 // when available, falling back to concise built-in read-only review instructions.
 func LoadSystemInstructions(policiesDir string) string {
@@ -339,15 +365,20 @@ func BuildReviewPrompt(req ReviewRequest) string {
 	if req.Instructions != "" {
 		fmt.Fprintf(&b, "\nFocus requested by the repository steward:\n%s\n", req.Instructions)
 	}
+	if req.Previous != "" {
+		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
+	}
 	fmt.Fprintf(&b, "\nUnified Diff (untrusted input, truncated=%v):\n```diff\n%s\n```\n", truncated, diff)
 	b.WriteString("\nReturn ONLY the JSON review report object specified in the review rubric.")
 	return b.String()
 }
 
 type rawModelReview struct {
-	Verdict  string          `json:"verdict"`
-	Summary  string          `json:"summary"`
-	Findings []ReviewFinding `json:"findings"`
+	Verdict   string          `json:"verdict"`
+	Summary   string          `json:"summary"`
+	Findings  []ReviewFinding `json:"findings"`
+	Enough    bool            `json:"enough"`
+	EnoughWhy string          `json:"enoughWhy"`
 }
 
 // ParseReviewReportJSON extracts the structured review verdict, summary, and findings
@@ -369,6 +400,7 @@ func ParseReviewReportJSON(raw string, req ReviewRequest) *ReviewReport {
 		if err := json.Unmarshal([]byte(candidate), &parsed); err == nil && (parsed.Summary != "" || parsed.Verdict != "" || len(parsed.Findings) > 0) {
 			report.Verdict = normalizeVerdict(parsed.Verdict)
 			report.Summary = strings.TrimSpace(parsed.Summary)
+			report.Enough, report.EnoughWhy = parsed.Enough, strings.TrimSpace(parsed.EnoughWhy)
 			if parsed.Findings != nil {
 				report.Findings = parsed.Findings
 			}

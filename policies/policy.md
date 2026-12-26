@@ -9,10 +9,7 @@
    - GitHub API reads use conditional HTTP requests (`ETag` / `If-None-Match`) to conserve API quota.
 
 3. **Advisory-Only Verdicts**
-   - Valid verdicts are strictly advisory:
-     - `approve_advisory`: no high/medium defects found.
-     - `comment`: minor improvements, questions, or non-blocking observations.
-     - `request_changes_advisory`: high-severity bug, security risk, race condition, or broken contract found.
+   - Verdicts advise the maintainer and never merge or block by themselves. `review.md` says how to reach one.
 
 4. **Data & Secret Hygiene**
    - Never print or persist authentication tokens (`GITHUB_TOKEN`, API keys, cookies) into shadow review artifacts or audit logs.

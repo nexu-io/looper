@@ -125,12 +125,12 @@ func TestE2EStewardLateResultForOldCommit(t *testing.T) {
 	}
 	// Reviewing "abc" is accepted by the ledger and refused only by the charter: not retryable.
 	send(restateobj.Signal{DeliveryID: "push", Event: "pull_request"})
-	if st := waitTurn(2); st.Reviews[7] != "abc" {
+	if st := waitTurn(2); st.Reviews[7] != "abc@" {
 		t.Fatalf("review of abc not recorded: %v", st.Reviews)
 	}
 	send(restateobj.Signal{DeliveryID: "late", Event: "review_finished", Action: "failed", Number: 7, HeadSHA: "old"})
 	st := waitTurn(3)
-	if got := st.Journal[len(st.Journal)-1].Decision.Steps[0].Outcome; st.Reviews[7] != "abc" || got != "skipped: this commit was already sent for review" {
+	if got := st.Journal[len(st.Journal)-1].Decision.Steps[0].Outcome; st.Reviews[7] != "abc@" || got != "skipped: this commit was already sent for review" {
 		t.Fatalf("late result for an old commit reopened the new one: reviews=%v outcome=%q", st.Reviews, got)
 	}
 	// The steward saw "moved" but the PR is really at "abc": the ledger must refuse, and allow another try.

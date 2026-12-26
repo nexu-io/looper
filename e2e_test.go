@@ -253,8 +253,8 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 	if res1.Review == nil || res1.Review.Verdict != "request_changes_advisory" || len(res1.Review.Findings) != 1 {
 		t.Fatalf("unexpected review summary: %+v", res1.Review)
 	}
-	if res1.Review.BlockedApprovals != 1 {
-		t.Fatalf("expected 1 fail-closed blocked approval, got %d", res1.Review.BlockedApprovals)
+	if res1.Review.BlockedApprovals != 2 { // one in each of the two turns
+		t.Fatalf("expected 2 fail-closed blocked approvals, got %d", res1.Review.BlockedApprovals)
 	}
 	if reviewExecCalls.Load() != 1 {
 		t.Fatalf("expected reviewExecCalls=1, got %d", reviewExecCalls.Load())

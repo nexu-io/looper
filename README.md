@@ -77,6 +77,10 @@ Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-
 
 **Who decides what to do.** Every event goes to the `Steward`, one durable object per repository. It gathers events for 20s, shows the model the open work, its own memory and its recent decisions, and the model picks the next steps and when to wake up again. `policies/steward.md` describes the job; a `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`).
 
+**When a review is finished.** The reviewer answers "would merging this now leave the repository better?", sees its own previous review, and then looks again as the maintainer (`policies/settle.md`) to decide which findings are worth holding the merge for. It says when it has seen `enough`; no round limit is involved.
+
+**Run Looper with its own `CODEX_HOME`.** Otherwise your personal Codex instructions, plugins and MCP servers become part of its judgment. Set `project_doc_max_bytes = 0` there so files in a reviewed repository are not read as instructions.
+
 Code keeps only the hard limits: steps must target an open item, only `review_pr` starts by itself, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
 
 ### 3. Run Full Live End-to-End Shadow Review (`run-pr`)

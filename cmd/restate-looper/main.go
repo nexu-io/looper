@@ -141,7 +141,7 @@ func runServe(args []string) error {
 
 	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
 	if rt.CodexClient != nil {
-		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}))
+		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash))
 	} else {
 		return errors.New("serve needs --live-codex=true: the model decides what to do")
 	}
@@ -653,6 +653,8 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 			WorktreePath: in.WorktreePath,
 			Diff:         in.Diff,
 			Instructions: in.Instructions,
+			Previous:     previousReview(in.Previous),
+			PreviousSHA:  in.PreviousSHA,
 			ChangedFiles: in.ChangedFiles,
 			PoliciesDir:  cfg.PoliciesDir,
 			Model:        cfg.Model,
@@ -685,11 +687,26 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 	return rt, nil
 }
 
+// previousReview keeps only what the reviewer said, not run metadata.
+func previousReview(r *restateobj.ReviewSummary) string {
+	if r == nil {
+		return ""
+	}
+	raw, err := json.MarshalIndent(map[string]any{
+		"verdict": r.Verdict, "summary": r.Summary, "findings": r.Findings, "enough": r.Enough, "enoughWhy": r.EnoughWhy,
+	}, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.ReviewSummary {
 	findings := make([]restateobj.ReviewFinding, 0, len(rep.Findings))
 	for _, f := range rep.Findings {
 		findings = append(findings, restateobj.ReviewFinding{
 			Severity:   f.Severity,
+			Blocking:   f.Blocking,
 			File:       f.File,
 			Line:       f.Line,
 			Title:      f.Title,
@@ -700,6 +717,8 @@ func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.Re
 	return &restateobj.ReviewSummary{
 		Verdict:          rep.Verdict,
 		Summary:          rep.Summary,
+		Enough:           rep.Enough,
+		EnoughWhy:        rep.EnoughWhy,
 		Findings:         findings,
 		Executor:         rep.Executor,
 		Model:            model,
@@ -1053,7 +1072,7 @@ func computePolicyHash(policiesDir string, liveCodex bool) string {
 	} else {
 		_, _ = h.Write([]byte("mode:dry-run\n"))
 	}
-	for _, name := range []string{"charter.md", "policy.md", "review.md"} {
+	for _, name := range []string{"charter.md", "policy.md", "review.md", "settle.md"} {
 		data, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err == nil {
 			_, _ = h.Write([]byte(name + "\n"))

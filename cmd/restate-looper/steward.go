@@ -35,9 +35,10 @@ var decisionSchema = json.RawMessage(`{
 // modelBucket is the quota shared by every model call.
 const modelBucket = "llm-global"
 
-func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restateobj.AcquireReq) *restateobj.Steward {
+func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restateobj.AcquireReq, policyHash string) *restateobj.Steward {
 	dir := filepath.Join(workDir, "steward")
 	return &restateobj.Steward{
+		PolicyHash:  policyHash,
 		LimitBucket: modelBucket,
 		Limit:       &limit,
 		Snapshot:    rt.GHClient.SnapshotRepo,

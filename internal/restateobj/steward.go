@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -101,6 +102,7 @@ type Steward struct {
 	Batch       time.Duration // how long to gather events before deciding; 0 means 20s
 	Retry       time.Duration // wait after a failure; 0 means 10m
 	LimitBucket string
+	PolicyHash  string      // a new review policy makes old commits reviewable again
 	Limit       *AcquireReq // shared model quota; nil means none
 }
 
@@ -128,6 +130,9 @@ func appendSignal(pending []Signal, sig Signal) []Signal {
 	return pending
 }
 
+// reviewID names what a review covers: a commit, read under one version of the policy.
+func (s *Steward) reviewID(head string) string { return head + "@" + s.PolicyHash }
+
 // OnEvent records a signal and makes sure a decision follows shortly.
 func (s *Steward) OnEvent(ctx restate.ObjectContext, sig Signal) error {
 	st, err := restate.Get[StewardState](ctx, stewardStateKey)
@@ -135,7 +140,7 @@ func (s *Steward) OnEvent(ctx restate.ObjectContext, sig Signal) error {
 		return err
 	}
 	// The commit must match: a late result for an old commit says nothing about the new one.
-	if sig.Event == reviewFinished && canRetryReview(sig.Action) && st.Reviews[sig.Number] == sig.HeadSHA {
+	if sig.Event == reviewFinished && canRetryReview(sig.Action) && st.Reviews[sig.Number] == s.reviewID(sig.HeadSHA) {
 		delete(st.Reviews, sig.Number)
 	}
 	st.Pending = appendSignal(st.Pending, sig)
@@ -200,9 +205,12 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 		}
 	}
 
-	recent := st.Journal
+	recent := slices.Clone(st.Journal)
 	if len(recent) > stewardRecent {
 		recent = recent[len(recent)-stewardRecent:]
+	}
+	for i := range recent {
+		recent[i].Signals = nil // the decision and memory already say what mattered
 	}
 	batch := st.Pending[:min(len(st.Pending), stewardMaxPending)]
 	in, err := restate.Run(ctx, func(rc restate.RunContext) (DecideInput, error) {
@@ -235,7 +243,7 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 	}
 	for i := range rec.Decision.Steps {
 		step := &rec.Decision.Steps[i]
-		step.Outcome = judge(*step, open, st.Reviews)
+		step.Outcome = judge(*step, open, st.Reviews[step.Number] == s.reviewID(open[step.Number]))
 		if step.Outcome != "started" {
 			continue
 		}
@@ -246,7 +254,7 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 		if st.Reviews == nil {
 			st.Reviews = map[int]string{}
 		}
-		st.Reviews[step.Number] = open[step.Number]
+		st.Reviews[step.Number] = s.reviewID(open[step.Number])
 	}
 	st.Memory = rec.Decision.Memory
 	st.Journal = append(st.Journal, rec)
@@ -302,7 +310,7 @@ func (s *Steward) people(ctx context.Context, owner, repo string, sigs []Signal,
 
 // judge is the hard boundary: the model proposes, only read-only reviews start by themselves,
 // and one commit is reviewed once.
-func judge(step Step, open, reviews map[int]string) string {
+func judge(step Step, open map[int]string, reviewed bool) string {
 	head, exists := open[step.Number]
 	switch {
 	case step.Number != 0 && !exists:
@@ -311,7 +319,7 @@ func judge(step Step, open, reviews map[int]string) string {
 		return "proposed"
 	case head == "":
 		return "rejected: not a pull request"
-	case reviews[step.Number] == head:
+	case reviewed:
 		return "skipped: this commit was already sent for review"
 	default:
 		return "started"

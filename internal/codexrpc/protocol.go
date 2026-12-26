@@ -360,6 +360,10 @@ type approvalParamsExtract struct {
 	ItemID         string          `json:"itemId"`
 	CallID         string          `json:"callId"`
 	Command        json.RawMessage `json:"command"`
+	Cwd            string          `json:"cwd"`
+	Kind           string          `json:"kind"`
+	CommandActions []commandAction `json:"commandActions"`
+	Network        json.RawMessage `json:"networkApprovalContext"`
 	Reason         string          `json:"reason"`
 	Tool           string          `json:"tool"`
 	ServerName     string          `json:"serverName"`

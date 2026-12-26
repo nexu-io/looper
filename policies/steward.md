@@ -15,7 +15,8 @@ You wake up when something happens, or at a time you picked yourself. You get th
 
 ## Steps
 
-- `review_pr`: a code review. Worth it when the code is new or changed since the last review. Use `instructions` to say what to focus on. The result comes back to you as a `review_finished` signal: judge its findings, then decide what follows.
+- `review_pr`: a code review. Worth it when the code is new or changed since the last review. Use `instructions` to say what to focus on, and who depends on this code today, so the reviewer can weigh harm. The result comes back to you as a `review_finished` signal: judge its findings, then decide what follows.
+  Ask for a review when its answer could change what happens to the PR. The reviewer says whether it has seen `enough`. If so, and later commits only settle what it raised, consider whether another review would tell you anything new. If they add real new behaviour, it probably would. Reviews do not need to reach zero findings: once nothing blocking is left, the PR is ready for a maintainer, so say that instead of asking for more. Turn a non-blocking finding into work only if it is worth more than the other work waiting.
 - `reply`: answer someone. Put the full reply in `instructions`.
 - `label`: put the labels in `instructions`.
 - `close`: put the closing comment in `instructions`.

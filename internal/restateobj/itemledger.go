@@ -49,12 +49,15 @@ type ReviewInput struct {
 	ChangedFiles []string             `json:"changedFiles"`
 	Diff         string               `json:"diff"`
 	Instructions string               `json:"instructions,omitempty"`
+	Previous     *ReviewSummary       `json:"previous,omitempty"` // this PR's last review
+	PreviousSHA  string               `json:"previousSha,omitempty"`
 	Metadata     *ghclient.PRMetadata `json:"metadata,omitempty"`
 }
 
 // ReviewFinding is a single structured review finding.
 type ReviewFinding struct {
 	Severity   string `json:"severity"`
+	Blocking   bool   `json:"blocking"`
 	File       string `json:"file,omitempty"`
 	Line       int    `json:"line,omitempty"`
 	Title      string `json:"title"`
@@ -67,6 +70,8 @@ type ReviewFinding struct {
 type ReviewSummary struct {
 	Verdict          string          `json:"verdict"`
 	Summary          string          `json:"summary"`
+	Enough           bool            `json:"enough"`
+	EnoughWhy        string          `json:"enoughWhy,omitempty"`
 	Findings         []ReviewFinding `json:"findings"`
 	Executor         string          `json:"executor"`
 	Model            string          `json:"model,omitempty"`
@@ -260,6 +265,14 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		if err != nil {
 			return observedPR{}, err
 		}
+		// The diff is fetched by PR number. If someone pushed in between, look again.
+		again, err := l.cfg.Observer.FetchPRMetadata(runCtx, ev.Owner, ev.Repo, ev.PRNumber)
+		if err != nil {
+			return observedPR{}, err
+		}
+		if again.HeadRefOID != meta.HeadRefOID {
+			return observedPR{}, fmt.Errorf("PR head moved from %s to %s while reading it", meta.HeadRefOID, again.HeadRefOID)
+		}
 		return observedPR{
 			Metadata:   meta,
 			Diff:       diff,
@@ -387,6 +400,10 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		return HandleResult{}, restate.TerminalErrorf("ItemLedger misconfigured: ReviewFn is nil")
 	}
 
+	// Count the attempt before paying for it, so failures count too.
+	state.AttemptsBySHA[headSHA]++
+	restate.Set(ctx, itemLedgerStateKey, state)
+
 	// Step 5: Durable read-only worktree materialization + review execution + shadow artifact write.
 	reviewRes, err := restate.Run(ctx, func(runCtx restate.RunContext) (reviewStepResult, error) {
 		var worktreePath string
@@ -396,6 +413,9 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 				return reviewStepResult{}, err
 			}
 			defer func() { _ = wt.Cleanup() }()
+			if wt.HeadSHA != headSHA {
+				return reviewStepResult{}, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, headSHA)
+			}
 			worktreePath = wt.WorktreePath
 		}
 
@@ -414,6 +434,8 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			ChangedFiles: changedPaths,
 			Diff:         obs.Diff,
 			Instructions: ev.Instructions,
+			Previous:     state.LastReview,
+			PreviousSHA:  state.LastReviewedSHA,
 			Metadata:     obs.Metadata,
 		})
 		if err != nil {
@@ -427,7 +449,15 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			summary.GeneratedAt = now
 		}
 
-		artifactPath, err := WriteShadowArtifact(l.cfg.ShadowDir, ShadowArtifact{
+		return reviewStepResult{Summary: summary, CompletedAt: now}, nil
+	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(1)) // one paid call per quota token
+	if err != nil {
+		return HandleResult{}, err
+	}
+
+	// Writing the file is separate, so a full disk never repeats the review.
+	reviewRes.ArtifactPath, err = restate.Run(ctx, func(restate.RunContext) (string, error) {
+		return WriteShadowArtifact(l.cfg.ShadowDir, ShadowArtifact{
 			SchemaVersion: "1.0",
 			ShadowMode:    l.cfg.Charter.ShadowModeOnly,
 			EntityKey:     entityKey,
@@ -438,25 +468,15 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			HeadSHA:       headSHA,
 			PolicyHash:    policyHash,
 			Metadata:      obs.Metadata,
-			Review:        summary,
-			WrittenAt:     now,
+			Review:        reviewRes.Summary,
+			WrittenAt:     reviewRes.CompletedAt,
 		})
-		if err != nil {
-			return reviewStepResult{}, err
-		}
-
-		return reviewStepResult{
-			Summary:      summary,
-			ArtifactPath: artifactPath,
-			CompletedAt:  now,
-		}, nil
-	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(3))
+	}, restate.WithName("write-review"), restate.WithMaxRetryAttempts(5))
 	if err != nil {
 		return HandleResult{}, err
 	}
 
 	// Step 6: Persist structured ReviewSummary + HeadSHA + AuditLog in Restate durable state.
-	state.AttemptsBySHA[headSHA]++
 	state.LastReviewedSHA = headSHA
 	state.PolicyHash = policyHash
 	state.SpentMicros += reviewRes.Summary.CostMicros
