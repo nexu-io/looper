@@ -39,6 +39,10 @@ type ClientConfig struct {
 	// Write methods (PostReview, PostComment) and non-GET/HEAD requests are
 	// strictly gated behind Shadow == false.
 	Shadow *bool
+	// ActIn lists owner/repo where comments and labels are allowed even in shadow mode.
+	ActIn []string
+	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
+	ReservedLabels []string
 	// BaseURL optionally overrides the GitHub REST API base URL (e.g., for httptest servers).
 	BaseURL string
 	// BaseTransport optionally overrides the underlying http.RoundTripper.
@@ -124,17 +128,18 @@ type PRSnapshot struct {
 
 // IssueSummary summarizes an open GitHub issue or pull request returned by ListOpenIssues.
 type IssueSummary struct {
-	Number        int       `json:"number"`
-	Title         string    `json:"title"`
-	Body          string    `json:"body"`
-	State         string    `json:"state"`
-	HTMLURL       string    `json:"htmlUrl"`
-	Author        string    `json:"author"`
-	Labels        []string  `json:"labels,omitempty"`
-	IsPullRequest bool      `json:"isPullRequest"`
-	Comments      int       `json:"comments"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	Number        int              `json:"number"`
+	Title         string           `json:"title"`
+	Body          string           `json:"body"`
+	State         string           `json:"state"`
+	HTMLURL       string           `json:"htmlUrl"`
+	Author        string           `json:"author"`
+	Labels        []string         `json:"labels,omitempty"`
+	IsPullRequest bool             `json:"isPullRequest"`
+	Comments      int              `json:"comments"`
+	Recent        []CommentSummary `json:"recentComments,omitempty"` // set in repo snapshots
+	CreatedAt     time.Time        `json:"createdAt"`
+	UpdatedAt     time.Time        `json:"updatedAt"`
 }
 
 // ReviewCommentDraft represents an inline line comment submitted with PostReview.
@@ -171,17 +176,19 @@ type PublishedComment struct {
 // and gregjones/httpcache for automatic ETag / 304 Not Modified revalidation.
 // By default Shadow is true (strictly read-only); write methods require Shadow == false.
 type Client struct {
-	permissions sync.Map // owner/repo/login -> cachedPermission
-	Shadow      bool
-	gh          *gh.Client
-	diffGH      *gh.Client
-	writeGH     *gh.Client
-	maxFiles    int
-	stats       *clientMetrics
-	appAuth     *AppAuthTransport
-	appCreds    *AppCredentials
-	token       string
-	authMode    string
+	permissions    sync.Map // owner/repo/login -> cachedPermission
+	Shadow         bool
+	gh             *gh.Client
+	diffGH         *gh.Client
+	writeGH        *gh.Client
+	maxFiles       int
+	stats          *clientMetrics
+	appAuth        *AppAuthTransport
+	appCreds       *AppCredentials
+	token          string
+	authMode       string
+	actIn          []string
+	reservedLabels []string
 }
 
 type clientMetrics struct {
@@ -342,6 +349,22 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	metrics := &clientMetrics{}
+	var actIn []string
+	for _, slug := range cfg.ActIn {
+		if slug = strings.ToLower(strings.TrimSpace(slug)); slug != "" {
+			actIn = append(actIn, slug)
+		}
+	}
+	var reserved []string
+	for _, prefix := range cfg.ReservedLabels {
+		if prefix = strings.TrimSpace(prefix); prefix != "" {
+			reserved = append(reserved, prefix)
+		}
+	}
+	if len(actIn) > 0 && (appCreds == nil || appCreds.Slug == "") {
+		// Any other token belongs to a person, and Looper must never speak as one.
+		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
+	}
 
 	configureBaseURL := func(client *gh.Client) error {
 		if cfg.BaseURL == "" {
@@ -388,8 +411,8 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 			next:    authRT,
 		}
 		if shadow {
-			// Defense-in-depth: even the write client transport refuses mutations when Shadow == true.
-			rt = &readOnlyGuardTransport{next: rt}
+			// The transport itself refuses everything except comments and labels in ActIn repos.
+			rt = &actGuardTransport{repos: actIn, next: rt}
 		}
 		httpClient := &http.Client{
 			Timeout: timeout,
@@ -422,16 +445,18 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	return &Client{
-		Shadow:   shadow,
-		gh:       metaClient,
-		diffGH:   diffClient,
-		writeGH:  writeClient,
-		maxFiles: maxFiles,
-		stats:    metrics,
-		appAuth:  appAuth,
-		appCreds: appCreds,
-		token:    token,
-		authMode: authMode,
+		Shadow:         shadow,
+		actIn:          actIn,
+		reservedLabels: reserved,
+		gh:             metaClient,
+		diffGH:         diffClient,
+		writeGH:        writeClient,
+		maxFiles:       maxFiles,
+		stats:          metrics,
+		appAuth:        appAuth,
+		appCreds:       appCreds,
+		token:          token,
+		authMode:       authMode,
 	}, nil
 }
 
@@ -675,7 +700,7 @@ func (c *Client) PostReview(ctx context.Context, owner, repo string, prNum int, 
 // PostComment publishes an issue or pull request comment on GitHub.
 // Strictly gated behind Shadow == false; returns ErrWriteBlocked in shadow mode.
 func (c *Client) PostComment(ctx context.Context, owner, repo string, issueNum int, body string) (*PublishedComment, error) {
-	if c.Shadow {
+	if c.Shadow && !c.CanAct(owner+"/"+repo) {
 		return nil, fmt.Errorf("%w: PostComment on %s/%s#%d requires Shadow == false", ErrWriteBlocked, owner, repo, issueNum)
 	}
 	if owner == "" || repo == "" || issueNum <= 0 {

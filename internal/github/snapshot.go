@@ -17,6 +17,7 @@ type RepoSnapshot struct {
 	Goals         string         `json:"goals,omitempty"` // LOOPER.md on the default branch
 	OpenPRs       []PRState      `json:"openPullRequests"`
 	OpenIssues    []IssueSummary `json:"openIssues"`
+	Labels        []Label        `json:"labels"`    // every label that exists here
 	Truncated     bool           `json:"truncated"` // more open items exist than listed
 	TakenAt       time.Time      `json:"takenAt"`
 }
@@ -33,7 +34,9 @@ type PRState struct {
 	MergeableState string            `json:"mergeableState"`
 	Files          []string          `json:"files"`
 	Checks         []CheckRunSummary `json:"checks"`
-	Comments       []CommentSummary  `json:"comments"`
+	Labels         []string          `json:"labels,omitempty"`
+	Comments       []CommentSummary  `json:"comments"` // on lines of code
+	Conversation   []CommentSummary  `json:"conversation,omitempty"`
 }
 
 const (
@@ -77,9 +80,17 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		return nil, err
 	}
 	s.Truncated = len(items) == snapshotItems
+	if s.Labels, err = c.labels(ctx, owner, repo); err != nil {
+		return nil, err
+	}
+	comments, err := c.issueComments(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	for _, it := range items {
 		if !it.IsPullRequest {
 			it.Body = clip(it.Body, snapshotBody)
+			it.Recent = lastComments(comments[it.Number])
 			s.OpenIssues = append(s.OpenIssues, it)
 			continue
 		}
@@ -94,6 +105,7 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		p := PRState{
 			Number: m.Number, Title: m.Title, Body: clip(m.Body, snapshotBody), Author: m.Author, Draft: m.IsDraft,
 			Base: m.BaseRefName, HeadSHA: m.HeadRefOID, MergeableState: m.MergeableState, Checks: m.CheckRuns,
+			Labels: it.Labels, Conversation: lastComments(comments[it.Number]),
 		}
 		for i, f := range m.Files {
 			if i == snapshotFiles {
@@ -101,17 +113,17 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 			}
 			p.Files = append(p.Files, f.Filename)
 		}
-		cs := m.UnresolvedComments
-		if len(cs) > snapshotComment {
-			cs = cs[len(cs)-snapshotComment:]
-		}
-		for _, cm := range cs {
+		for _, cm := range lastComments(m.UnresolvedComments) {
 			cm.Body = clip(cm.Body, snapshotBody)
 			p.Comments = append(p.Comments, cm)
 		}
 		s.OpenPRs = append(s.OpenPRs, p)
 	}
 	return s, nil
+}
+
+func lastComments(cs []CommentSummary) []CommentSummary {
+	return cs[max(0, len(cs)-snapshotComment):]
 }
 
 const permissionTTL = time.Hour

@@ -22,7 +22,7 @@ type forwardOutcome int
 
 const (
 	forwardAccepted forwardOutcome = iota
-	forwardIgnored                 // event from a repo we do not look after
+	forwardIgnored                 // from a repo we do not look after, or caused by ourselves
 )
 
 // errBadEvent marks events that can never succeed, so callers must not retry them.
@@ -32,6 +32,7 @@ var errBadEvent = errors.New("bad event")
 // and both use the delivery GUID as the idempotency key, so an event seen twice runs once.
 type eventForwarder struct {
 	ingress string
+	self    string          // our own account; its actions are not news to us
 	repos   map[string]bool // lowercase owner/repo; empty accepts every repo
 	client  *http.Client
 }
@@ -114,6 +115,9 @@ func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body [
 	}
 	repo := strings.ToLower(p.Repository.FullName)
 	if repo == "" || (len(f.repos) > 0 && !f.repos[repo]) {
+		return forwardIgnored, nil
+	}
+	if f.self != "" && p.Sender.Login == f.self {
 		return forwardIgnored, nil
 	}
 	raw, err := json.Marshal(toSignal(event, guid, p, at))

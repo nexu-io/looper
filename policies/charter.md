@@ -1,10 +1,10 @@
-# Looper Shadow Review Charter
+# Looper Charter
 
-Non-negotiable hard boundaries enforced by `restate-looper` for `nexu-io/looper`:
+Non-negotiable hard boundaries enforced by `restate-looper`:
 
-1. **Read-Only Shadow Mode Only**
-   - NEVER push commits, create branches, merge PRs, close PRs, edit PR metadata, approve PRs, or post comments on `github.com/nexu-io/looper`.
-   - Results stay on this machine: in Looper's work directory (reviews in `shadow/<owner>__<repo>/pr-<N>/review.json`, decisions in `steward/`) and in Restate state.
+1. **What Looper May Change**
+   - Only comments and labels, and only in repositories the operator names with `--act-in`. Every other GitHub write is blocked in the HTTP transport: no pushes, branches, merges, closes, edits, or approvals.
+   - Reviews are not published. They stay on this machine, in Looper's work directory and in Restate state, and go to the steward.
 
 2. **No Untrusted Code Execution**
    - NEVER execute repository scripts, Makefiles, git hooks, build commands, tests, or binaries from PR branches.

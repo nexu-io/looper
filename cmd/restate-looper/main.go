@@ -89,6 +89,8 @@ func runServe(args []string) error {
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
 	liveCodex := fs.Bool("live-codex", true, "Use live shared codex app-server turn/start (false = zero-token dry-run + live handshake probe)")
+	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments and change labels, even in shadow mode")
+	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
 	rlCapacity := fs.Float64("rate-limit-capacity", 60, "Default RateLimiter bucket capacity")
@@ -110,17 +112,19 @@ func runServe(args []string) error {
 
 	policyHash := computePolicyHash(*policiesDir, *liveCodex)
 	rt, err := buildRuntime(ctx, runtimeConfig{
-		AppCreds:      appCreds,
-		ReferenceRepo: *referenceRepo,
-		WorkDir:       *workDir,
-		PoliciesDir:   *policiesDir,
-		PolicyHash:    policyHash,
-		ShadowMode:    *shadow,
-		LiveCodex:     *liveCodex,
-		Model:         *model,
-		CodexBin:      *codexBin,
-		RLCapacity:    *rlCapacity,
-		RLRefill:      *rlRefill,
+		AppCreds:       appCreds,
+		ReferenceRepo:  *referenceRepo,
+		WorkDir:        *workDir,
+		PoliciesDir:    *policiesDir,
+		PolicyHash:     policyHash,
+		ShadowMode:     *shadow,
+		ActIn:          strings.Split(*actIn, ","),
+		ReservedLabels: strings.Split(*reservedLabels, ","),
+		LiveCodex:      *liveCodex,
+		Model:          *model,
+		CodexBin:       *codexBin,
+		RLCapacity:     *rlCapacity,
+		RLRefill:       *rlRefill,
 	})
 	if err != nil {
 		return err
@@ -128,6 +132,7 @@ func runServe(args []string) error {
 	defer rt.Close()
 
 	forwarder := newEventForwarder(*restateIngress)
+	forwarder.self = rt.GHClient.Login()
 	forwarder.repos = map[string]bool{}
 	for _, slug := range strings.Split(*repos, ",") {
 		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
@@ -233,19 +238,21 @@ func runServe(args []string) error {
 // --- Runtime wiring ---
 
 type runtimeConfig struct {
-	Owner         string
-	Repo          string
-	AppCreds      *ghclient.AppCredentials
-	ReferenceRepo string
-	WorkDir       string
-	PoliciesDir   string
-	PolicyHash    string
-	ShadowMode    bool
-	LiveCodex     bool
-	Model         string
-	CodexBin      string
-	RLCapacity    float64
-	RLRefill      float64
+	Owner          string
+	Repo           string
+	AppCreds       *ghclient.AppCredentials
+	ReferenceRepo  string
+	WorkDir        string
+	PoliciesDir    string
+	PolicyHash     string
+	ShadowMode     bool
+	ActIn          []string
+	ReservedLabels []string
+	LiveCodex      bool
+	Model          string
+	CodexBin       string
+	RLCapacity     float64
+	RLRefill       float64
 }
 
 type appRuntime struct {
@@ -267,8 +274,10 @@ func (r *appRuntime) Close() {
 
 func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 	ghCfg := ghclient.ClientConfig{
-		AppCreds: cfg.AppCreds,
-		Shadow:   ghclient.BoolPtr(cfg.ShadowMode),
+		AppCreds:       cfg.AppCreds,
+		Shadow:         ghclient.BoolPtr(cfg.ShadowMode),
+		ActIn:          cfg.ActIn,
+		ReservedLabels: cfg.ReservedLabels,
 	}
 	var token string
 	if cfg.AppCreds == nil {

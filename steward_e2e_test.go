@@ -3,6 +3,9 @@ package restatelooper_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -195,6 +198,84 @@ func TestE2EStewardStopsForRemovedRepo(t *testing.T) {
 	managed.Store(true)
 	send("2")
 	waitPast(before)
+}
+
+func TestE2EStewardActsInPublic(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	var acted []string
+	var fail, off, offMidway atomic.Bool
+	steward := &restateobj.Steward{
+		Dir: t.TempDir(), Batch: 50 * time.Millisecond, Login: "bot[bot]",
+		CanAct: func(repo string) bool { return repo == "o/r" && !off.Load() },
+		Snapshot: func(context.Context, string, string) (*ghclient.RepoSnapshot, error) {
+			return &ghclient.RepoSnapshot{OpenIssues: []ghclient.IssueSummary{{Number: 5}}}, nil
+		},
+		Decide: func(_ context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
+			off.Store(offMidway.Load())
+			return restateobj.Decision{Steps: []restateobj.Step{
+				{Action: "reply", Number: 5}, {Action: "label", Number: 5}, {Action: "close", Number: 5}, {Action: "reply", Number: 99}, {Action: "reply"},
+			}}, 1, nil
+		},
+		Act: func(_ context.Context, owner, repo, key string, step restateobj.Step) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			acted = append(acted, owner+"/"+repo+" "+key)
+			if fail.Load() {
+				return "", errors.New("github is down")
+			}
+			return "done", nil
+		},
+	}
+	ingress, stop := startRestateTestEnv(t, ctx, requireRestateServerBin(t), approvingLedger(t), restateobj.NewRateLimiter(), steward)
+	defer stop()
+	outcomes := func(repo, id string, turn int) (out []string) {
+		base := ingress + "/Steward/o%2F" + repo + "/"
+		mustPostJSON(t, ctx, base+"OnEvent", id, restateobj.Signal{DeliveryID: id}, nil)
+		for ctx.Err() == nil {
+			var st restateobj.StewardState
+			mustPostJSON(t, ctx, base+"GetState", "", nil, &st)
+			if st.Turn >= turn {
+				for _, s := range st.Journal[len(st.Journal)-1].Decision.Steps {
+					out = append(out, s.Outcome)
+				}
+				return out
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no decision")
+		return nil
+	}
+	want := []string{"done", "done", "proposed", "rejected: not an open item", "proposed"}
+	if got := outcomes("r", "1", 1); !slices.Equal(got, want) {
+		t.Fatalf("outcomes %q", got)
+	}
+	if got := outcomes("other", "2", 1); got[0] != "proposed" || got[1] != "proposed" {
+		t.Fatalf("acted in a repository that did not allow it: %q", got)
+	}
+	mu.Lock()
+	if !slices.Equal(acted, []string{"o/r 0-5-reply", "o/r 0-5-label"}) {
+		t.Fatalf("acted %q", acted)
+	}
+	mu.Unlock()
+	fail.Store(true)
+	if got := outcomes("r", "3", 2); !strings.HasPrefix(got[0], "failed: ") {
+		t.Fatalf("a failed action must be visible to the model: %q", got)
+	}
+	fail.Store(false)
+	offMidway.Store(true)
+	if got := outcomes("r", "4", 3); !strings.HasPrefix(got[0], "not done: ") {
+		t.Fatalf("acted after permission was withdrawn: %q", got)
+	}
+	offMidway.Store(false)
+	off.Store(false)
+	for turn := 4; turn <= 16; turn++ {
+		outcomes("r", fmt.Sprint("n", turn), turn)
+	}
+	if got := outcomes("r", "last", 17); !strings.HasPrefix(got[0], "not done: daily limit") {
+		t.Fatalf("no daily limit: %q", got)
+	}
 }
 
 // approvingLedger reviews a PR whose head is always "abc" and approves it.

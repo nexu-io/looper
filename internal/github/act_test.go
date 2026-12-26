@@ -1,0 +1,109 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestActInNeverUsesAPersonalToken(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "personal")
+	for _, creds := range []*AppCredentials{nil, {ID: 1, PEM: generateTestRSAKeyPEM(t)}} {
+		if _, err := NewClient(context.Background(), ClientConfig{AppCreds: creds, ActIn: []string{"o/r"}}); err == nil {
+			t.Fatal("Looper would speak as a person")
+		}
+	}
+	if _, err := NewClient(context.Background(), ClientConfig{ActIn: []string{""}, DisableGHCLI: true}); err != nil {
+		t.Fatalf("no repositories listed must still work: %v", err)
+	}
+}
+
+func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
+	var mu sync.Mutex
+	var writes, comments []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/installation") {
+			_, _ = io.WriteString(w, `{"id":1}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+			return
+		}
+		if r.Method == http.MethodGet {
+			if strings.HasSuffix(r.URL.Path, "/labels") {
+				_, _ = io.WriteString(w, `[{"name":"bug"},{"name":"a/b c"},{"name":"dispatch/implement"}]`)
+				return
+			}
+			out := []map[string]any{}
+			for _, c := range comments {
+				out = append(out, map[string]any{"body": c, "html_url": "first", "user": map[string]any{"login": "bot[bot]"}})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		writes = append(writes, r.Method+" "+r.URL.EscapedPath())
+		if strings.HasSuffix(r.URL.Path, "/comments") {
+			var in struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			comments = append(comments, in.Body)
+			_, _ = io.WriteString(w, `{"html_url":"first"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/R", ""}, ReservedLabels: []string{"dispatch/", ""}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", "hello"); err != nil || url != "first" {
+			t.Fatalf("comment: %q %v", url, err)
+		}
+	}
+	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", "-a/b c"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range []string{"made-up", "dispatch/implement", "-dispatch/implement"} {
+		if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", l}); err == nil {
+			t.Fatalf("label %q was accepted", l)
+		}
+	}
+	want := []string{"POST /repos/o/r/issues/5/comments", "POST /repos/o/r/issues/5/labels", "DELETE /repos/o/r/issues/5/labels/a%2Fb%20c"}
+	if !slices.Equal(writes, want) {
+		t.Fatalf("writes %q", writes)
+	}
+
+	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", "hello"); !errors.Is(err, ErrWriteBlocked) {
+		t.Fatalf("commented in another repository: %v", err)
+	}
+	if c.CanAct("") {
+		t.Fatal("an empty name must not match")
+	}
+	for _, req := range [][2]string{
+		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/r/issues/5"}, {"POST", "repos/o/r/issues"}, {"POST", "repos/o/r/pulls/5/reviews"},
+		{"DELETE", "repos/o/r/issues/5/labels"}, {"DELETE", "repos/o/r/issues/comments/5"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"},
+		{"POST", "repos/o/r/issues/5/labels/../../../../other/r/issues/5/comments"}, {"POST", "repos/o%2Fr/x/issues/5/comments"},
+	} {
+		r, err := c.writeGH.NewRequest(req[0], req[1], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.writeGH.Do(ctx, r, nil); !errors.Is(err, ErrWriteBlocked) {
+			t.Errorf("%s %s was not blocked: %v", req[0], req[1], err)
+		}
+	}
+}

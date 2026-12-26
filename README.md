@@ -1,6 +1,6 @@
 # restate-looper
 
-A GitHub App that maintains repositories. The model decides what needs doing; code only delivers events, keeps state and enforces safety limits. It currently runs read-only.
+A GitHub App that maintains repositories. The model decides what needs doing; code only delivers events, keeps state and enforces safety limits. It can comment and label where you allow it; everything else on GitHub is read-only.
 
 ## Architecture
 
@@ -33,7 +33,8 @@ ItemLedger/<PR>               one per PR; at most one successful review per comm
 
 ## Safety Boundaries
 
-- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked` whenever `Shadow == true`. Bare mirrors hard-disable push (`no_push`).
+- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked`, except comments and labels in repositories named by `--act-in`. Bare mirrors hard-disable push (`no_push`).
+- **Comments and labels (`--act-in owner/repo`)**: Off by default, and it refuses to start without GitHub App credentials, so Looper never speaks as a person. In the listed repositories the steward may post comments and change existing labels, at most 30 steps a day per repository. `--reserved-labels` names prefixes it must leave alone. The write client blocks every other request. Looper ignores events it caused itself.
 - **Secret Hygiene**: `setup-app` saves GitHub App credentials with `0700` directory and `0600` file permissions and never prints or logs `pem`, `webhook_secret`, or `client_secret`.
 - **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only the checkout and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
 - **Reference Repo Untouched**: `--reference-repo` is passed strictly to `git clone --bare --reference-if-able` and never mutated.
@@ -76,4 +77,4 @@ Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-
 
 **Run Looper with its own `CODEX_HOME`.** Otherwise your personal Codex instructions, plugins and MCP servers become part of its judgment. Set `project_doc_max_bytes = 0` there so files in a reviewed repository are not read as instructions.
 
-Code keeps only the hard limits: steps must target an open item, only `review_pr` starts by itself, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
+Code keeps only the hard limits: steps must target an open item, `review_pr` starts by itself, comments and labels happen only with `--act-in`, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
