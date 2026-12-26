@@ -549,6 +549,15 @@ func WriteShadowArtifact(shadowDir string, artifact ShadowArtifact) (string, err
 	return targetPath, nil
 }
 
+// BindSteward registers the repo steward.
+func BindSteward(srv *server.Restate, s *Steward) {
+	srv.Bind(restate.Reflect(s,
+		restate.WithInactivityTimeout(10*time.Minute),
+		restate.WithAbortTimeout(2*time.Minute),
+		restate.WithIdempotencyRetention(96*time.Hour), // longer than GitHub keeps deliveries
+	))
+}
+
 // BindObjects binds both ItemLedger and RateLimiter Virtual Objects onto a Restate server.
 // ItemLedger is configured with a 10m inactivity timeout and 24h idempotency retention so
 // long-running live Codex review turns inside restate.Run are not prematurely suspended.

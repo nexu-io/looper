@@ -75,7 +75,9 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true --live-co
 
 Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-listen`. Both paths use the delivery GUID as the Restate idempotency key, so running both does not run an event twice.
 
-Only `pull_request` `opened`, `synchronize`, `reopened` and `ready_for_review` start a review.
+**Who decides what to do.** Every event goes to the `Steward`, one durable object per repository. It gathers events for 20s, shows the model the open work, its own memory and its recent decisions, and the model picks the next steps and when to wake up again. `policies/steward.md` describes the job; a `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`).
+
+Code keeps only the hard limits: steps must target an open item, only `review_pr` starts by itself, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
 
 ### 3. Run Full Live End-to-End Shadow Review (`run-pr`)
 

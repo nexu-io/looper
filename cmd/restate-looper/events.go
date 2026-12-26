@@ -22,7 +22,7 @@ type forwardOutcome int
 
 const (
 	forwardAccepted forwardOutcome = iota
-	forwardIgnored                 // valid event that needs no review
+	forwardIgnored                 // event from a repo we do not look after
 )
 
 // errBadEvent marks events that can never succeed, so callers must not retry them.
@@ -31,63 +31,98 @@ var errBadEvent = errors.New("bad event")
 // eventForwarder hands GitHub events to Restate. Webhook push and delivery pull share it,
 // and both use the delivery GUID as the idempotency key, so an event seen twice runs once.
 type eventForwarder struct {
-	ingress    string
-	policyHash string
-	repos      map[string]bool // lowercase owner/repo; empty accepts every repo
-	client     *http.Client
+	ingress string
+	repos   map[string]bool // lowercase owner/repo; empty accepts every repo
+	client  *http.Client
 }
 
-func newEventForwarder(ingress, policyHash string) *eventForwarder {
+func newEventForwarder(ingress string) *eventForwarder {
 	return &eventForwarder{
-		ingress:    strings.TrimRight(ingress, "/"),
-		policyHash: policyHash,
-		client:     &http.Client{Timeout: 10 * time.Second},
+		ingress: strings.TrimRight(ingress, "/"),
+		client:  &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
-// needsReview reports whether an event changes what should be reviewed.
-func needsReview(event, action string) bool {
-	if event != "pull_request" {
-		return false
-	}
-	switch action {
-	case "opened", "synchronize", "reopened", "ready_for_review":
-		return true
-	}
-	return false
+type eventPayload struct {
+	Action string `json:"action"`
+	Sender struct {
+		Login string `json:"login"`
+	} `json:"sender"`
+	Repository struct {
+		FullName string `json:"full_name"`
+	} `json:"repository"`
+	Issue       *eventItem `json:"issue"`
+	PullRequest *eventItem `json:"pull_request"`
+	Comment     *eventItem `json:"comment"`
+	Review      *eventItem `json:"review"`
+	CheckRun    *checkItem `json:"check_run"`
+	CheckSuite  *checkItem `json:"check_suite"`
 }
 
-// Forward enqueues the event one-way (/send): Restate persists it and returns at once,
-// well inside GitHub's 10s webhook timeout.
-func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body []byte) (forwardOutcome, error) {
-	var p githubWebhookPayload
+type eventItem struct {
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	State       string `json:"state"`
+	Association string `json:"author_association"`
+}
+
+type checkItem struct {
+	Name         string `json:"name"`
+	Status       string `json:"status"`
+	Conclusion   string `json:"conclusion"`
+	PullRequests []struct {
+		Number int `json:"number"`
+	} `json:"pull_requests"`
+}
+
+const signalTextLimit = 3000
+
+// toSignal keeps what a reader needs to understand the event. It does not judge importance.
+func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signal {
+	sig := restateobj.Signal{DeliveryID: guid, Event: event, Action: p.Action, Sender: p.Sender.Login, At: at.UTC()}
+	for _, it := range []*eventItem{p.PullRequest, p.Issue} {
+		if it != nil {
+			sig.Number, sig.Text, sig.Association = it.Number, it.Title, it.Association
+		}
+	}
+	// The newest words matter most: a comment or review replaces the item title.
+	for _, it := range []*eventItem{p.Review, p.Comment} {
+		if it != nil {
+			sig.Text, sig.Association = strings.TrimSpace(it.State+" "+it.Body), it.Association
+		}
+	}
+	for _, c := range []*checkItem{p.CheckRun, p.CheckSuite} {
+		if c != nil {
+			sig.Text = strings.TrimSpace(strings.Join([]string{c.Name, c.Status, c.Conclusion}, " "))
+			if len(c.PullRequests) > 0 {
+				sig.Number = c.PullRequests[0].Number
+			}
+		}
+	}
+	if r := []rune(sig.Text); len(r) > signalTextLimit {
+		sig.Text = string(r[:signalTextLimit]) + " …[truncated]"
+	}
+	return sig
+}
+
+// Forward queues the event for the repo's steward (/send returns at once, well inside
+// GitHub's 10s webhook timeout). The model, not this code, decides what matters.
+func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body []byte, at time.Time) (forwardOutcome, error) {
+	var p eventPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return 0, fmt.Errorf("%w: invalid json payload", errBadEvent)
 	}
-	owner, repo := p.Repository.Owner.Login, p.Repository.Name
-	if !needsReview(event, p.Action) || p.PullRequest == nil || p.PullRequest.Number <= 0 || owner == "" || repo == "" {
+	repo := strings.ToLower(p.Repository.FullName)
+	if repo == "" || (len(f.repos) > 0 && !f.repos[repo]) {
 		return forwardIgnored, nil
 	}
-	if len(f.repos) > 0 && !f.repos[strings.ToLower(owner+"/"+repo)] {
-		return forwardIgnored, nil
-	}
-
-	evBytes, err := json.Marshal(restateobj.GitHubEvent{
-		DeliveryID: guid,
-		EventType:  event,
-		Action:     p.Action,
-		Owner:      owner,
-		Repo:       repo,
-		PRNumber:   p.PullRequest.Number,
-		HeadSHA:    p.PullRequest.Head.SHA,
-		PolicyHash: f.policyHash,
-	})
+	raw, err := json.Marshal(toSignal(event, guid, p, at))
 	if err != nil {
 		return 0, err
 	}
-	target := fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent/send", f.ingress,
-		url.PathEscape(restateobj.BuildEntityKey(owner, repo, p.PullRequest.Number)))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(evBytes))
+	target := fmt.Sprintf("%s/Steward/%s/OnEvent/send", f.ingress, url.PathEscape(repo))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
 	if err != nil {
 		return 0, err
 	}
@@ -172,11 +207,11 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 	next := p.cursor
 	for _, d := range deliveries {
 		if _, dup := p.seen[d.ID]; !dup {
-			if p.repoIDs[d.RepoID] && needsReview(d.Event, d.Action) {
+			if p.repoIDs[d.RepoID] {
 				var outcome forwardOutcome
 				body, ferr := p.source.DeliveryPayload(ctx, d.ID)
 				if ferr == nil {
-					outcome, ferr = p.forwarder.Forward(ctx, d.Event, d.GUID, body)
+					outcome, ferr = p.forwarder.Forward(ctx, d.Event, d.GUID, body, d.DeliveredAt)
 				}
 				if ferr != nil && !errors.Is(ferr, errBadEvent) && !errors.Is(ferr, ghclient.ErrNoPayload) {
 					err = fmt.Errorf("delivery %s: %w", d.GUID, ferr)

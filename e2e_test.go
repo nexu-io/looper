@@ -448,7 +448,7 @@ func requireRestateServerBin(t *testing.T) string {
 	return ""
 }
 
-func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter) (string, func()) {
+func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) (string, func()) {
 	t.Helper()
 
 	svcPort := freePort(t)
@@ -459,6 +459,9 @@ func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, l
 	svcAddr := fmt.Sprintf("127.0.0.1:%d", svcPort)
 	svcCtx, svcCancel := context.WithCancel(ctx)
 	srv := restateobj.BindObjects(server.NewRestate(), ledger, limiter)
+	for _, st := range stewards {
+		restateobj.BindSteward(srv, st)
+	}
 	go func() {
 		_ = srv.Start(svcCtx, svcAddr)
 	}()

@@ -100,7 +100,7 @@ func runServe(args []string) error {
 	workDir := fs.String("work-dir", ".restate-looper", "Local working directory for mirrors, worktrees, and shadow artifacts")
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
-	liveCodex := fs.Bool("live-codex", false, "Use live shared codex app-server turn/start (false = zero-token dry-run + live handshake probe)")
+	liveCodex := fs.Bool("live-codex", true, "Use live shared codex app-server turn/start (false = zero-token dry-run + live handshake probe)")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
 	rlCapacity := fs.Float64("rate-limit-capacity", 60, "Default RateLimiter bucket capacity")
@@ -140,7 +140,12 @@ func runServe(args []string) error {
 	defer rt.Close()
 
 	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	forwarder := newEventForwarder(*restateIngress, policyHash)
+	if rt.CodexClient != nil {
+		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir))
+	} else {
+		return errors.New("serve needs --live-codex=true: the model decides what to do")
+	}
+	forwarder := newEventForwarder(*restateIngress)
 	forwarder.repos = map[string]bool{}
 	for _, slug := range strings.Split(*repos, ",") {
 		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
@@ -708,26 +713,6 @@ func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.Re
 
 // --- Thin GitHub Webhook HTTP Ingress ---
 
-type githubWebhookPayload struct {
-	Action      string `json:"action"`
-	PullRequest *struct {
-		Number int `json:"number"`
-		Head   struct {
-			SHA string `json:"sha"`
-		} `json:"head"`
-	} `json:"pull_request"`
-	Issue *struct {
-		Number      int             `json:"number"`
-		PullRequest json.RawMessage `json:"pull_request"`
-	} `json:"issue"`
-	Repository struct {
-		Name  string `json:"name"`
-		Owner struct {
-			Login string `json:"login"`
-		} `json:"owner"`
-	} `json:"repository"`
-}
-
 func newWebhookHandler(fwd *eventForwarder, secret string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -766,7 +751,7 @@ func newWebhookHandler(fwd *eventForwarder, secret string) http.Handler {
 			return
 		}
 
-		outcome, err := fwd.Forward(r.Context(), eventType, deliveryID, body)
+		outcome, err := fwd.Forward(r.Context(), eventType, deliveryID, body, time.Now())
 		switch {
 		case errors.Is(err, errBadEvent):
 			http.Error(w, err.Error(), http.StatusBadRequest)
