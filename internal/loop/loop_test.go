@@ -414,7 +414,7 @@ func TestReviewsStopAfterTooManyPaidFailures(t *testing.T) {
 		}
 		f.add(l, pr, "c", "comment", "")
 		pass(6 * time.Hour)
-		if f.reviews() != 3 || len(f.prompts(pr)) != 4 {
+		if f.reviews() != 3 || len(f.prompts(pr)) != 2 {
 			t.Fatalf("paid %d, asked %d %v", f.reviews(), len(f.prompts(pr)), f.kinds(pr))
 		}
 	})
@@ -854,8 +854,9 @@ func TestFailuresAreReported(t *testing.T) {
 		pass(time.Hour)
 		cancel()
 		l.Wait()
-		if len(reported) != 2 || !strings.HasSuffix(reported[0], "EOF") || !strings.HasSuffix(reported[1], "no answer") {
-			t.Fatal(reported)
+		// The judgment is tried again after ten minutes, and then the review every ten minutes.
+		if len(reported) != 6 || f.reviews() != 5 || !strings.HasSuffix(reported[0], "EOF") || !strings.HasSuffix(reported[5], "no answer") {
+			t.Fatal(f.reviews(), reported)
 		}
 	})
 }
