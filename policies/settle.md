@@ -10,6 +10,6 @@ Hold the merge only for findings where you would honestly tell the author "I can
 
 What you made happen by running the code is no longer something that "could" happen. If it used to work and this change breaks it, or if it loses or spoils what someone made or paid for, hold the merge even if it is not frequent: the author can fix it now in one round, and after the merge a user has to find it first. Let it pass only if practically nobody will ever meet it.
 
-For everything else choose: keep it as non-blocking if it is worth someone's time later, or drop it. Being correct is not enough to keep it.
+Keep everything else as non-blocking. Drop a finding only if it is wrong.
 
 Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you?
