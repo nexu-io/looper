@@ -176,7 +176,7 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 	h, c := newRequestHub(t)
 	for _, r := range [][3]string{
 		{"PATCH", "issues/8", `{"type":"Bug"}`}, {"PATCH", "issues/7", `{"labels":["looper:up"]}`}, {"PATCH", "issues/7", ""}, {"POST", "issues/7/comments", ""},
-		{"POST", "issues/7/labels", `{"labels":["made-up"]}`}, {"POST", "issues/7/labels", `{"labels":["bug","Looper:up"]}`}, {"POST", "issues/7/labels", `{"labels":[{"name":"looper:up"}]}`}, {"DELETE", "issues/7/labels/looper:up", ""},
+		{"POST", "issues/7/labels", `{"labels":[]}`}, {"POST", "issues/7/labels", `{"labels":null}`}, {"POST", "issues/7/labels", `{"labels":["made-up"]}`}, {"POST", "issues/7/labels", `{"labels":["bug","Looper:up"]}`}, {"POST", "issues/7/labels", `{"labels":[{"name":"looper:up"}]}`}, {"DELETE", "issues/7/labels/looper:up", ""},
 		{"POST", "issues", `{"title":"only the repository opens issues"}`}, {"DELETE", "labels/bug", ""}, {"DELETE", "milestones/3", ""}, {"DELETE", "issues/7", ""},
 		{"PATCH", "pulls/7", `{"base":"x","state":"closed"}`}, {"PATCH", "issues/7", `[1]`},
 		{"POST", "pulls/7/reviews", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},

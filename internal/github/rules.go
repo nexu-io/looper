@@ -34,7 +34,7 @@ type rule struct {
 	regexp *regexp.Regexp
 }
 
-// Needs is what must be true before a request is made. Such requests can be repeated safely.
+// Needs is what must be true before a request is made.
 type Needs int
 
 const (

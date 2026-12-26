@@ -323,6 +323,9 @@ func (p *call) labelNames() (out []string, err error) {
 	for _, field := range []string{"name", "new_name", "into", "labels"} {
 		v, given := p.body[field]
 		list, isList := v.([]any)
+		if isList && len(list) == 0 { // to GitHub this means: remove them all
+			return nil, fmt.Errorf("%w: %s names nothing", ErrRefused, field)
+		}
 		if !isList {
 			list = []any{v}
 		}

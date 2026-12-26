@@ -96,7 +96,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if unclear && needs != ghclient.Branch { // taking a merge back is always right to do
 			return ledger.Fact{Kind: kindMovedOn, Text: "not done: it is unclear what became of an earlier step"}, nil
 		}
-		if tried && needs == ghclient.Nothing {
+		if tried && needs != ghclient.Branch {
 			// Not repeated blindly: it may have happened, and people may have changed the same thing since.
 			return ledger.Fact{Kind: kindMovedOn, Text: "GitHub gave no answer, so it may have happened, wholly or in part. See how it is now, then decide again."}, nil
 		}

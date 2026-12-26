@@ -896,18 +896,24 @@ func TestFailuresAreReported(t *testing.T) {
 }
 
 // GitHub may have done it, now or later, and people may have changed it since. So the model looks
-// again, not at once, and nothing is repeated blindly. Only approving and merging are: the commit
-// is pinned and doing it twice changes nothing.
+// again, not at once, and nothing is repeated blindly. Not a merge
+// either: a maintainer may have taken it out of the queue. Only taking a merge back is repeated.
 func TestAnUnansweredRequest(t *testing.T) {
-	for path, want := range map[string]struct{ tries, judged, movedOn int }{"comments": {1, 2, 1}, "cancel": {2, 1, 0}} {
+	for path, want := range map[string]struct{ first, tries, judged, movedOn int }{"comments": {1, 1, 2, 1}, "merge": {2, 1, 3, 1}, "cancel": {1, 2, 1, 0}} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFake(t)
 			quietRepo(f)
+			f.review = func() (*codexrpc.Opinion, error) {
+				return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper"}, nil
+			}
 			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
-				if n > 1 {
-					return Judgment{}, nil
+				switch {
+				case n < want.first:
+					return review(""), nil
+				case n == want.first:
+					return Judgment{Steps: []Step{ask(path)}}, nil
 				}
-				return Judgment{Steps: []Step{ask(path)}}, nil
+				return Judgment{}, nil
 			}
 			l, w := f.loop(), &unsure{fake: f}
 			l.World = w
@@ -918,7 +924,7 @@ func TestAnUnansweredRequest(t *testing.T) {
 			}
 			f.add(l, pr, "c", "comment", "")
 			pass(5 * time.Minute)
-			if w.tries.Load() != 1 || len(f.prompts(pr)) != 1 {
+			if w.tries.Load() != 1 || len(f.prompts(pr)) != want.first {
 				t.Fatal(path, "asked again at once", f.kinds(pr))
 			}
 			f.mu.Lock()
