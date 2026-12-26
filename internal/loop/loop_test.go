@@ -666,11 +666,11 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				}
 				f.add(l, pr, "c1", "comment", "it is broken")
 				time.Sleep(time.Hour / 2)
+				cancel()
+				l.Wait()
 				if runs != tc.runs || f.count(pr, tc.want) != 1 {
 					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
 				}
-				cancel()
-				l.Wait()
 			})
 		})
 	}
