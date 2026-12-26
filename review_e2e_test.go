@@ -75,4 +75,11 @@ func TestE2EReviewPaysOncePerAttemptAndRemembers(t *testing.T) {
 	if st.Status != "reviewed" || st.LastReview == nil || !st.LastReview.Enough {
 		t.Fatalf("review not stored: %+v", st)
 	}
+
+	// Three attempts on one commit is the limit, whatever the reason for asking again.
+	review("4", "q")
+	mustPostJSON(t, ctx, base+"GetState", "", nil, &st)
+	if calls() != 3 || st.Status != "attempts_exhausted" {
+		t.Fatalf("a fourth attempt was allowed: %d calls, status %s", calls(), st.Status)
+	}
 }

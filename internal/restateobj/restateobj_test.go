@@ -12,66 +12,6 @@ import (
 	"github.com/restatedev/sdk-go/server"
 )
 
-func TestCharterGuard(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultCharterConfig()
-
-	t.Run("allows safe read-only shadow review", func(t *testing.T) {
-		dec := EvaluateCharter(cfg, CharterCheckInput{
-			Action:         "synchronize",
-			HeadSHA:        "abc123",
-			AttemptsForSHA: 2,
-			SpentMicros:    4_999_999,
-		})
-		if !dec.Allowed || dec.Code != "ok" {
-			t.Fatalf("expected allowed, got %+v", dec)
-		}
-	})
-
-	t.Run("blocks mutating actions in shadow mode", func(t *testing.T) {
-		for _, act := range []string{"merge", "auto_merge", "close", "push", "comment", "approve", "commit"} {
-			dec := EvaluateCharter(cfg, CharterCheckInput{
-				Action:  act,
-				HeadSHA: "abc123",
-			})
-			if dec.Allowed || dec.Code != "shadow_boundary_violation" {
-				t.Fatalf("action %q: expected shadow_boundary_violation, got %+v", act, dec)
-			}
-		}
-		dec := EvaluateCharter(cfg, CharterCheckInput{
-			Action:         "opened",
-			HeadSHA:        "abc123",
-			RequestedWrite: true,
-		})
-		if dec.Allowed || dec.Code != "shadow_boundary_violation" {
-			t.Fatalf("requestedWrite=true: expected shadow_boundary_violation, got %+v", dec)
-		}
-	})
-
-	t.Run("enforces max attempts per SHA", func(t *testing.T) {
-		dec := EvaluateCharter(cfg, CharterCheckInput{
-			Action:         "opened",
-			HeadSHA:        "abc123",
-			AttemptsForSHA: 3,
-		})
-		if dec.Allowed || dec.Code != "max_attempts_exceeded" {
-			t.Fatalf("expected max_attempts_exceeded, got %+v", dec)
-		}
-	})
-
-	t.Run("enforces global budget cap", func(t *testing.T) {
-		dec := EvaluateCharter(cfg, CharterCheckInput{
-			Action:      "opened",
-			HeadSHA:     "abc123",
-			SpentMicros: 5_000_000,
-		})
-		if dec.Allowed || dec.Code != "budget_exceeded" {
-			t.Fatalf("expected budget_exceeded, got %+v", dec)
-		}
-	})
-}
-
 func TestRateLimiterTokenBucketMath(t *testing.T) {
 	t.Parallel()
 

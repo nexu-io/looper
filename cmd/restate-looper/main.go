@@ -13,15 +13,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,10 +43,6 @@ func main() {
 		err = runSetupApp(args)
 	case "serve":
 		err = runServe(args)
-	case "run-pr":
-		err = runPR(args)
-	case "rsi":
-		err = runRSI(args)
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -67,19 +59,15 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `restate-looper — Durable GitHub PR Reviewer & RSI Runner on Restate + codex app-server
+	fmt.Fprintf(os.Stderr, `restate-looper — Durable GitHub PR Reviewer on Restate + codex app-server
 
 Usage:
   restate-looper setup-app [flags]   One-click GitHub App Manifest registration & 0600 credentials setup
   restate-looper serve     [flags]   Run the Restate service and receive GitHub App events (pull by default, push optional)
-  restate-looper run-pr    [flags]   Run full live end-to-end PR shadow review against local restate-server
-  restate-looper rsi       [flags]   Run read-only RSI backlog triage & review across open Issues & PRs
 
 Examples:
   restate-looper setup-app --org nexu-io --name looper-rsi --webhook-url https://looper.example.com --port 18990 --out ~/.restate-looper/secrets/github-app.json
-  restate-looper serve --repos nexu-io/looper --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --live-codex=false
-  restate-looper run-pr --repo nexu-io/looper --pr 719 --app-creds ~/.restate-looper/secrets/github-app.json --reference-repo /Users/heggria/code/.repro/looper-src-20261224 --shadow=true --live-codex=false
-  restate-looper rsi --repo nexu-io/looper --base-branch v2/restate-looper --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --limit 10
+  restate-looper serve --repos nexu-io/looper --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true
 `)
 }
 
@@ -139,22 +127,33 @@ func runServe(args []string) error {
 	}
 	defer rt.Close()
 
-	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	if rt.CodexClient != nil {
-		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash))
-	} else {
-		return errors.New("serve needs --live-codex=true: the model decides what to do")
-	}
 	forwarder := newEventForwarder(*restateIngress)
 	forwarder.repos = map[string]bool{}
 	for _, slug := range strings.Split(*repos, ",") {
 		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
+	}
+	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
+	if rt.CodexClient != nil {
+		steward := newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash)
+		steward.Manages = func(repo string) bool { return forwarder.repos[strings.ToLower(repo)] }
+		restateobj.BindSteward(restateSrv, steward)
+	} else {
+		return errors.New("serve needs --live-codex=true: the model decides what to do")
 	}
 	webhookHandler := newWebhookHandler(forwarder, effectiveSecret)
 	webhookHTTP := &http.Server{
 		Addr:              *webhookListen,
 		Handler:           webhookHandler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	if *restateAdmin != "" {
+		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
+			return err
+		}
+		if err := restartWorkOfOlderBuild(ctx, *restateAdmin, filepath.Join(*workDir, "build")); err != nil {
+			return err
+		}
 	}
 
 	errCh := make(chan error, 2)
@@ -170,9 +169,6 @@ func runServe(args []string) error {
 	}()
 	if *restateAdmin != "" {
 		if err := waitForTCP(ctx, *listenAddr, 15*time.Second); err != nil {
-			return err
-		}
-		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
 			return err
 		}
 		serviceURL := *advertiseURL
@@ -234,294 +230,6 @@ func runServe(args []string) error {
 	}
 }
 
-// --- run-pr subcommand ---
-
-func runPR(args []string) error {
-	fs := flag.NewFlagSet("run-pr", flag.ContinueOnError)
-	repoSlug := fs.String("repo", "nexu-io/looper", "GitHub repository (owner/repo)")
-	prNum := fs.Int("pr", 719, "Pull request number")
-	appCredsPath := fs.String("app-creds", ghclient.DefaultAppCredsPath(), "Path to GitHub App credentials JSON (auto-detected if present)")
-	referenceRepo := fs.String("reference-repo", "/Users/heggria/code/.repro/looper-src-20261224", "Read-only local git mirror seed (--reference-if-able)")
-	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (ZERO GitHub writes)")
-	liveCodex := fs.Bool("live-codex", false, "Run real codex app-server turn/start review (false = zero-token dry-run + live handshake probe)")
-	model := fs.String("model", "", "Optional Codex model override")
-	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
-	workDir := fs.String("work-dir", ".restate-looper", "Working directory for mirrors, worktrees, and shadow artifacts")
-	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	restateBin := fs.String("restate-bin", "", "Path to restate-server binary (defaults to ./bin/restate-server or PATH)")
-	restateAdminFlag := fs.String("restate-admin", "", "Existing Restate Admin URL (empty = auto-spawn local restate-server)")
-	restateIngressFlag := fs.String("restate-ingress", "", "Existing Restate Ingress URL (empty = auto-spawn local restate-server)")
-
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	owner, repo, err := splitRepoSlug(*repoSlug)
-	if err != nil {
-		return err
-	}
-	if *prNum <= 0 {
-		return fmt.Errorf("invalid --pr: %d", *prNum)
-	}
-
-	appCredsExplicit := flagWasExplicitlySet(fs, "app-creds")
-	appCreds, credsFile, err := ghclient.ResolveAppCredentials(*appCredsPath, appCredsExplicit)
-	if err != nil {
-		return err
-	}
-
-	totalStart := time.Now()
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	policyHash := computePolicyHash(*policiesDir, *liveCodex)
-	rt, err := buildRuntime(ctx, runtimeConfig{
-		Owner:         owner,
-		Repo:          repo,
-		AppCreds:      appCreds,
-		ReferenceRepo: *referenceRepo,
-		WorkDir:       *workDir,
-		PoliciesDir:   *policiesDir,
-		PolicyHash:    policyHash,
-		ShadowMode:    *shadow,
-		LiveCodex:     *liveCodex,
-		Model:         *model,
-		CodexBin:      *codexBin,
-		RLCapacity:    60,
-		RLRefill:      60,
-	})
-	if err != nil {
-		return err
-	}
-	defer rt.Close()
-
-	// Step (a): Start Restate sdk-go service endpoint on a free localhost port.
-	svcPort, err := findFreePort()
-	if err != nil {
-		return fmt.Errorf("allocate service port: %w", err)
-	}
-	svcAddr := fmt.Sprintf("127.0.0.1:%d", svcPort)
-	svcURI := fmt.Sprintf("http://%s", svcAddr)
-
-	svcCtx, svcCancel := context.WithCancel(ctx)
-	defer svcCancel()
-
-	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	svcErrCh := make(chan error, 1)
-	go func() {
-		if err := restateSrv.Start(svcCtx, svcAddr); err != nil && !errors.Is(err, context.Canceled) {
-			svcErrCh <- err
-		}
-	}()
-	if err := waitForTCP(svcCtx, svcAddr, 5*time.Second); err != nil {
-		return fmt.Errorf("wait for Restate sdk-go endpoint %s: %w", svcAddr, err)
-	}
-
-	adminURL := strings.TrimRight(*restateAdminFlag, "/")
-	ingressURL := strings.TrimRight(*restateIngressFlag, "/")
-	var managedRS *managedRestateServer
-	if adminURL == "" || ingressURL == "" {
-		binPath, err := resolveRestateServerBin(*restateBin)
-		if err != nil {
-			return err
-		}
-		managedRS, err = startManagedRestateServer(ctx, binPath)
-		if err != nil {
-			return err
-		}
-		defer managedRS.Stop()
-		adminURL = managedRS.AdminURL
-		ingressURL = managedRS.IngressURL
-	}
-
-	fmt.Printf("=== restate-looper run-pr (%s#%d | shadow=%v | live-codex=%v | auth=%s) ===\n",
-		*repoSlug, *prNum, *shadow, *liveCodex, rt.GHClient.AuthMode())
-	if credsFile != "" {
-		fmt.Printf("[auth] loaded GitHub App credentials from %s (%s)\n", credsFile, appCreds.RedactedSummary())
-	}
-	if managedRS != nil {
-		fmt.Printf("[step 1] restate-server started (pid=%d, version=%s, admin=%s, ingress=%s, startup=%s)\n",
-			managedRS.PID(), managedRS.Version, adminURL, ingressURL, managedRS.StartupDuration.Round(time.Millisecond))
-	} else {
-		fmt.Printf("[step 1] using existing restate-server (admin=%s, ingress=%s)\n", adminURL, ingressURL)
-	}
-
-	// Register deployment with Restate Admin API.
-	regStart := time.Now()
-	regServices, err := registerRestateDeployment(ctx, adminURL, svcURI)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("[step 2] registered deployment %s with Restate Admin API in %s -> services: %s\n",
-		svcURI, time.Since(regStart).Round(time.Millisecond), strings.Join(regServices, ", "))
-
-	entityKey := restateobj.BuildEntityKey(owner, repo, *prNum)
-	escapedKey := url.PathEscape(entityKey)
-	delivery1 := fmt.Sprintf("gh-delivery-pr%d-1", *prNum)
-	delivery2 := fmt.Sprintf("gh-delivery-pr%d-2", *prNum)
-
-	ev1 := restateobj.GitHubEvent{
-		DeliveryID: delivery1,
-		EventType:  "pull_request",
-		Action:     "synchronize",
-		Owner:      owner,
-		Repo:       repo,
-		PRNumber:   *prNum,
-		PolicyHash: policyHash,
-	}
-
-	// Step (b)+(c): Fire real GitHub PR event WITH idempotency-key -> full durable review chain.
-	call1Start := time.Now()
-	res1, err := invokeItemLedgerEvent(ctx, ingressURL, escapedKey, delivery1, ev1)
-	if err != nil {
-		return fmt.Errorf("initial OnGitHubEvent failed: %w", err)
-	}
-	call1Dur := time.Since(call1Start)
-
-	fmt.Printf("[step 3] First delivery (idempotency-key=%s) completed in %s:\n", delivery1, call1Dur.Round(time.Millisecond))
-	fmt.Printf("         entity=%s headSHA=%s status=%s skipped=%v attemptsForSHA=%d reviewCalls=%d\n",
-		res1.EntityKey, shortSHA(res1.HeadSHA), res1.Status, res1.Skipped, res1.AttemptsForSHA, rt.ReviewCalls())
-	if res1.Review != nil {
-		fmt.Printf("         executor=%s verdict=%s findings=%d tokens=(in=%d out=%d) blockedApprovals=%d version=%s\n",
-			res1.Review.Executor, res1.Review.Verdict, len(res1.Review.Findings),
-			res1.Review.InputTokens, res1.Review.OutputTokens, res1.Review.BlockedApprovals, res1.Review.CodexVersion)
-		fmt.Printf("         shadowArtifact=%s\n", res1.ShadowArtifactPath)
-	}
-	if res1.Status != "reviewed" || res1.Skipped || rt.ReviewCalls() != 1 {
-		return fmt.Errorf("expected first delivery to complete review once (status=%s skipped=%v calls=%d)",
-			res1.Status, res1.Skipped, rt.ReviewCalls())
-	}
-
-	// Step (d): Fire EXACT SAME idempotency-key a second time -> Restate native idempotency dedupe.
-	call2Start := time.Now()
-	res2, err := invokeItemLedgerEvent(ctx, ingressURL, escapedKey, delivery1, ev1)
-	if err != nil {
-		return fmt.Errorf("idempotent replay OnGitHubEvent failed: %w", err)
-	}
-	call2Dur := time.Since(call2Start)
-	if rt.ReviewCalls() != 1 || res2.Status != res1.Status || res2.HeadSHA != res1.HeadSHA {
-		return fmt.Errorf("Restate native idempotency dedupe failed: reviewCalls=%d res2=%+v", rt.ReviewCalls(), res2)
-	}
-	fmt.Printf("[step 4] Restate native idempotency dedupe (same idempotency-key=%s): %s, reviewCalls=%d (0 re-execution)\n",
-		delivery1, call2Dur.Round(time.Millisecond), rt.ReviewCalls())
-
-	// Step (e): Fire DIFFERENT idempotency-key on same headSHA -> ItemLedger state-hash no-op skip.
-	ev2 := ev1
-	ev2.DeliveryID = delivery2
-	call3Start := time.Now()
-	res3, err := invokeItemLedgerEvent(ctx, ingressURL, escapedKey, delivery2, ev2)
-	if err != nil {
-		return fmt.Errorf("state-hash no-op OnGitHubEvent failed: %w", err)
-	}
-	call3Dur := time.Since(call3Start)
-	if !res3.Skipped || res3.Status != "skipped_noop" || rt.ReviewCalls() != 1 {
-		return fmt.Errorf("expected ItemLedger state-hash no-op skip, got status=%s skipped=%v reviewCalls=%d",
-			res3.Status, res3.Skipped, rt.ReviewCalls())
-	}
-	ghStats := rt.GHClient.Stats()
-	fmt.Printf("[step 5] ItemLedger state-hash no-op skip (new idempotency-key=%s): %s, status=%s reason=%s reviewCalls=%d (GitHub ETag 304=%d cacheHits=%d)\n",
-		delivery2, call3Dur.Round(time.Millisecond), res3.Status, res3.Reason, rt.ReviewCalls(), ghStats.NotModified304, ghStats.CacheHits)
-
-	// Step (f): Test RateLimiter Virtual Object burst exceeding bucket capacity.
-	rlBucket := fmt.Sprintf("github-write:%s/%s", owner, repo)
-	rlStart := time.Now()
-	var rlAllowed, rlDenied int
-	var lastRetryAfterMs int64
-	burstReq := restateobj.AcquireReq{
-		Tokens:        1,
-		Capacity:      3,
-		RefillPerHour: 500, // 500/hr -> exact 7200ms per token
-		MaxWaitMs:     0,
-	}
-	for i := 0; i < 5; i++ {
-		resp, err := invokeRateLimiterAcquire(ctx, ingressURL, rlBucket, burstReq)
-		if err != nil {
-			return fmt.Errorf("RateLimiter.Acquire #%d failed: %w", i+1, err)
-		}
-		if resp.Allowed {
-			rlAllowed++
-		} else {
-			rlDenied++
-			lastRetryAfterMs = resp.RetryAfterMs
-		}
-	}
-	bucketState, err := invokeRateLimiterGetBucket(ctx, ingressURL, rlBucket)
-	if err != nil {
-		return fmt.Errorf("RateLimiter.GetBucket failed: %w", err)
-	}
-	if rlAllowed != 3 || rlDenied != 2 || bucketState.TotalAllowed != 3 || bucketState.TotalDenied != 2 {
-		return fmt.Errorf("RateLimiter burst assertion failed: allowed=%d denied=%d state=%+v", rlAllowed, rlDenied, bucketState)
-	}
-	fmt.Printf("[step 6] RateLimiter Virtual Object burst test (%s, cap=3, 500/hr) in %s: allowed=%d denied=%d retryAfterMs=%d (durable totalAllowed=%d totalDenied=%d)\n",
-		rlBucket, time.Since(rlStart).Round(time.Millisecond), rlAllowed, rlDenied, lastRetryAfterMs, bucketState.TotalAllowed, bucketState.TotalDenied)
-
-	// Step (g): Query ItemLedger/<key>/GetState (shared read) + measure RSS memory while processes are alive.
-	stateStart := time.Now()
-	state, err := invokeItemLedgerGetState(ctx, ingressURL, escapedKey)
-	if err != nil {
-		return fmt.Errorf("ItemLedger.GetState failed: %w", err)
-	}
-	selfRSSMB := readProcessRSSMB(os.Getpid())
-	restateRSSMB := 0.0
-	if managedRS != nil {
-		restateRSSMB = readProcessRSSMB(managedRS.PID())
-	}
-	codexRSSMB := 0.0
-	if pid := rt.CodexPID(); pid > 0 {
-		codexRSSMB = readProcessRSSMB(pid)
-	}
-
-	fmt.Printf("[step 7] ItemLedger.GetState (shared read in %s): status=%s headSHA=%s lastReviewedSHA=%s auditEntries=%d\n",
-		time.Since(stateStart).Round(time.Millisecond), state.Status, shortSHA(state.HeadSHA), shortSHA(state.LastReviewedSHA), len(state.AuditLog))
-
-	// Print protocol trace and structured findings if available.
-	if lastRep := rt.LastReport(); lastRep != nil {
-		if len(lastRep.ProtocolTrace) > 0 {
-			fmt.Println("\n--- codex app-server protocol trace ---")
-			for _, line := range lastRep.ProtocolTrace {
-				fmt.Printf("  %s\n", line)
-			}
-		}
-		if lastRep.CodexHandshake != nil {
-			fmt.Printf("  handshake: userAgent=%q platform=%s/%s\n",
-				lastRep.CodexHandshake.UserAgent, lastRep.CodexHandshake.PlatformFamily, lastRep.CodexHandshake.PlatformOS)
-		}
-		fmt.Printf("\n--- Review Summary (%s) ---\n", lastRep.Verdict)
-		fmt.Printf("%s\n", lastRep.Summary)
-		if len(lastRep.Findings) > 0 {
-			fmt.Printf("\n--- Findings (%d) ---\n", len(lastRep.Findings))
-			for i, f := range lastRep.Findings {
-				loc := f.File
-				if f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.File, f.Line)
-				}
-				fmt.Printf("  %d. [%s] %s (%s)\n     %s\n", i+1, f.Severity, f.Title, loc, f.Detail)
-				if f.Suggestion != "" {
-					fmt.Printf("     suggestion: %s\n", f.Suggestion)
-				}
-			}
-		}
-	}
-
-	fmt.Printf("\n--- Metrics & Memory Summary ---\n")
-	fmt.Printf("  Total elapsed:     %s (review call=%s, idempotency replay=%s, no-op skip=%s)\n",
-		time.Since(totalStart).Round(time.Millisecond), call1Dur.Round(time.Millisecond), call2Dur.Round(time.Millisecond), call3Dur.Round(time.Millisecond))
-	fmt.Printf("  RSS memory:        restate-looper=%.1f MiB | restate-server=%.1f MiB | codex-app-server=%.1f MiB\n",
-		selfRSSMB, restateRSSMB, codexRSSMB)
-	fmt.Printf("  GitHub HTTP stats: requests=%d upstream200=%d etag304=%d cacheHits=%d\n",
-		ghStats.Requests, ghStats.Upstream200, ghStats.NotModified304, ghStats.CacheHits)
-	fmt.Printf("  Shadow artifact:   %s\n", state.ShadowArtifactPath)
-	fmt.Printf("  Live Codex 1-liner:\n    go run ./cmd/restate-looper run-pr --repo %s --pr %d --reference-repo %s --shadow=true --live-codex=true\n",
-		*repoSlug, *prNum, *referenceRepo)
-
-	select {
-	case err := <-svcErrCh:
-		return err
-	default:
-	}
-	return nil
-}
-
 // --- Runtime wiring ---
 
 type runtimeConfig struct {
@@ -547,26 +255,8 @@ type appRuntime struct {
 	Limiter     *restateobj.RateLimiter
 	CodexClient *codexrpc.AppServerClient
 
-	reviewCalls atomic.Int64
-	reportMu    sync.Mutex
-	lastReport  *codexrpc.ReviewReport
-}
-
-func (r *appRuntime) ReviewCalls() int64 {
-	return r.reviewCalls.Load()
-}
-
-func (r *appRuntime) LastReport() *codexrpc.ReviewReport {
-	r.reportMu.Lock()
-	defer r.reportMu.Unlock()
-	return r.lastReport
-}
-
-func (r *appRuntime) CodexPID() int {
-	if r.CodexClient != nil {
-		return r.CodexClient.PID()
-	}
-	return 0
+	reportMu   sync.Mutex
+	lastReport *codexrpc.ReviewReport
 }
 
 func (r *appRuntime) Close() {
@@ -637,11 +327,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		}
 	}
 
-	charter := restateobj.DefaultCharterConfig()
-	charter.ShadowModeOnly = cfg.ShadowMode
-
 	reviewFn := func(rctx context.Context, in restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
-		rt.reviewCalls.Add(1)
 		role, err := gh.Permission(rctx, in.Owner, in.Repo, in.Author)
 		if err != nil {
 			role = "" // the reviewer then treats the author as unknown
@@ -667,9 +353,6 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		if err != nil {
 			return nil, err
 		}
-		rt.reportMu.Lock()
-		rt.lastReport = rep
-		rt.reportMu.Unlock()
 		return mapReportToSummary(rep, cfg.Model), nil
 	}
 
@@ -677,7 +360,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		Observer:        gh,
 		Worktrees:       mirrors,
 		ReviewFn:        reviewFn,
-		Charter:         charter,
+		ShadowMode:      cfg.ShadowMode,
 		PolicyHash:      cfg.PolicyHash,
 		ShadowDir:       filepath.Join(absWorkDir, "shadow"),
 		RateLimitBucket: modelBucket,
@@ -735,7 +418,6 @@ func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.Re
 		Model:            model,
 		InputTokens:      rep.InputTokens,
 		OutputTokens:     rep.OutputTokens,
-		CostMicros:       0,
 		BlockedApprovals: len(rep.BlockedApprovals),
 		CodexVersion:     rep.ProtocolVersion,
 		GeneratedAt:      rep.GeneratedAt,
@@ -845,136 +527,7 @@ func verifyGitHubSignature(payload []byte, secret, header string) bool {
 	return hmac.Equal(got, expected)
 }
 
-// --- Managed local restate-server process & HTTP helpers ---
-
-type managedRestateServer struct {
-	cmd             *exec.Cmd
-	tempDir         string
-	AdminURL        string
-	IngressURL      string
-	Version         string
-	StartupDuration time.Duration
-	logBuf          bytes.Buffer
-	stopOnce        sync.Once
-}
-
-func (m *managedRestateServer) PID() int {
-	if m != nil && m.cmd != nil && m.cmd.Process != nil {
-		return m.cmd.Process.Pid
-	}
-	return 0
-}
-
-func (m *managedRestateServer) Stop() {
-	if m == nil {
-		return
-	}
-	m.stopOnce.Do(func() {
-		if m.cmd != nil && m.cmd.Process != nil {
-			pid := m.cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
-			done := make(chan struct{})
-			go func() {
-				_ = m.cmd.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				<-done
-			}
-		}
-		if m.tempDir != "" {
-			_ = os.RemoveAll(m.tempDir)
-		}
-	})
-}
-
-func resolveRestateServerBin(explicit string) (string, error) {
-	if explicit != "" {
-		if st, err := os.Stat(explicit); err == nil && !st.IsDir() {
-			return explicit, nil
-		}
-		return "", fmt.Errorf("restate-server binary not found at %q", explicit)
-	}
-	candidates := []string{
-		filepath.Join("bin", "restate-server"),
-	}
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "restate-server"))
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			abs, _ := filepath.Abs(c)
-			return abs, nil
-		}
-	}
-	if p, err := exec.LookPath("restate-server"); err == nil {
-		return p, nil
-	}
-	return "", errors.New("restate-server binary not found in ./bin/restate-server or PATH")
-}
-
-func startManagedRestateServer(ctx context.Context, binPath string) (*managedRestateServer, error) {
-	start := time.Now()
-	adminPort, err := findFreePort()
-	if err != nil {
-		return nil, err
-	}
-	ingressPort, err := findFreePort()
-	if err != nil {
-		return nil, err
-	}
-	fabricPort, err := findFreePort()
-	if err != nil {
-		return nil, err
-	}
-
-	tmpDir, err := os.MkdirTemp("", "restate-looper-server-*")
-	if err != nil {
-		return nil, err
-	}
-
-	versionOut, _ := exec.CommandContext(ctx, binPath, "--version").Output()
-	version := strings.TrimSpace(string(versionOut))
-
-	cmd := exec.Command(binPath,
-		"--no-logo",
-		"--listen-mode", "tcp",
-		"--base-dir", tmpDir,
-		"--bind-address", fmt.Sprintf("127.0.0.1:%d", fabricPort),
-		"--default-num-partitions", "4",
-		"--log-filter", "warn",
-	)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = append(os.Environ(),
-		fmt.Sprintf("RESTATE_ADMIN__BIND_ADDRESS=127.0.0.1:%d", adminPort),
-		fmt.Sprintf("RESTATE_INGRESS__BIND_ADDRESS=127.0.0.1:%d", ingressPort),
-	)
-
-	m := &managedRestateServer{
-		cmd:        cmd,
-		tempDir:    tmpDir,
-		AdminURL:   fmt.Sprintf("http://127.0.0.1:%d", adminPort),
-		IngressURL: fmt.Sprintf("http://127.0.0.1:%d", ingressPort),
-		Version:    version,
-	}
-	cmd.Stdout = &m.logBuf
-	cmd.Stderr = &m.logBuf
-
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("start restate-server: %w", err)
-	}
-
-	if err := waitForHTTPHealth(ctx, m.AdminURL+"/health", 20*time.Second); err != nil {
-		m.Stop()
-		return nil, fmt.Errorf("restate-server failed to become healthy: %w\nlogs:\n%s", err, m.logBuf.String())
-	}
-	m.StartupDuration = time.Since(start)
-	return m, nil
-}
+// --- Restate registration ---
 
 func registerRestateDeployment(ctx context.Context, adminURL, serviceURI string) ([]string, error) {
 	payload, _ := json.Marshal(map[string]any{
@@ -1010,70 +563,6 @@ func registerRestateDeployment(ctx context.Context, adminURL, serviceURI string)
 	return names, nil
 }
 
-func invokeItemLedgerEvent(ctx context.Context, ingressURL, escapedKey, idempotencyKey string, ev restateobj.GitHubEvent) (restateobj.HandleResult, error) {
-	var out restateobj.HandleResult
-	err := postRestateJSON(ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escapedKey), idempotencyKey, ev, &out)
-	return out, err
-}
-
-func invokeItemLedgerGetState(ctx context.Context, ingressURL, escapedKey string) (restateobj.ItemState, error) {
-	var out restateobj.ItemState
-	err := postRestateJSON(ctx, fmt.Sprintf("%s/ItemLedger/%s/GetState", ingressURL, escapedKey), "", nil, &out)
-	return out, err
-}
-
-func invokeRateLimiterAcquire(ctx context.Context, ingressURL, bucket string, req restateobj.AcquireReq) (restateobj.AcquireResp, error) {
-	var out restateobj.AcquireResp
-	err := postRestateJSON(ctx, fmt.Sprintf("%s/RateLimiter/%s/Acquire", ingressURL, url.PathEscape(bucket)), "", req, &out)
-	return out, err
-}
-
-func invokeRateLimiterGetBucket(ctx context.Context, ingressURL, bucket string) (restateobj.BucketState, error) {
-	var out restateobj.BucketState
-	err := postRestateJSON(ctx, fmt.Sprintf("%s/RateLimiter/%s/GetBucket", ingressURL, url.PathEscape(bucket)), "", nil, &out)
-	return out, err
-}
-
-func postRestateJSON(ctx context.Context, targetURL, idempotencyKey string, in any, out any) error {
-	var bodyReader io.Reader
-	if in != nil {
-		b, err := json.Marshal(in)
-		if err != nil {
-			return err
-		}
-		bodyReader = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bodyReader)
-	if err != nil {
-		return err
-	}
-	if in != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if idempotencyKey != "" {
-		req.Header.Set("idempotency-key", idempotencyKey)
-	}
-	client := &http.Client{Timeout: 10 * time.Minute}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("POST %s returned %d: %s", targetURL, resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return fmt.Errorf("decode response from %s: %w (body=%s)", targetURL, err, string(raw))
-		}
-	}
-	return nil
-}
-
 // --- Small utilities ---
 
 func computePolicyHash(policiesDir string, liveCodex bool) string {
@@ -1093,22 +582,37 @@ func computePolicyHash(policiesDir string, liveCodex bool) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+// restartWorkOfOlderBuild does nothing when the last start used this same executable.
+func restartWorkOfOlderBuild(ctx context.Context, adminURL, buildFile string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	build := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if last, err := os.ReadFile(buildFile); err == nil && string(last) == build {
+		return nil
+	}
+	n, err := restateobj.RestartUnfinished(ctx, adminURL)
+	if err != nil {
+		return fmt.Errorf("restart work left by an older build: %w", err)
+	}
+	fmt.Printf("[serve] new build: restarted %d unfinished tasks\n", n)
+	if err := os.MkdirAll(filepath.Dir(buildFile), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(buildFile, []byte(build), 0o644)
+}
+
 func splitRepoSlug(slug string) (string, string, error) {
 	parts := strings.Split(strings.TrimSpace(slug), "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return "", "", fmt.Errorf("invalid --repo %q: expected owner/repo", slug)
 	}
 	return parts[0], parts[1], nil
-}
-
-func findFreePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
 }
 
 func waitForTCP(ctx context.Context, addr string, timeout time.Duration) error {
@@ -1149,24 +653,12 @@ func waitForHTTPHealth(ctx context.Context, healthURL string, timeout time.Durat
 	return fmt.Errorf("timed out waiting for %s", healthURL)
 }
 
-func readProcessRSSMB(pid int) float64 {
-	if pid <= 0 {
-		return 0
-	}
-	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return 0
-	}
-	kb, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-	if err != nil {
-		return 0
-	}
-	return kb / 1024.0
-}
-
-func shortSHA(sha string) string {
-	if len(sha) > 10 {
-		return sha[:10]
-	}
-	return sha
+func flagWasExplicitlySet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
 }
