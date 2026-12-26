@@ -14,12 +14,11 @@ import (
 
 // Present is a matter as GitHub shows it now.
 type Present struct {
-	Goals   string            // LOOPER.md, or what stands in for it
-	You     string            // the account Looper posts as
-	People  map[string]string // login -> repository permission
-	Now     any               // shown as JSON
-	Head    string            // the current commit of a pull request
-	Updated time.Time         // when a pull request last changed
+	Goals  string            // LOOPER.md, or what stands in for it
+	You    string            // the account Looper posts as
+	People map[string]string // login -> repository permission
+	Now    any               // shown as JSON
+	Head   string            // the current commit of a pull request
 
 	Requests []string // what may be done to it on GitHub
 

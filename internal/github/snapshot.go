@@ -416,13 +416,12 @@ func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull
 	return s, err
 }
 
-// Status is where an issue or pull request stands. The last four are only set for a pull request.
+// Status is where an issue or pull request stands. The last three are only set for a pull request.
 type Status struct {
 	Open, Pull bool
 
 	Draft      bool
-	Head, Base string    // the current commit and the target branch
-	Updated    time.Time // moves with every comment, review, edit and push, not with checks
+	Head, Base string // the current commit and the target branch
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
@@ -439,7 +438,7 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	}
 	return Status{
 		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
-		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Updated: pr.GetUpdatedAt().Time,
+		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(),
 	}, nil
 }
 

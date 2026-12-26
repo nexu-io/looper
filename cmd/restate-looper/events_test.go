@@ -166,8 +166,9 @@ func TestEventsBecomeFacts(t *testing.T) {
 }
 
 type fakeChanges struct {
-	since []time.Time
-	items [][2]string
+	since   []time.Time
+	items   [][2]string
+	reviews []string
 }
 
 func (f *fakeChanges) Changed(_ context.Context, _ string, since time.Time, each func(string, json.RawMessage) error) error {
@@ -178,6 +179,58 @@ func (f *fakeChanges) Changed(_ context.Context, _ string, since time.Time, each
 		}
 	}
 	return nil
+}
+
+func (f *fakeChanges) Reviews(_ context.Context, _ string, _ int, each func(json.RawMessage) error) error {
+	for _, it := range f.reviews {
+		if err := each(json.RawMessage(it)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Before a merge Looper reads what no event has told it. What it knows already is no news.
+func TestHear(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	at := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	for i, body := range []string{
+		`"comment":{"id":1,"body":"drafted","path":"a.go","line":2,"created_at":"2026-01-05T00:00:00Z","user":{"login":"ann"}}`,
+		`"review":{"id":2,"state":"commented","body":"fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`,
+	} {
+		event, action := "pull_request_review_comment", "created"
+		if i == 1 {
+			event, action = "pull_request_review", "submitted"
+		}
+		if _, err := c.Receive(event, fmt.Sprint(i), []byte(`{"action":"`+action+`","sender":{"login":"ann"},"pull_request":{"number":3},"repository":{"full_name":"nexu-io/looper"},`+body+`}`), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := &fakeChanges{
+		items: [][2]string{{"line_comment", `{"id":1,"body":"drafted","path":"a.go","line":2,"pull_request_url":"https://x/pulls/3","created_at":"2026-01-05T00:00:00Z","updated_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`}},
+		reviews: []string{
+			`{"id":2,"state":"COMMENTED","body":"fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`,
+			`{"id":3,"state":"COMMENTED","body":"long ago","submitted_at":"2026-01-01T00:00:00Z","user":{"login":"ann"}}`,
+		},
+	}
+	*woken = nil
+	hear := func() []ledger.Fact {
+		t.Helper()
+		if err := c.Hear(t.Context(), src, ledger.Matter{Repo: slug, Number: 3}, at); err != nil {
+			t.Fatal(err)
+		}
+		return factsOf(t, c, 3)
+	}
+	if got := hear(); len(got) != 2 || len(*woken) != 0 {
+		t.Fatal(got, *woken)
+	}
+	src.reviews = append(src.reviews, `{"id":4,"state":"COMMENTED","body":"please wait","submitted_at":"2026-01-05T00:02:00Z","user":{"login":"bob"}}`)
+	src.items = append(src.items, [2]string{"comment", `{"id":5,"body":"me too","issue_url":"https://x/issues/3","created_at":"2026-01-05T00:03:00Z","updated_at":"2026-01-05T00:03:00Z","user":{"login":"ann"}}`})
+	hear()
+	if got := hear(); len(got) != 4 || len(*woken) != 2 {
+		t.Fatal(got, *woken)
+	}
 }
 
 func TestCatchUp(t *testing.T) {

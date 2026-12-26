@@ -125,6 +125,10 @@ func (it *eventItem) comment(kind string, edited bool) ledger.Fact {
 	return f
 }
 
+func (it *eventItem) review() ledger.Fact {
+	return ledger.Fact{ID: fmt.Sprintf("review-%d", it.ID), Kind: "review-submitted", By: it.User.Login, At: it.SubmittedAt, Link: it.Link, Commit: it.CommitID, Text: strings.TrimSpace(strings.ToLower(it.State) + "\n" + it.Body)}
+}
+
 var notKind = regexp.MustCompile(`[^a-z0-9.]+`)
 
 // facts reads one webhook payload. Most give one fact; a check can belong to several pull requests.
@@ -163,8 +167,7 @@ func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f
 	case p.Comment != nil:
 		f.Link, f.Text = p.Comment.Link, "The comment is gone: "+p.Comment.Link
 	case p.Review != nil && p.Action == "submitted":
-		r := p.Review
-		f = ledger.Fact{ID: fmt.Sprintf("review-%d", r.ID), Kind: "review-submitted", At: r.SubmittedAt, Link: r.Link, Commit: r.CommitID, Text: strings.TrimSpace(r.State + "\n" + r.Body)}
+		f = p.Review.review()
 	case item != nil && p.Action == "opened":
 		f = item.opened()
 	case item != nil && p.Action == "closed":
@@ -256,6 +259,7 @@ const (
 
 type changeSource interface {
 	Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error
+	Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error
 }
 
 // CatchUp reads what changed since the last time, in case an event was missed. The first time it
@@ -266,10 +270,36 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	if err != nil {
 		return err
 	}
-	since, added := time.Time{}, 0
+	since := time.Time{}
 	if last.ID != "" {
 		since = last.At.Add(-time.Hour)
 	}
+	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return last.ID == "" && f.At.Before(boundary) })
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[events] %s: caught up, %d facts were missing\n", repo, added)
+	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.Unix()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprintf("%d facts were missing", added)})
+	return err
+}
+
+// Hear reads what was said lately, before a step that rests on nobody objecting. Events can be late.
+func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter, since time.Time) error {
+	if _, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }); err != nil {
+		return err
+	}
+	return source.Reviews(ctx, m.Repo, m.Number, func(raw json.RawMessage) error {
+		var it eventItem
+		if err := json.Unmarshal(raw, &it); err != nil || it.SubmittedAt.Before(since) {
+			return err
+		}
+		_, err := c.add(m, it.review(), false)
+		return err
+	})
+}
+
+// changes records what changed in a repository since then, and says how much of it was new.
+func (c *channel) changes(ctx context.Context, source changeSource, repo string, since time.Time, quiet func(ledger.Fact) bool) (added int, err error) {
 	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
 		var it eventItem
 		if err := json.Unmarshal(raw, &it); err != nil {
@@ -288,10 +318,19 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
 				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
 			}
-			facts = append(facts, it.comment(strings.ReplaceAll(what, "_", "-"), it.UpdatedAt.After(it.CreatedAt)))
+			kind := strings.ReplaceAll(what, "_", "-")
+			first := it.comment(kind, false)
+			known, err := c.version(m, first.ID)
+			if err != nil {
+				return err
+			}
+			// The time also moves without an edit, when a draft of a review is submitted.
+			if edited := it.UpdatedAt.After(it.CreatedAt); !edited || known != ledger.HideSecrets(first.Text) {
+				facts = append(facts, it.comment(kind, edited))
+			}
 		}
 		for _, f := range facts {
-			isNew, err := c.add(m, f, last.ID == "" && f.At.Before(boundary))
+			isNew, err := c.add(m, f, quiet(f))
 			if err != nil {
 				return err
 			}
@@ -301,12 +340,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 		}
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	fmt.Printf("[events] %s: caught up, %d facts were missing\n", repo, added)
-	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.Unix()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprintf("%d facts were missing", added)})
-	return err
+	return added, err
 }
 
 // missed compares an issue or pull request with what the ledger says about it.
@@ -333,6 +367,21 @@ func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err
 		out = append(out, changed("reopened", it.Title))
 	}
 	return out, nil
+}
+
+// version is what a comment says as far as the ledger knows, or "".
+func (c *channel) version(m ledger.Matter, id string) (string, error) {
+	entries, err := c.ledger.Entries(m)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range slices.Backward(entries) {
+		if e.ID == id || strings.HasPrefix(e.ID, id+"-") {
+			f, err := c.ledger.Read(m, e)
+			return f.Text, err
+		}
+	}
+	return "", nil
 }
 
 // latest returns a matter's newest fact of these kinds, or an empty one.

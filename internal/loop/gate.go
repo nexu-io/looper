@@ -19,6 +19,8 @@ import (
 type World interface {
 	// Present describes the matter as it is now, for the model to read. who took part in the facts.
 	Present(ctx context.Context, m ledger.Matter, who []string) (Present, error)
+	// Hear puts what people did lately on GitHub into the ledger, for when no event has told it yet.
+	Hear(ctx context.Context, m ledger.Matter, since time.Time) error
 	// State is asked again right before acting.
 	State(ctx context.Context, m ledger.Matter) (State, error)
 	// CanAct says where public steps are allowed.
@@ -59,7 +61,7 @@ func (l *Loop) finish(m ledger.Matter) error {
 	}
 }
 
-const overtaken = "something else happened before the review ended"
+const newsFirst = "something else happened since this was decided"
 
 // waiting says whether the next step is for after a review that is still running.
 func (st *state) waiting() bool {
@@ -67,16 +69,22 @@ func (st *state) waiting() bool {
 	return len(open) > 0 && st.last.Steps[open[0]].AfterReview && len(st.openReviews()) > 0
 }
 
-// unconfirmed says why a step that was decided before the review ended must be decided again. It
-// need not wake anybody: whatever is in the way is news itself.
-func (st *state) unconfirmed() string {
+// overtaken says why a step must be decided again. It need not wake anybody: whatever is in the way
+// is news itself.
+func (st *state) overtaken(step Step) string {
+	if !step.AfterReview {
+		if slices.ContainsFunc(st.news, st.wakes) {
+			return newsFirst
+		}
+		return ""
+	}
 	var result *ledger.Fact
 	for i, f := range st.news {
 		switch {
 		case f.Kind == kindReview || f.Kind == kindReviewFailed:
 			result = &st.news[i]
 		case st.wakes(f) || f.Kind == "ci-failed" && f.Commit == st.last.Head:
-			return overtaken
+			return newsFirst
 		}
 	}
 	if result == nil {
@@ -94,40 +102,6 @@ func (st *state) unconfirmed() string {
 	return ""
 }
 
-// justReleased says whether an earlier step that waited for the review was carried out a moment
-// ago. After a restart that is no longer so.
-func (st *state) justReleased() bool {
-	return slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
-		id, i, _ := strings.Cut(e.ID, ".")
-		n, err := strconv.Atoi(i)
-		return id == st.lastAt.ID && err == nil && time.Since(e.Seen) < time.Minute && strings.HasPrefix(e.Kind, "did-") && st.last.Steps[n].AfterReview
-	})
-}
-
-// held says why a step that was decided before the review ended must not happen now.
-func (l *Loop) held(m ledger.Matter, id string) (string, error) {
-	st, err := l.load(m) // something may have happened since the last try
-	if err != nil {
-		return "", err
-	}
-	if tried, _, err := l.before(m, st, id); err != nil || tried {
-		return "", err // it may have happened already, which the gate handles
-	}
-	if why := st.unconfirmed(); why != "" {
-		return why, nil
-	}
-	// Somebody may have spoken without it being reported yet. What Looper does itself moves the
-	// time too, so the steps that follow the first one at once are not held against it.
-	if st.justReleased() {
-		return "", nil
-	}
-	now, err := l.World.State(l.ctx, m)
-	if err == nil && !now.Updated.Equal(st.last.Updated) {
-		return overtaken, nil
-	}
-	return "", err
-}
-
 func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
 	var f ledger.Fact
 	if time.Since(st.lastAt.Seen) > staleAfter {
@@ -141,14 +115,12 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 			if err != nil {
 				return ledger.Fact{}, err
 			}
-			if step.AfterReview {
-				why, err := l.held(m, id)
-				if errors.Is(err, ErrFinal) {
-					return notDone("could not read the current state: %v", err), nil
-				}
-				if err != nil || why != "" {
-					return notDone("%s", why), err
-				}
+			tried, _, err := l.before(m, st, id)
+			if err != nil {
+				return ledger.Fact{}, err
+			}
+			if why := st.overtaken(step); step.AfterReview && !tried && why != "" { // the gate handles what was tried
+				return notDone("%s", why), nil
 			}
 			return l.do(m, st, id, step)
 		}); err != nil {
@@ -214,9 +186,22 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return l.askReview(m, now)
 	case needs != ghclient.Nothing && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
-	case needs == ghclient.Reviewed && !step.AfterReview && slices.ContainsFunc(st.news, st.wakes):
-		return notDone("something else happened since this was decided"), nil // which wakes the model already
+	case needs == ghclient.Reviewed && now.Draft:
+		return notDone("it is a draft"), nil
 	case needs == ghclient.Reviewed:
+		// Somebody may have objected since this was decided, even a moment ago.
+		if err = l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err == nil {
+			st, err = l.load(m)
+		}
+		if errors.Is(err, ErrFinal) {
+			return notDone("could not read what people said: %v", err), nil
+		}
+		if err != nil {
+			return ledger.Fact{}, err
+		}
+		if why := st.overtaken(step); why != "" {
+			return notDone("%s", why), nil
+		}
 		if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
 			return notDone("%s", missing), err
 		}

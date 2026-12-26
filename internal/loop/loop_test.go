@@ -33,7 +33,7 @@ type fake struct {
 	actOff  bool
 	base    string
 	draft   bool
-	updated time.Time
+	unheard []ledger.Fact  // on GitHub, but no event has told it yet
 	noMerge bool           // people merge into this branch
 	acted   []string       // path@commit
 	posted  map[string]int // matter and text -> how often
@@ -62,7 +62,21 @@ func newFake(t *testing.T) *fake {
 func (f *fake) Present(context.Context, ledger.Matter, []string) (Present, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return Present{Goals: "be good", Now: "now", Head: f.head, Updated: f.updated}, nil
+	return Present{Goals: "be good", Now: "now", Head: f.head}, nil
+}
+
+func (f *fake) Hear(_ context.Context, m ledger.Matter, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return errors.New("502")
+	}
+	for _, x := range f.unheard {
+		if _, err := f.l.Add(m, x); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	f.mu.Lock()
@@ -70,7 +84,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft, Updated: f.updated}, MayMerge: !f.noMerge}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
@@ -92,7 +106,6 @@ func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (strin
 		return "", err
 	}
 	f.mu.Lock()
-	f.updated = time.Now()
 	f.acted = append(f.acted, s.Request.Path+"@"+now.Head)
 	f.posted[m.String()+" "+s.Text]++
 	f.mu.Unlock()
@@ -208,6 +221,13 @@ func (f *fake) run() (*Loop, func()) {
 }
 
 func pass(d time.Duration) { time.Sleep(d); synctest.Wait() }
+
+// says puts a comment on GitHub that no event reports.
+func (f *fake) says(text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unheard = append(f.unheard, ledger.Fact{ID: "comment-" + text, Kind: "comment", By: "ann", At: time.Now(), Text: text})
+}
 
 // quietRepo marks the repository as looked at, so only the pull request moves.
 func quietRepo(f *fake) {
@@ -977,6 +997,95 @@ func TestNothingFollowsAnUnclearStep(t *testing.T) {
 			t.Fatal(w.tries.Load(), f.kinds(pr))
 		}
 	})
+}
+
+// GitHub did it, the answer was lost, and GitHub shows it late. Whatever happens before the time to
+// look again, nothing is sent twice, not even into the next day, when there is room for nothing.
+func TestAnAcceptedRequestIsNotSentAgain(t *testing.T) {
+	for _, path := range []string{"comments", "labels/{label}", "merge"} {
+		for _, between := range []string{"nothing", "restart", "news", "restart and news", "midnight", "midnight and restart"} {
+			t.Run(path+" "+between, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newFake(t)
+					quietRepo(f)
+					f.review = func() (*codexrpc.Opinion, error) {
+						return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper"}, nil
+					}
+					var sent, looked time.Time
+					f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
+						switch {
+						case m != pr: // somebody else wants something too
+							return Judgment{Steps: []Step{say("new")}}, nil
+						case n == 1:
+							return review(""), nil
+						case n == 2:
+							return Judgment{Steps: []Step{ask(path)}}, nil
+						case looked.IsZero():
+							looked = time.Now()
+							if !strings.Contains(prompt, "GitHub gave no answer") {
+								t.Error("does not know that it may have happened")
+							}
+						}
+						return Judgment{}, nil
+					}
+					w := &unsure{fake: f}
+					start := func() (*Loop, func()) {
+						l := f.loop()
+						l.World, l.PublicPerDay = w, 1
+						ctx, cancel := context.WithCancel(t.Context())
+						if err := l.Start(ctx); err != nil {
+							t.Fatal(err)
+						}
+						return l, func() { cancel(); l.Wait() }
+					}
+					l, stop := start()
+					if strings.Contains(between, "midnight") {
+						pass(23*time.Hour + 57*time.Minute)
+					}
+					f.add(l, pr, "c", "comment", "")
+					pass(time.Minute)
+					es, _ := f.l.Entries(pr)
+					for _, e := range es {
+						if e.Kind == kindActing {
+							sent = e.Seen
+							if before, err := f.l.Read(pr, e); err != nil || !strings.HasPrefix(before.Text, "as it was") {
+								t.Error(before.Text, err)
+							}
+						}
+					}
+					if w.tries.Load() != 1 || sent.IsZero() {
+						t.Fatal("not sent", f.kinds(pr))
+					}
+					if strings.Contains(between, "midnight") {
+						pass(3 * time.Minute)
+						f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c", "comment", "") // uses up the new day
+						pass(time.Minute)
+					}
+					if strings.Contains(between, "restart") {
+						stop()
+						l, stop = start()
+						pass(time.Second)
+					}
+					if strings.Contains(between, "news") {
+						f.add(l, pr, "d", "comment", "by the way")
+						pass(time.Minute)
+					}
+					pass(time.Hour)
+					stop()
+					if looked.Before(sent.Add(l.Retry)) {
+						t.Errorf("looked again after %s", looked.Sub(sent))
+					}
+					others := 0
+					if strings.Contains(between, "midnight") {
+						others = 1 // the other one's own step
+					}
+					if int(w.tries.Load()) != 1+others || f.count(pr, kindActing) != 1 || f.count(pr, kindMovedOn) != 1 {
+						t.Error(w.tries.Load(), f.kinds(pr))
+					}
+				})
+			})
+		}
+	}
 }
 
 type unsure struct {

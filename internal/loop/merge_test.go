@@ -94,7 +94,7 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 
 // Whoever asks to wait after the decision, but before it is carried out, is heard first.
 func TestNoMergeOverNews(t *testing.T) {
-	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "after approving": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
+	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "draft": nil, "after approving": {"approve@A"}, "after approving, not reported yet": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFake(t)
 			quietRepo(f)
@@ -104,8 +104,11 @@ func TestNoMergeOverNews(t *testing.T) {
 			l := f.loop()
 			wait := func() { f.add(l, pr, "wait", "comment", "please wait") }
 			w := &interrupted{fake: f}
-			if name == "after approving" {
+			switch name {
+			case "after approving":
 				w.after = wait
+			case "after approving, not reported yet":
+				w.after = func() { f.says("please wait") }
 			}
 			l.World = w
 			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
@@ -118,6 +121,14 @@ func TestNoMergeOverNews(t *testing.T) {
 						wait()
 					case "while GitHub is down":
 						w.down = wait
+					case "during a slow check":
+						w.slow = wait
+					case "not reported yet":
+						f.says("please wait")
+					case "draft":
+						f.mu.Lock()
+						f.draft = true
+						f.mu.Unlock()
 					}
 					return Judgment{Steps: []Step{ask("approve"), ask("merge")}}, nil
 				}
@@ -141,7 +152,7 @@ func TestNoMergeOverNews(t *testing.T) {
 
 type interrupted struct {
 	*fake
-	after, down func()
+	after, down, slow func()
 }
 
 func (w *interrupted) State(ctx context.Context, m ledger.Matter) (State, error) {
@@ -150,7 +161,12 @@ func (w *interrupted) State(ctx context.Context, m ledger.Matter) (State, error)
 		w.down = nil
 		return State{}, errors.New("no answer")
 	}
-	return w.fake.State(ctx, m)
+	st, err := w.fake.State(ctx, m)
+	if w.slow != nil {
+		w.slow()
+		w.slow = nil
+	}
+	return st, err
 }
 
 func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
