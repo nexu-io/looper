@@ -184,7 +184,10 @@ func normalizeClientOptions(opts ClientOptions) ClientOptions {
 		opts.Binary = DefaultCodexBinary()
 	}
 	if len(opts.Args) == 0 {
-		opts.Args = []string{"-c", checkoutOnlyConfig, "-c", `default_permissions="` + checkoutOnly + `"`, "-c", cleanEnvironment, "app-server"}
+		for _, set := range append([]string{checkoutOnlyConfig, `default_permissions="` + checkoutOnly + `"`, cleanEnvironment}, onlyReading...) {
+			opts.Args = append(opts.Args, "-c", set)
+		}
+		opts.Args = append(opts.Args, "app-server")
 	}
 	if opts.ClientName == "" {
 		opts.ClientName = "restate-looper"
