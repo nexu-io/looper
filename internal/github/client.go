@@ -39,6 +39,8 @@ type ClientConfig struct {
 	// Write methods (PostReview, PostComment) and non-GET/HEAD requests are
 	// strictly gated behind Shadow == false.
 	Shadow *bool
+	// ActIn lists owner/repo where comments and labels are allowed even in shadow mode.
+	ActIn []string
 	// BaseURL optionally overrides the GitHub REST API base URL (e.g., for httptest servers).
 	BaseURL string
 	// BaseTransport optionally overrides the underlying http.RoundTripper.
@@ -124,17 +126,18 @@ type PRSnapshot struct {
 
 // IssueSummary summarizes an open GitHub issue or pull request returned by ListOpenIssues.
 type IssueSummary struct {
-	Number        int       `json:"number"`
-	Title         string    `json:"title"`
-	Body          string    `json:"body"`
-	State         string    `json:"state"`
-	HTMLURL       string    `json:"htmlUrl"`
-	Author        string    `json:"author"`
-	Labels        []string  `json:"labels,omitempty"`
-	IsPullRequest bool      `json:"isPullRequest"`
-	Comments      int       `json:"comments"`
-	CreatedAt     time.Time `json:"createdAt"`
-	UpdatedAt     time.Time `json:"updatedAt"`
+	Number        int              `json:"number"`
+	Title         string           `json:"title"`
+	Body          string           `json:"body"`
+	State         string           `json:"state"`
+	HTMLURL       string           `json:"htmlUrl"`
+	Author        string           `json:"author"`
+	Labels        []string         `json:"labels,omitempty"`
+	IsPullRequest bool             `json:"isPullRequest"`
+	Comments      int              `json:"comments"`
+	Recent        []CommentSummary `json:"recentComments,omitempty"` // set in repo snapshots
+	CreatedAt     time.Time        `json:"createdAt"`
+	UpdatedAt     time.Time        `json:"updatedAt"`
 }
 
 // ReviewCommentDraft represents an inline line comment submitted with PostReview.
@@ -182,6 +185,7 @@ type Client struct {
 	appCreds    *AppCredentials
 	token       string
 	authMode    string
+	actIn       []string
 }
 
 type clientMetrics struct {
@@ -342,6 +346,10 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	metrics := &clientMetrics{}
+	var actIn []string
+	for _, slug := range cfg.ActIn {
+		actIn = append(actIn, strings.ToLower(strings.TrimSpace(slug)))
+	}
 
 	configureBaseURL := func(client *gh.Client) error {
 		if cfg.BaseURL == "" {
@@ -388,8 +396,8 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 			next:    authRT,
 		}
 		if shadow {
-			// Defense-in-depth: even the write client transport refuses mutations when Shadow == true.
-			rt = &readOnlyGuardTransport{next: rt}
+			// The transport itself refuses everything except comments and labels in ActIn repos.
+			rt = &actGuardTransport{repos: actIn, next: rt}
 		}
 		httpClient := &http.Client{
 			Timeout: timeout,
@@ -423,6 +431,7 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 
 	return &Client{
 		Shadow:   shadow,
+		actIn:    actIn,
 		gh:       metaClient,
 		diffGH:   diffClient,
 		writeGH:  writeClient,
@@ -675,7 +684,7 @@ func (c *Client) PostReview(ctx context.Context, owner, repo string, prNum int, 
 // PostComment publishes an issue or pull request comment on GitHub.
 // Strictly gated behind Shadow == false; returns ErrWriteBlocked in shadow mode.
 func (c *Client) PostComment(ctx context.Context, owner, repo string, issueNum int, body string) (*PublishedComment, error) {
-	if c.Shadow {
+	if c.Shadow && !c.CanAct(owner+"/"+repo) {
 		return nil, fmt.Errorf("%w: PostComment on %s/%s#%d requires Shadow == false", ErrWriteBlocked, owner, repo, issueNum)
 	}
 	if owner == "" || repo == "" || issueNum <= 0 {

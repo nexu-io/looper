@@ -1,0 +1,86 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
+	var mu sync.Mutex
+	var writes, comments []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			if strings.HasSuffix(r.URL.Path, "/labels") {
+				_, _ = io.WriteString(w, `[{"name":"bug"},{"name":"a/b c"}]`)
+				return
+			}
+			out := []map[string]any{}
+			for _, c := range comments {
+				out = append(out, map[string]any{"body": c, "html_url": "first", "user": map[string]any{}})
+			}
+			_ = json.NewEncoder(w).Encode(out)
+			return
+		}
+		writes = append(writes, r.Method+" "+r.URL.EscapedPath())
+		if strings.HasSuffix(r.URL.Path, "/comments") {
+			var in struct{ Body string }
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			comments = append(comments, in.Body)
+			_, _ = io.WriteString(w, `{"html_url":"first"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `[]`)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c, err := NewClient(ctx, ClientConfig{Token: "t", BaseURL: srv.URL, ActIn: []string{"O/R", ""}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", "hello"); err != nil || url != "first" {
+			t.Fatalf("comment: %q %v", url, err)
+		}
+	}
+	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", "-a/b c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"made-up"}); err == nil {
+		t.Fatal("an unknown label would have been created")
+	}
+	want := []string{"POST /repos/o/r/issues/5/comments", "POST /repos/o/r/issues/5/labels", "DELETE /repos/o/r/issues/5/labels/a%2Fb%20c"}
+	if !slices.Equal(writes, want) {
+		t.Fatalf("writes %q", writes)
+	}
+
+	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", "hello"); !errors.Is(err, ErrWriteBlocked) {
+		t.Fatalf("commented in another repository: %v", err)
+	}
+	if c.CanAct("") {
+		t.Fatal("an empty name must not match")
+	}
+	for _, req := range [][2]string{
+		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/r/issues/5"}, {"POST", "repos/o/r/issues"}, {"POST", "repos/o/r/pulls/5/reviews"},
+		{"DELETE", "repos/o/r/issues/5/labels"}, {"DELETE", "repos/o/r/issues/comments/5"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"},
+		{"POST", "repos/o/r/issues/5/labels/../../../../other/r/issues/5/comments"}, {"POST", "repos/o%2Fr/x/issues/5/comments"},
+	} {
+		r, err := c.writeGH.NewRequest(req[0], req[1], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.writeGH.Do(ctx, r, nil); !errors.Is(err, ErrWriteBlocked) {
+			t.Errorf("%s %s was not blocked: %v", req[0], req[1], err)
+		}
+	}
+}

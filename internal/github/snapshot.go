@@ -17,6 +17,7 @@ type RepoSnapshot struct {
 	Goals         string         `json:"goals,omitempty"` // LOOPER.md on the default branch
 	OpenPRs       []PRState      `json:"openPullRequests"`
 	OpenIssues    []IssueSummary `json:"openIssues"`
+	Labels        []Label        `json:"labels"`    // every label that exists here
 	Truncated     bool           `json:"truncated"` // more open items exist than listed
 	TakenAt       time.Time      `json:"takenAt"`
 }
@@ -77,9 +78,20 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		return nil, err
 	}
 	s.Truncated = len(items) == snapshotItems
+	if s.Labels, err = c.labels(ctx, owner, repo); err != nil {
+		return nil, err
+	}
+	comments, err := c.issueComments(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	for _, it := range items {
 		if !it.IsPullRequest {
 			it.Body = clip(it.Body, snapshotBody)
+			it.Recent = comments[it.Number]
+			if n := len(it.Recent); n > snapshotComment {
+				it.Recent = it.Recent[n-snapshotComment:]
+			}
 			s.OpenIssues = append(s.OpenIssues, it)
 			continue
 		}

@@ -20,12 +20,13 @@ var decisionSchema = json.RawMessage(`{
     "assessment": {"type": "string"},
     "steps": {"type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["action", "number", "why", "instructions"],
+      "required": ["action", "number", "why", "instructions", "labels"],
       "properties": {
         "action": {"type": "string", "enum": ["review_pr", "reply", "label", "close", "fix", "ask_human"]},
         "number": {"type": "integer"},
         "why": {"type": "string"},
-        "instructions": {"type": "string"}
+        "instructions": {"type": "string"},
+        "labels": {"type": "array", "items": {"type": "string"}}
       }}},
     "nextCheckMinutes": {"type": "integer"},
     "memory": {"type": "string"}
@@ -44,6 +45,21 @@ func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restat
 		Snapshot:    rt.GHClient.SnapshotRepo,
 		Permission:  rt.GHClient.Permission,
 		Dir:         dir,
+		Login:       rt.GHClient.Login(),
+		CanAct:      rt.GHClient.CanAct,
+		Act: func(ctx context.Context, owner, repo, key string, step restateobj.Step) (string, error) {
+			if step.Action == "label" {
+				if err := rt.GHClient.ChangeLabels(ctx, owner, repo, step.Number, step.Labels); err != nil {
+					return "", err
+				}
+				return "done", nil
+			}
+			url, err := rt.GHClient.CommentOnce(ctx, owner, repo, step.Number, key, step.Instructions)
+			if err != nil {
+				return "", err
+			}
+			return "posted: " + url, nil
+		},
 		Decide: func(ctx context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
 			var d restateobj.Decision
 			// Read each time, so editing the policy takes effect without a restart.

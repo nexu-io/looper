@@ -29,11 +29,12 @@ type Signal struct {
 
 // Step is one action the model chose.
 type Step struct {
-	Action       string `json:"action"`
-	Number       int    `json:"number"` // 0 means the whole repo
-	Why          string `json:"why"`
-	Instructions string `json:"instructions"`
-	Outcome      string `json:"outcome,omitempty"` // set by code: started, proposed, or rejected
+	Action       string   `json:"action"`
+	Number       int      `json:"number"` // 0 means the whole repo
+	Why          string   `json:"why"`
+	Instructions string   `json:"instructions"`
+	Labels       []string `json:"labels,omitempty"`  // for label; a leading "-" removes
+	Outcome      string   `json:"outcome,omitempty"` // set by code: what became of the step
 }
 
 // Decision is the model's full answer for one wake-up.
@@ -62,6 +63,7 @@ type StewardState struct {
 	Reviews map[int]string   `json:"reviews"` // PR -> head commit already sent for review
 	Day     string           `json:"day"`
 	Today   int              `json:"today"`
+	Posted  int              `json:"posted"` // public comments and label changes today
 }
 
 // reviewFinished is the event name for a review result coming back from ItemLedger.
@@ -70,6 +72,8 @@ const reviewFinished = "review_finished"
 // DecideInput is everything the model sees.
 type DecideInput struct {
 	Repo     string                 `json:"repo"`
+	You      string                 `json:"you,omitempty"`     // the account your comments appear under
+	Acts     []string               `json:"actionsThatHappen"` // other actions are only recorded
 	Signals  []Signal               `json:"newSignals"`
 	Snapshot *ghclient.RepoSnapshot `json:"repository"`
 	People   map[string]string      `json:"people"` // login -> repo permission (admin, write, read, none)
@@ -88,16 +92,25 @@ const (
 	stewardJournal    = 20
 	stewardRecent     = 5
 	stewardDailyCap   = 150
+	stewardPostCap    = 30 // stops two bots answering each other forever
 	minCheck          = 30 * time.Minute
 	maxCheck          = 24 * time.Hour
 )
 
+// publicSteps are visible to everyone on GitHub.
+var publicSteps = []string{"reply", "ask_human", "label"}
+
 // Steward is a Virtual Object keyed by owner/repo. The model decides what the repo needs;
 // this code only batches events, limits cost, checks targets, and starts allowed work.
 type Steward struct {
-	Snapshot    func(ctx context.Context, owner, repo string) (*ghclient.RepoSnapshot, error)
-	Permission  func(ctx context.Context, owner, repo, login string) (string, error)
-	Decide      DecideFn
+	Snapshot   func(ctx context.Context, owner, repo string) (*ghclient.RepoSnapshot, error)
+	Permission func(ctx context.Context, owner, repo, login string) (string, error)
+	Decide     DecideFn
+	Login      string // the account Looper posts as
+	// Act carries out a public step and says what happened. key identifies the step, so a
+	// retry can tell it was already done. CanAct says where that is allowed; nil means nowhere.
+	Act         func(ctx context.Context, owner, repo, key string, step Step) (string, error)
+	CanAct      func(repo string) bool
 	Manages     func(repo string) bool // false stops the timers of a repo no longer configured; nil means all
 	Dir         string                 // journal files for humans
 	Batch       time.Duration          // how long to gather events before deciding; 0 means 20s
@@ -197,7 +210,7 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 		return err
 	}
 	if day := now.Format(time.DateOnly); day != st.Day {
-		st.Day, st.Today = day, 0
+		st.Day, st.Today, st.Posted = day, 0, 0
 	}
 	if st.Today >= stewardDailyCap {
 		next(time.Hour, true)
@@ -226,13 +239,18 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 	for i := range recent {
 		recent[i].Signals = nil // the decision and memory already say what mattered
 	}
+	acts := []string{"review_pr"}
+	canAct := s.CanAct != nil && s.CanAct(repoKey)
+	if canAct {
+		acts = append(acts, publicSteps...)
+	}
 	batch := st.Pending[:min(len(st.Pending), stewardMaxPending)]
 	in, err := restate.Run(ctx, func(rc restate.RunContext) (DecideInput, error) {
 		snap, err := s.Snapshot(rc, owner, repo)
 		if err != nil {
 			return DecideInput{}, err
 		}
-		return DecideInput{Repo: repoKey, Signals: batch, Snapshot: snap, People: s.people(rc, owner, repo, batch, snap), Memory: st.Memory, Recent: recent}, nil
+		return DecideInput{Repo: repoKey, You: s.Login, Acts: acts, Signals: batch, Snapshot: snap, People: s.people(rc, owner, repo, batch, snap), Memory: st.Memory, Recent: recent}, nil
 	}, restate.WithName("snapshot"), restate.WithMaxRetryAttempts(3))
 	if err != nil {
 		next(retry, true) // the signals stay pending
@@ -258,6 +276,21 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 	for i := range rec.Decision.Steps {
 		step := &rec.Decision.Steps[i]
 		step.Outcome = judge(*step, open, st.Reviews[step.Number] == s.reviewID(open[step.Number]))
+		if step.Outcome == "proposed" && canAct && step.Number != 0 && slices.Contains(publicSteps, step.Action) {
+			if st.Posted >= stewardPostCap {
+				step.Outcome = "not done: daily limit for public actions reached"
+				continue
+			}
+			st.Posted++
+			key := fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action)
+			outcome, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
+				return s.Act(rc, owner, repo, key, *step)
+			}, restate.WithName("act"), restate.WithMaxRetryAttempts(3))
+			if err != nil {
+				outcome = "failed: " + err.Error()
+			}
+			step.Outcome = outcome
+		}
 		if step.Outcome != "started" {
 			continue
 		}
@@ -319,11 +352,15 @@ func (s *Steward) people(ctx context.Context, owner, repo string, sigs []Signal,
 			add(c.Author)
 		}
 	}
+	for _, i := range snap.OpenIssues {
+		for _, c := range i.Recent {
+			add(c.Author)
+		}
+	}
 	return out
 }
 
-// judge is the hard boundary: the model proposes, only read-only reviews start by themselves,
-// and one commit is reviewed once.
+// judge is the hard boundary: steps need an open target, and one commit is reviewed once.
 func judge(step Step, open map[int]string, reviewed bool) string {
 	head, exists := open[step.Number]
 	switch {
