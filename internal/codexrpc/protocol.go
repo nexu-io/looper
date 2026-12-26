@@ -221,6 +221,8 @@ func NewTextInput(text string) UserInput {
 const (
 	checkoutOnly       = "looper-checkout"
 	checkoutOnlyConfig = `permissions.looper-checkout.filesystem={":minimal"="read",":slash_tmp"="deny",":tmpdir"="deny",":workspace_roots"={"."="read"}}`
+	// cleanEnvironment keeps variables of the service, which may hold secrets, away from commands.
+	cleanEnvironment = `shell_environment_policy.inherit="core"`
 )
 
 // TurnStartParams matches v2/TurnStartParams.json.
@@ -347,8 +349,6 @@ type approvalParamsExtract struct {
 	Command        json.RawMessage `json:"command"`
 	Cwd            string          `json:"cwd"`
 	Kind           string          `json:"kind"`
-	CommandActions []commandAction `json:"commandActions"`
-	Network        json.RawMessage `json:"networkApprovalContext"`
 	Reason         string          `json:"reason"`
 	Tool           string          `json:"tool"`
 	ServerName     string          `json:"serverName"`

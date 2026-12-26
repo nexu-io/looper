@@ -92,7 +92,7 @@ func TestSecretsStayOut(t *testing.T) {
 	t.Parallel()
 	key := "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIabc+/=\n-----END RSA " + "PRIVATE KEY-----"
 	raw, _ := json.Marshal(map[string]string{"a": "gh" + "p_" + strings.Repeat("a", 36) + " ok", "b": key + "\n", "c": "-----BEGIN " + "PRIVATE KEY-----\nMII", "d": "kept"})
-	out := hideSecrets(string(raw))
+	out := HideSecrets(string(raw))
 	var back map[string]string
 	if err := json.Unmarshal([]byte(out), &back); err != nil {
 		t.Fatalf("%v in %s", err, out)
@@ -100,7 +100,7 @@ func TestSecretsStayOut(t *testing.T) {
 	if strings.Contains(out, "MII") || strings.Contains(out, "aaaa") || back["d"] != "kept" || !strings.HasSuffix(back["a"], " ok") {
 		t.Fatal(out)
 	}
-	if out := hideSecrets(key + "\nafter: words"); strings.Contains(out, "MII") {
+	if out := HideSecrets(key + "\nafter: words"); strings.Contains(out, "MII") {
 		t.Fatal(out)
 	}
 }

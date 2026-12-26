@@ -176,34 +176,48 @@ func (f *fakeChanges) Changed(_ context.Context, _ string, since time.Time, each
 	return nil
 }
 
-func TestCatchUpReadsHistoryQuietlyThenOnlyWhatWasMissed(t *testing.T) {
+func TestCatchUp(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	c, woken := newTestChannel(t)
+	boundary := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	const old = `{"number":3,"title":"Old","body":"b","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","user":{"login":"ann"},"pull_request":{"merged_at":"2026-01-02T00:00:00Z"}}`
+	const edited = `{"id":5,"body":"words","issue_url":"https://x/issues/3","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T09:00:00Z","user":{"login":"bob"}}`
 	src := &fakeChanges{items: [][2]string{
-		{"issue", `{"number":3,"title":"Old","body":"b","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","user":{"login":"ann"},"pull_request":{"merged_at":"2026-01-02T00:00:00Z"}}`},
-		{"comment", `{"id":5,"body":"words","issue_url":"https://x/issues/3","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T09:00:00Z","user":{"login":"bob"}}`},
-		{"line_comment", `{"id":5,"body":"why","path":"a.go","line":2,"pull_request_url":"https://x/pulls/3","user":{"login":"bob"}}`},
+		{"issue", old},
+		{"issue", `{"number":4,"title":"Four","body":"","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","user":{"login":"ann"}}`},
+		{"comment", edited},
+		{"line_comment", `{"id":5,"body":"why","path":"a.go","line":2,"pull_request_url":"https://x/pulls/3","created_at":"2026-01-01T00:00:00Z","user":{"login":"bob"}}`},
+		// Written while the history was being read; its own event comes later.
+		{"comment", `{"id":7,"body":"just now","issue_url":"https://x/issues/3","created_at":"2026-01-05T00:01:00Z","updated_at":"2026-01-05T00:01:00Z","user":{"login":"bob"}}`},
 	}}
-	if err := c.CatchUp(ctx, src, slug); err != nil {
+	kinds := func(n int) (out []string) {
+		for _, f := range factsOf(t, c, n) {
+			out = append(out, fmt.Sprintf("%s %v", f.Kind, f.Quiet))
+		}
+		return out
+	}
+	if err := c.CatchUp(ctx, src, slug, boundary); err != nil {
 		t.Fatal(err)
 	}
-	var kinds []string
-	for _, f := range factsOf(t, c, 3) {
-		kinds = append(kinds, f.Kind)
+	want := []string{"opened true", "merged true", "comment-edited true", "line-comment true", "comment false"}
+	if got := kinds(3); !slices.Equal(got, want) || !slices.Equal(*woken, []string{slug + "#3"}) {
+		t.Fatal(got, *woken)
 	}
-	if !slices.Equal(kinds, []string{"opened", "merged", "comment", "line-comment"}) || len(*woken) != 0 {
-		t.Fatal(kinds, *woken)
+	// Later: the same things again, and what no event told us.
+	src.items = append([][2]string{src.items[0], src.items[2]},
+		[2]string{"comment", `{"id":6,"body":"missed","issue_url":"https://x/issues/3","created_at":"2026-01-01T00:00:00Z","user":{"login":"bob"}}`},
+		[2]string{"issue", `{"number":4,"title":"Four, again","body":"","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-06T00:00:00Z","user":{"login":"ann"}}`})
+	for range 2 {
+		if err := c.CatchUp(ctx, src, slug, boundary); err != nil {
+			t.Fatal(err)
+		}
 	}
-	src.items = append(src.items,
-		[2]string{"comment", `{"id":6,"body":"missed","issue_url":"https://x/issues/3","user":{"login":"bob"}}`},
-		[2]string{"comment", `{"id":5,"body":"edited","issue_url":"https://x/issues/3","updated_at":"2026-01-03T00:00:00Z","user":{"login":"bob"}}`})
-	src.items = slices.Delete(src.items, 1, 2)
-	if err := c.CatchUp(ctx, src, slug); err != nil {
-		t.Fatal(err)
+	if got := kinds(3); !slices.Equal(got, append(want, "comment false")) {
+		t.Fatal(got)
 	}
-	if fs := factsOf(t, c, 3); len(fs) != 6 || fs[4].Text != "missed" || fs[5].Kind != "comment-edited" || len(*woken) != 2 {
-		t.Fatal(fs, *woken)
+	if got := kinds(4); !slices.Equal(got, []string{"opened true", "closed true", "edited false", "reopened false"}) || len(*woken) != 4 {
+		t.Fatal(got, *woken)
 	}
 	if !src.since[0].IsZero() || time.Since(src.since[1]) > 2*time.Hour {
 		t.Fatal(src.since)

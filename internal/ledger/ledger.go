@@ -122,7 +122,7 @@ func (l *Ledger) Add(m Matter, f Fact) (bool, error) {
 		return false, err
 	}
 	name := seen.Format(nameTime) + "_" + f.Kind + "_" + url.PathEscape(f.ID) + ".md"
-	raw := string(head) + "\n" + hideSecrets(f.Text) + "\n"
+	raw := string(head) + "\n" + HideSecrets(f.Text) + "\n"
 	return true, l.Write(filepath.Join(l.matterDir(m), name), []byte(raw))
 }
 
@@ -190,6 +190,12 @@ func (l *Ledger) Entries(m Matter) ([]Entry, error) {
 	return out, nil
 }
 
+// Has reports whether the matter has a fact with this ID.
+func (l *Ledger) Has(m Matter, id string) (bool, error) {
+	have, err := l.Entries(m)
+	return slices.ContainsFunc(have, func(e Entry) bool { return e.ID == id }), err
+}
+
 // Read loads one fact.
 func (l *Ledger) Read(m Matter, e Entry) (Fact, error) {
 	raw, err := os.ReadFile(filepath.Join(l.matterDir(m), e.Name))
@@ -224,5 +230,5 @@ func (l *Ledger) Matters(repo string) ([]Matter, error) {
 var secrets = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=\s:,-]|\\[nrt])*` + // never past a quote, so JSON stays JSON
 	`|\b(sk-[A-Za-z0-9_-]{20,}|gh[opsur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b`)
 
-// hideSecrets removes well-known key formats: the ledger is kept for good and shown to models.
-func hideSecrets(s string) string { return secrets.ReplaceAllString(s, "[secret removed]") }
+// HideSecrets removes well-known key formats: the ledger is kept for good and shown to models.
+func HideSecrets(s string) string { return secrets.ReplaceAllString(s, "[secret removed]") }

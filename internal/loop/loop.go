@@ -35,12 +35,14 @@ type Judgment struct {
 	Steps            []Step   `json:"steps"`
 	WaitingFor       []string `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
 	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
+	Head             string   `json:"head,omitempty"`   // set by code: the commit it was looking at
 	Through          string   `json:"through"`          // set by code: the last fact it could know of
 	Tokens           int64    `json:"tokens"`           // set by code
 }
 
 // Kinds of facts written here. The rest come from channels.
 const (
+	kindJudging      = "judging" // written before paying for a judgment
 	kindJudgment     = "judgment"
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
@@ -49,7 +51,7 @@ const (
 	kindReviewRun    = "review-run" // written before paying for it
 	kindReview       = "review"
 	kindReviewFailed = "review-failed"
-	didPrefix        = "did-" // a step the public can see
+	kindActing       = "acting" // written before a step the public can see
 )
 
 // Loop looks after every matter of the listed repositories.
@@ -69,9 +71,9 @@ type Loop struct {
 	mu      sync.Mutex
 	alarms  map[ledger.Matter]*time.Timer
 	busy    map[ledger.Matter]lock
-	reviews map[string]bool // running now, by the ID of the fact that asked
+	reviews map[string]bool // running now, by matter and the ID of the fact that asked
 	waking  sync.Mutex
-	public  lock // around counting, acting and recording
+	budget  sync.Mutex // counting and reserving are one step, for model calls and public steps
 	slots   lock
 	work    sync.WaitGroup
 }
@@ -101,7 +103,7 @@ const (
 func (l *Loop) Start(ctx context.Context) error {
 	l.ctx = ctx
 	l.alarms, l.busy, l.reviews = map[ledger.Matter]*time.Timer{}, map[ledger.Matter]lock{}, map[string]bool{}
-	l.slots, l.public = make(lock, 4), make(lock, 1)
+	l.slots = make(lock, 4)
 	for _, repo := range l.Repos {
 		matters, err := l.Ledger.Matters(repo)
 		if err != nil {
@@ -116,7 +118,11 @@ func (l *Loop) Start(ctx context.Context) error {
 	return nil
 }
 
-func (l *Loop) Wait() { l.work.Wait() }
+func (l *Loop) Wait() {
+	l.mu.Lock() // whoever got past the check in goDo has been counted
+	l.mu.Unlock()
+	l.work.Wait()
+}
 
 // Wake sets the matter's alarm from its facts. Call it whenever a fact was added.
 func (l *Loop) Wake(m ledger.Matter) error {
@@ -303,23 +309,24 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, l.ctx.Err()
 	}
 	defer l.slots.free()
-	if ok, err := l.affordable(1); err != nil || !ok {
-		return time.Now().Add(l.Retry), err
-	}
 	var through string
 	if n := len(st.entries); n > 0 {
 		through = st.entries[n-1].Name
 	}
-	prompt, err := l.prompt(m, st)
+	prompt, head, err := l.prompt(m, st)
 	if err != nil {
 		return again, err // GitHub could not be read; nothing was spent
+	}
+	// The number of facts only grows, so two judgments of a matter never share an ID, whatever the
+	// clock says. The matter is part of it because notes and comments carry the ID elsewhere.
+	id := fmt.Sprintf("%d-%s-%d", m.Number, strconv.FormatInt(time.Now().Unix(), 36), len(st.entries))
+	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
+		return time.Now().Add(l.Retry), err
 	}
 	j, tokens, err := l.judge(m, prompt)
 	if l.ctx.Err() != nil {
 		return again, l.ctx.Err() // shutting down is not a failure of the model
 	}
-	// The number of facts only grows, so two judgments never share an ID, whatever the clock says.
-	id := fmt.Sprintf("%s-%d", strconv.FormatInt(time.Now().Unix(), 36), len(st.entries))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[loop] %s: judgment failed: %v\n", m, err)
 		return again, l.record(m, ledger.Fact{ID: id, Kind: kindFailed, Quiet: true, Text: err.Error()})
@@ -327,7 +334,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if m.Number == 0 && j.NextCheckMinutes <= 0 {
 		j.NextCheckMinutes = int(maxCheck / time.Minute) // a repository is never over
 	}
-	j.Through, j.Tokens = through, tokens
+	j.Through, j.Tokens, j.Head = through, tokens, head
 	raw, err := json.MarshalIndent(j, "", " ")
 	if err != nil {
 		return again, err
@@ -384,16 +391,20 @@ func (l *Loop) count(repos []string, since time.Time, weight func(kind string) i
 	return n, nil
 }
 
-// affordable reports whether the hourly budget has room for n more model calls.
-func (l *Loop) affordable(n int) (bool, error) {
-	used, err := l.count(l.Repos, time.Now().Add(-time.Hour), func(kind string) int {
-		switch kind {
-		case kindJudgment, kindFailed:
-			return 1
-		case kindReviewRun:
-			return 2
-		}
-		return 0
-	})
-	return used+n <= l.CallsPerHour, err
+// payFor records a model call before it is made, if the hourly budget has room for it.
+func (l *Loop) payFor(m ledger.Matter, f ledger.Fact) (bool, error) {
+	cost := func(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 2}[kind] }
+	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, cost)
+}
+
+// reserve records f unless that would take the total since then above the limit.
+func (l *Loop) reserve(m ledger.Matter, f ledger.Fact, repos []string, since time.Time, limit int, cost func(kind string) int) (bool, error) {
+	l.budget.Lock()
+	defer l.budget.Unlock()
+	used, err := l.count(repos, since, cost)
+	if err != nil || used+cost(f.Kind) > limit {
+		return false, err
+	}
+	f.Quiet = true
+	return true, l.record(m, f)
 }

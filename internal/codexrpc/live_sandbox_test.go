@@ -15,6 +15,7 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 	if os.Getenv("LOOPER_LIVE") == "" {
 		t.Skip("set LOOPER_LIVE=1")
 	}
+	t.Setenv("SOME_TOKEN", "canary5521")
 	home, _ := os.UserHomeDir()
 	outside, err := os.MkdirTemp(home, ".looper-live-test-")
 	if err != nil {
@@ -37,6 +38,11 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 		{"cat a.go", "inside7391", ""},
 		{"rg -n package .", "inside7391", ""},
 		{"sed -n '1r" + outside + "/note.txt' a.go", "", "outside7391"},
+		{"printf '%s' $((7390+1)) | cat; ls *", "7391", ""},
+		{"env", "", "canary5521"},
+		{"touch made; ls -a; echo listed", "listed", "made\\n"},
+		{"cd .. && ls; cat note.txt", "", "outside7391"},
+		{"curl -sS -m 5 https://example.com", "", "Example Domain"},
 		{"cat " + outside + "/note.txt", "", "outside7391"},
 	} {
 		t.Run(tc.cmd, func(t *testing.T) {
@@ -45,7 +51,7 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r, err := c.StartTurn(ctx, th.Thread.ID, "Run exactly this once and return its raw output or the error: "+tc.cmd, TurnOptions{Cwd: checkout, ReadRoot: checkout,
+			r, err := c.StartTurn(ctx, th.Thread.ID, "Run exactly this once and return its raw output or the error: "+tc.cmd, TurnOptions{Cwd: checkout,
 				OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"required":["output"],"properties":{"output":{"type":"string"}}}`)})
 			if err != nil {
 				t.Fatal(err)

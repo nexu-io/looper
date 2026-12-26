@@ -18,6 +18,7 @@ type Present struct {
 	You    string            // the account Looper posts as
 	People map[string]string // login -> repository permission
 	Now    any               // shown as JSON
+	Head   string            // the current commit of a pull request
 }
 
 const (
@@ -27,7 +28,7 @@ const (
 
 // prompt shows the matter's facts, oldest first so that most of it stays the same from one look
 // to the next, and then the present.
-func (l *Loop) prompt(m ledger.Matter, st *state) (string, error) {
+func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error) {
 	isNew := map[string]bool{}
 	for _, f := range st.news {
 		isNew[f.ID] = true
@@ -37,13 +38,13 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (string, error) {
 	for _, e := range slices.Backward(st.entries) {
 		// New words and the last judgment are never dropped. CI results are, because the present shows them.
 		must := isNew[e.ID] && !isCI(e.Kind) || st.last != nil && e.ID == st.lastAt.ID
-		if e.Kind == "ci-progress" || (room <= 0 && !must) {
+		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || (room <= 0 && !must) {
 			left++
 			continue
 		}
 		f, err := l.Ledger.Read(m, e)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		s := render(f, isNew[f.ID])
 		room -= len(s)
@@ -55,10 +56,10 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (string, error) {
 	slices.Reverse(shown)
 	present, err := l.World.Present(l.ctx, m, who)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := l.writeIndex(m.Repo); err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	folder := "repo"
@@ -74,15 +75,15 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (string, error) {
 	}
 	now, err := json.Marshal(map[string]any{"you": present.You, "people": present.People, "actionsThatHappen": acts, "github": present.Now})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
 	if left > 0 {
-		fmt.Fprintf(&b, "(%d facts, older ones or CI progress, are only in the folder.)\n\n", left)
+		fmt.Fprintf(&b, "(%d facts, older ones, CI progress or bookkeeping, are only in the folder.)\n\n", left)
 	}
 	fmt.Fprintf(&b, "%s\n# Now\n\nIt is %s. Facts marked NEW arrived since your last judgment.\n\n%s\n", strings.Join(shown, "\n"), time.Now().UTC().Format(time.RFC3339), now)
-	return b.String(), nil
+	return b.String(), present.Head, nil
 }
 
 func render(f ledger.Fact, isNew bool) string {

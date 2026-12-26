@@ -160,7 +160,9 @@ func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f
 	case item != nil && p.Action == "closed":
 		f = item.ended()
 	case item != nil && p.Action == "edited":
-		f.Text = strings.TrimSpace(item.Title + "\n\n" + item.Body)
+		f.Kind, f.Text = "edited", item.opened().Text
+	case item != nil && p.Action == "reopened":
+		f.Kind = "reopened"
 	case p.Action == "synchronize":
 		f.Commit, f.Text = item.Head.SHA, "new commits, the head is now "+item.Head.SHA
 	case p.Label.Name != "":
@@ -235,38 +237,28 @@ type changeSource interface {
 }
 
 // CatchUp reads what changed since the last time, in case an event was missed. The first time it
-// reads the whole history, which wakes nobody.
-func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string) error {
-	home := ledger.Matter{Repo: repo}
-	entries, err := c.ledger.Entries(home)
+// reads the whole history; what happened before the boundary then wakes nobody.
+func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string, boundary time.Time) error {
+	home, start := ledger.Matter{Repo: repo}, time.Now().UTC()
+	last, err := c.latest(home, caughtUp)
 	if err != nil {
 		return err
 	}
-	var since time.Time
-	for _, e := range slices.Backward(entries) {
-		if e.Kind == caughtUp {
-			f, err := c.ledger.Read(home, e)
-			if err != nil {
-				return err
-			}
-			since = f.At.Add(-time.Hour)
-			break
-		}
+	since, added := time.Time{}, 0
+	if last.ID != "" {
+		since = last.At.Add(-time.Hour)
 	}
-	first, start, added := since.IsZero(), time.Now().UTC(), 0
 	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
 		var it eventItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
 		m, facts := ledger.Matter{Repo: repo, Number: it.Number}, []ledger.Fact{}
-		switch what {
-		case "issue":
-			facts = append(facts, it.opened())
-			if it.State == "closed" {
-				facts = append(facts, it.ended())
+		if what == "issue" {
+			if facts, err = c.missed(m, &it); err != nil {
+				return err
 			}
-		default:
+		} else {
 			url := it.IssueURL
 			if what == "line_comment" {
 				url = it.PullURL
@@ -274,22 +266,15 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string)
 			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
 				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
 			}
-			kind := strings.ReplaceAll(what, "_", "-")
-			facts = append(facts, it.comment(kind, false))
-			if !first && it.UpdatedAt.After(it.CreatedAt) {
-				facts = append(facts, it.comment(kind, true))
-			}
+			facts = append(facts, it.comment(strings.ReplaceAll(what, "_", "-"), it.UpdatedAt.After(it.CreatedAt)))
 		}
 		for _, f := range facts {
-			isNew, err := c.add(m, f, first)
+			isNew, err := c.add(m, f, last.ID == "" && f.At.Before(boundary))
 			if err != nil {
 				return err
 			}
 			if isNew {
 				added++
-				if what != "issue" {
-					break // a comment we did not have is recorded once, with the words it has now
-				}
 			}
 		}
 		return nil
@@ -300,6 +285,46 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string)
 	fmt.Printf("[events] %s: caught up, %d facts were missing\n", repo, added)
 	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.Unix()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprintf("%d facts were missing", added)})
 	return err
+}
+
+// missed compares an issue or pull request with what the ledger says about it.
+func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err error) {
+	words, err := c.latest(m, "opened", "edited")
+	if err != nil {
+		return nil, err
+	}
+	state, err := c.latest(m, "closed", "merged", "reopened")
+	if err != nil {
+		return nil, err
+	}
+	changed := func(kind, text string) ledger.Fact {
+		return ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.UpdatedAt.Unix()), Kind: kind, At: it.UpdatedAt, Link: it.Link, Text: text}
+	}
+	if now := it.opened(); words.ID == "" {
+		out = append(out, now)
+	} else if ledger.HideSecrets(now.Text) != words.Text {
+		out = append(out, changed("edited", now.Text))
+	}
+	if it.State == "closed" {
+		out = append(out, it.ended())
+	} else if state.Kind == "closed" {
+		out = append(out, changed("reopened", it.Title))
+	}
+	return out, nil
+}
+
+// latest returns a matter's newest fact of these kinds, or an empty one.
+func (c *channel) latest(m ledger.Matter, kinds ...string) (ledger.Fact, error) {
+	entries, err := c.ledger.Entries(m)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
+	for _, e := range slices.Backward(entries) {
+		if slices.Contains(kinds, e.Kind) {
+			return c.ledger.Read(m, e)
+		}
+	}
+	return ledger.Fact{}, nil
 }
 
 const (

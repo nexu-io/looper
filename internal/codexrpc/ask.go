@@ -22,7 +22,7 @@ type AskRequest struct {
 func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) (int64, error) {
 	ephemeral := true
 	th, err := c.StartThread(ctx, ThreadStartParams{
-		Cwd: req.Cwd, ApprovalPolicy: ApprovalUntrusted, ApprovalsReviewer: ReviewerUser,
+		Cwd: req.Cwd, ApprovalPolicy: ApprovalNever, ApprovalsReviewer: ReviewerUser,
 		DeveloperInstructions: req.Instructions, Ephemeral: &ephemeral, Model: req.Model,
 	})
 	if err != nil {
@@ -33,12 +33,9 @@ func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) 
 		defer cancel()
 		_ = c.UnsubscribeThread(uctx, th.Thread.ID)
 	}()
-	res, err := c.StartTurn(ctx, th.Thread.ID, req.Prompt, TurnOptions{Cwd: req.Cwd, Model: req.Model, OutputSchema: req.Schema, ReadRoot: req.Cwd})
+	res, err := c.StartTurn(ctx, th.Thread.ID, req.Prompt, TurnOptions{Cwd: req.Cwd, Model: req.Model, OutputSchema: req.Schema})
 	if err != nil {
 		return 0, err
-	}
-	for _, b := range res.BlockedApprovals {
-		fmt.Printf("[codex] refused in %s: %s\n", req.Cwd, b.Command)
 	}
 	var tokens int64
 	if res.TokenUsage != nil {

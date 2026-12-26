@@ -108,3 +108,35 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		}
 	}
 }
+
+// Between a comment and the retry that looks for it, a busy thread can fill many pages.
+func TestCommentOnceLooksThroughAllPages(t *testing.T) {
+	t.Parallel()
+	posts := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/app/"):
+			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+		case r.URL.Path == "/repos/o/r/installation":
+			_, _ = io.WriteString(w, `{"id":1}`)
+		case r.Method == http.MethodPost:
+			posts++
+			_, _ = io.WriteString(w, `{}`)
+		case r.URL.Query().Get("page") == "2":
+			_, _ = io.WriteString(w, `[{"body":"x <!-- looper:k -->","html_url":"there","user":{"login":"bot[bot]"}}]`)
+		default:
+			w.Header().Set("Link", "<"+srv.URL+r.URL.Path+`?page=2>; rel="next"`)
+			_, _ = io.WriteString(w, `[{"body":"other","user":{"login":"ann"}}]`)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url, err := c.CommentOnce(ctx, "o", "r", 5, "k", time.Now(), "x"); err != nil || url != "there" || posts != 0 {
+		t.Fatal(url, err, posts)
+	}
+}

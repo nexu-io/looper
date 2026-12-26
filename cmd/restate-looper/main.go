@@ -133,9 +133,14 @@ func runServe(args []string) error {
 			return err
 		}
 	}
+	// What happened before this is history the first time it is read; the rest is news.
+	boundary := time.Now()
+	if puller != nil && puller.cursor.Before(boundary.Add(deliveryOverlap)) {
+		boundary = puller.cursor.Add(-deliveryOverlap)
+	}
 	catchUp := func() (err error) {
 		for _, slug := range l.Repos {
-			err = errors.Join(err, ch.CatchUp(ctx, rt.GHClient, slug))
+			err = errors.Join(err, ch.CatchUp(ctx, rt.GHClient, slug, boundary))
 		}
 		return err
 	}
@@ -148,7 +153,7 @@ func runServe(args []string) error {
 	defer l.Wait()
 	defer stop()
 	ch.wake = l.Wake
-	fmt.Printf("[serve] looking after %s (auth=%s shadow=%v policy=%s)\n", strings.Join(l.Repos, ", "), rt.GHClient.AuthMode(), *shadow, l.Review.PolicyHash)
+	fmt.Printf("[serve] looking after %s (auth=%s shadow=%v policy=%s)\n", strings.Join(l.Repos, ", "), rt.GHClient.AuthMode(), *shadow, l.Review.PolicyHash())
 	if credsFile != "" {
 		fmt.Printf("[serve] loaded GitHub App credentials from %s (%s)\n", credsFile, appCreds.RedactedSummary())
 	}

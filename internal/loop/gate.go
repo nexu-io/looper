@@ -39,27 +39,21 @@ var publicActions = []string{"reply", "ask_human", "label"}
 // place where Looper changes anything outside.
 func (l *Loop) finish(m ledger.Matter, st *state) error {
 	for _, i := range st.unfinished() {
-		if err := l.carryOut(m, st.lastAt.Seen, stepID(st.lastAt.ID, i), st.last.Steps[i]); err != nil {
+		if err := l.carryOut(m, st, stepID(st.lastAt.ID, i), st.last.Steps[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (l *Loop) carryOut(m ledger.Matter, decided time.Time, id string, step Step) error {
-	if slices.Contains(publicActions, step.Action) {
-		if !l.public.take(l.ctx) { // counting, acting and recording are one step, or the daily limit leaks
-			return l.ctx.Err()
-		}
-		defer l.public.free()
-	}
+func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
 	var f ledger.Fact
-	if time.Since(decided) > staleAfter {
+	if time.Since(st.lastAt.Seen) > staleAfter {
 		// Not quiet: the matter is judged again.
 		f = notDone("Looper was interrupted before it could record this step, and much time has passed. Check whether it happened, then decide again.")
 	} else {
 		var err error
-		if f, err = l.do(m, id, decided, step); err != nil {
+		if f, err = l.do(m, st, id, step); err != nil {
 			return err
 		}
 		f.Quiet = true
@@ -72,9 +66,9 @@ func notDone(format string, a ...any) ledger.Fact {
 	return ledger.Fact{Kind: kindNotDone, Text: fmt.Sprintf(format, a...)}
 }
 
-// do is the gate. It returns the outcome as a fact; an error means there is no outcome yet and
-// the step is tried again.
-func (l *Loop) do(m ledger.Matter, id string, since time.Time, step Step) (ledger.Fact, error) {
+// do is the gate. It returns the outcome as a fact. An error means there is no outcome yet: the
+// step stays open and is tried again later.
+func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact, error) {
 	switch {
 	case step.Action == "note":
 		return l.leaveNote(m, id, step)
@@ -84,19 +78,20 @@ func (l *Loop) do(m ledger.Matter, id string, since time.Time, step Step) (ledge
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}
 	now, err := try(l, func() (State, error) { return l.World.State(l.ctx, m) })
-	if l.ctx.Err() != nil {
-		return ledger.Fact{}, l.ctx.Err()
-	}
-	if err != nil {
+	switch {
+	case errors.Is(err, ErrFinal):
 		return notDone("could not read the current state: %v", err), nil
-	}
-	if !now.Open {
+	case err != nil:
+		return ledger.Fact{}, err
+	case !now.Open:
 		return notDone("it is no longer open"), nil
+	case now.Head != st.last.Head: // the push itself wakes the matter
+		return notDone("new commits arrived after this was decided"), nil
 	}
 	if step.Action == "review" {
 		return l.askReview(m, now)
 	}
-	return l.actInPublic(m, id, since, step)
+	return l.actInPublic(m, id, st.lastAt.Seen, step)
 }
 
 func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, error) {
@@ -128,27 +123,25 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Ste
 	if !l.World.CanAct(m.Repo) {
 		return notDone("only recorded as a proposal"), nil
 	}
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	used, err := l.count([]string{m.Repo}, today, func(kind string) int {
-		if strings.HasPrefix(kind, didPrefix) {
-			return 1
-		}
-		return 0
-	})
+	// Reserved before acting, so a crash in between cannot make room for one more.
+	reservation := ledger.Fact{ID: id + ".act", Kind: kindActing, Text: step.Action}
+	reserved, err := l.Ledger.Has(m, reservation.ID)
+	if err == nil && !reserved {
+		today := time.Now().UTC().Truncate(24 * time.Hour)
+		one := func(kind string) int { return map[string]int{kindActing: 1}[kind] }
+		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, l.PublicPerDay, one)
+	}
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	if used >= l.PublicPerDay {
+	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
 	outcome, err := try(l, func() (string, error) { return l.World.Act(l.ctx, m, id, since, step) })
-	if l.ctx.Err() != nil {
-		return ledger.Fact{}, l.ctx.Err()
-	}
-	if err != nil {
+	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}
-	return ledger.Fact{Kind: didPrefix + strings.ReplaceAll(step.Action, "_", "-"), Text: outcome}, nil
+	return ledger.Fact{Kind: "did-" + strings.ReplaceAll(step.Action, "_", "-"), Text: outcome}, err
 }
 
 // try gives GitHub three chances.
@@ -165,5 +158,5 @@ func try[T any](l *Loop, f func() (T, error)) (out T, err error) {
 	}
 }
 
-// ErrFinal marks failures that trying again cannot fix.
+// ErrFinal marks failures of the World that trying again cannot fix.
 var ErrFinal = errors.New("cannot succeed")

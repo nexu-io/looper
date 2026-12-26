@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	gh "github.com/google/go-github/v68/github"
 
 	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
@@ -55,7 +59,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		if err != nil {
 			return p, err
 		}
-		p.Now, who = v, append(who, v.Author)
+		p.Now, p.Head, who = v, v.HeadSHA, append(who, v.Author)
 	default:
 		v, err := w.ViewIssue(ctx, owner, repo, m.Number)
 		if err != nil {
@@ -77,19 +81,29 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Open, s.Pull, s.Head, err = w.OpenState(ctx, owner, repo, m.Number)
-	return s, err
+	return s, final(err)
+}
+
+// final marks what GitHub refused for good. Rate limits have their own error types.
+func final(err error) error {
+	var refused *gh.ErrorResponse
+	if errors.Is(err, ghclient.ErrWriteBlocked) || errors.Is(err, ghclient.ErrUnknownLabel) ||
+		errors.As(err, &refused) && refused.Response.StatusCode/100 == 4 && refused.Response.StatusCode != http.StatusTooManyRequests {
+		return errors.Join(loop.ErrFinal, err)
+	}
+	return err
 }
 
 func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, step loop.Step) (string, error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	if step.Action == "label" {
 		if err := w.ChangeLabels(ctx, owner, repo, m.Number, step.Labels); err != nil {
-			return "", err
+			return "", final(err)
 		}
 		return strings.Join(step.Labels, ", "), nil
 	}
 	url, err := w.CommentOnce(ctx, owner, repo, m.Number, key, since, step.Text)
-	return url + "\n" + step.Text, err
+	return url + "\n" + step.Text, final(err)
 }
 
 // judgmentSchema is the shape of an answer, the same for every matter.
@@ -120,7 +134,7 @@ func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir s
 		Ledger: facts, World: w,
 		Batch: 20 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 30,
 		Review: loop.Reviewer{
-			Observer: rt.GHClient, Worktrees: rt.Mirrors, PolicyHash: computePolicyHash(policiesDir),
+			Observer: rt.GHClient, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.

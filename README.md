@@ -27,9 +27,9 @@ One process per work directory. Back up `<work-dir>/ledger`: GitHub's facts can 
 
 - **Shadow mode by default (`--shadow=true`)**: every write to GitHub fails, except comments and labels in repositories named by `--act-in`. Bare mirrors cannot push.
 - **Comments and labels (`--act-in owner/repo`)**: off by default, and refused without GitHub App credentials, so Looper never speaks as a person. At most 30 a day (UTC) per repository. `--reserved-labels` names prefixes it must leave alone. What Looper itself caused is recorded but wakes nobody.
-- **Cost**: `--calls-per-hour` bounds the model calls of all repositories together (a review counts twice). A commit is reviewed once per review policy, with at most 3 paid attempts.
+- **Cost**: `--calls-per-hour` bounds the model calls of all repositories together (a review counts twice). In each pull request a commit is reviewed once per review policy, with at most 3 attempts. Calls and public steps are recorded before they are made, so a crash cannot make room for more.
 - **Secrets**: `setup-app` saves credentials with `0600` permissions and never prints them. Known key formats are removed before a fact is stored.
-- **No untrusted code runs**: checkouts have no symlinks, hooks or fsmonitor. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only its own folder and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
+- **Sandbox**: checkouts have no symlinks, hooks or fsmonitor. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only its own folder and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Inside it the model may use any command; nothing can be approved to run outside it, and commands do not see the service's environment variables.
 
 ## Usage
 

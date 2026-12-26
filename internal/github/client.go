@@ -441,14 +441,6 @@ func (c *Client) AuthMode() string {
 	return c.authMode
 }
 
-// AppCredentials returns the loaded GitHub App credentials metadata, if active.
-func (c *Client) AppCredentials() *AppCredentials {
-	if c == nil {
-		return nil
-	}
-	return c.appCreds
-}
-
 // InstallationToken returns a repository-scoped GitHub App installation token when
 // authenticated as a GitHub App, or falls back to the configured static token.
 func (c *Client) InstallationToken(ctx context.Context, owner, repo string) (string, error) {

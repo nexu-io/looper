@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -31,14 +32,14 @@ type Reviewer struct {
 	Observer   PRObserver
 	Worktrees  WorktreePreparer // nil skips the checkout
 	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error)
-	PolicyHash string // a new review policy makes old commits reviewable again
+	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
 
-// maxAttempts bounds paid reviews of one commit.
+// maxAttempts bounds the reviews of one commit that may fail, paid or not.
 const maxAttempts = 3
 
 // covers names what a review was about: a commit, read under one version of the policy.
-func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash }
+func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash() }
 
 // openReviews lists requests without a result.
 func (st *state) openReviews() (out []ledger.Entry) {
@@ -73,39 +74,39 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 		return notDone("only a pull request has code to review"), nil
 	}
 	subject := l.Review.covers(now.Head)
-	facts, err := l.facts(m, kindReviewAsked, kindReview, kindReviewFailed, kindReviewRun)
+	asked, err := l.facts(m, kindReviewAsked)
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	paid, open := 0, map[string]bool{}
-	for _, f := range facts {
+	n := 0
+	for _, f := range asked {
 		if f.Commit != subject {
 			continue
 		}
-		switch f.Kind {
-		case kindReview:
-			return notDone("this commit was already reviewed"), nil
-		case kindReviewRun:
-			paid++
-		case kindReviewAsked:
-			open[f.ID+".result"] = true
-		case kindReviewFailed:
-			delete(open, f.ID)
+		n++
+		if failed, err := l.failed(m, f.ID); err != nil {
+			return ledger.Fact{}, err
+		} else if !failed {
+			return notDone("this commit was already reviewed, or is being reviewed"), nil
 		}
 	}
-	if len(open) > 0 {
-		return notDone("this commit is already being reviewed"), nil
-	}
-	if paid >= maxAttempts {
-		return notDone("reviewing this commit already failed %d times", paid), nil
+	if n >= maxAttempts {
+		return notDone("reviewing this commit already failed %d times", n), nil
 	}
 	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
 }
 
+// failed reports whether a requested review ended without an opinion.
+func (l *Loop) failed(m ledger.Matter, askedID string) (bool, error) {
+	entries, err := l.Ledger.Entries(m)
+	return slices.ContainsFunc(entries, func(e ledger.Entry) bool { return e.ID == askedID+".result" && e.Kind == kindReviewFailed }), err
+}
+
 func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
+	key := m.String() + " " + asked.ID
 	l.mu.Lock()
-	running := l.reviews[asked.ID]
-	l.reviews[asked.ID] = true
+	running := l.reviews[key]
+	l.reviews[key] = true
 	l.mu.Unlock()
 	if running {
 		return
@@ -114,13 +115,13 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
 		err := l.review(m, asked)
 		if err != nil && l.ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "[loop] review of %s: %v\n", m, err)
-			select { // the ledger could not be read or written; the request is still open
+			select { // the request is still open
 			case <-time.After(l.Retry):
 			case <-l.ctx.Done():
 			}
 		}
 		l.mu.Lock()
-		delete(l.reviews, asked.ID)
+		delete(l.reviews, key)
 		l.mu.Unlock()
 		if l.ctx.Err() == nil {
 			if err := l.Wake(m); err != nil {
@@ -131,14 +132,11 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
 	})
 }
 
-// review runs one requested review and records the result, whatever it is.
+// review runs one requested review and records the result, whatever it is. An error means there
+// is no result yet and it is tried again later.
 func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
-	entries, err := l.Ledger.Entries(m)
-	if err != nil {
-		return err
-	}
-	if (&state{entries: entries}).has(entry.ID + ".result") {
-		return nil // finished since Wake read the ledger
+	if done, err := l.Ledger.Has(m, entry.ID+".result"); err != nil || done {
+		return err // finished since Wake read the ledger
 	}
 	asked, err := l.Ledger.Read(m, entry)
 	if err != nil {
@@ -150,6 +148,9 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 			return l.ctx.Err() // shutting down: the request stays open
 		}
 		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Text: text})
+	}
+	if l.Review.covers(head) != asked.Commit {
+		return result(kindReviewFailed, "the review policy changed before the review started")
 	}
 	runs, err := l.facts(m, kindReviewRun, kindReview)
 	if err != nil {
@@ -167,47 +168,34 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	if paid >= maxAttempts {
 		return result(kindReviewFailed, fmt.Sprintf("commit %s already had %d attempts", head, paid))
 	}
-	for {
-		ok, err := l.affordable(2)
-		if err != nil {
-			return err
-		}
-		if ok {
-			break
-		}
-		select {
-		case <-time.After(time.Minute):
-		case <-l.ctx.Done():
-			return l.ctx.Err()
-		}
+	if req.Instructions, err = l.instructions(m, asked.ID); err != nil {
+		return err
 	}
 	if !l.slots.take(l.ctx) {
 		return l.ctx.Err()
 	}
 	defer l.slots.free()
-	req.Instructions, err = l.instructions(m, asked.ID)
+
+	// Everything that can fail without the model comes before paying for it.
+	stale, cleanup, err := l.Review.prepare(l.ctx, m, head, &req)
+	defer cleanup()
+	if stale != "" {
+		return result(kindReviewFailed, stale)
+	}
+	if err != nil {
+		if errors.Is(err, ErrFinal) || time.Since(asked.Seen) > staleAfter {
+			return result(kindReviewFailed, "could not prepare the review: "+err.Error())
+		}
+		return err
+	}
+	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
 	}
-	owner, repo, _ := strings.Cut(m.Repo, "/")
-	meta, err := try(l, func() (*ghclient.PRMetadata, error) {
-		meta, diff, err := l.Review.observe(l.ctx, owner, repo, m.Number)
-		req.Diff = diff
-		return meta, err
-	})
-	if err != nil {
-		return result(kindReviewFailed, err.Error())
+	if !ok {
+		return errors.New("no model calls left this hour")
 	}
-	if meta.State != "open" {
-		return result(kindReviewFailed, "the pull request ended before the review started")
-	}
-	if meta.HeadRefOID != head {
-		return result(kindReviewFailed, fmt.Sprintf("the head moved from %s to %s before the review started", head, meta.HeadRefOID))
-	}
-	if err := l.record(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit, Quiet: true}); err != nil {
-		return err
-	}
-	report, err := l.Review.run(l.ctx, owner+"/"+repo, meta, req)
+	report, err := l.Review.run(l.ctx, req)
 	if err != nil {
 		return result(kindReviewFailed, err.Error())
 	}
@@ -242,48 +230,50 @@ func (l *Loop) instructions(m ledger.Matter, askedID string) (string, error) {
 	return "", nil
 }
 
-func (r Reviewer) observe(ctx context.Context, owner, repo string, number int) (*ghclient.PRMetadata, string, error) {
-	meta, err := r.Observer.FetchPRMetadata(ctx, owner, repo, number)
+// prepare reads the pull request and checks it out. stale says why a review no longer makes sense.
+func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req *codexrpc.ReviewRequest) (stale string, cleanup func(), err error) {
+	cleanup = func() {}
+	owner, repo, _ := strings.Cut(m.Repo, "/")
+	// The diff is fetched by number, so the pull request is read after it: what counts is the last look.
+	if req.Diff, err = r.Observer.FetchPRDiff(ctx, owner, repo, m.Number); err != nil {
+		return "", cleanup, err
+	}
+	meta, err := r.Observer.FetchPRMetadata(ctx, owner, repo, m.Number)
 	if err != nil {
-		return nil, "", err
+		return "", cleanup, err
 	}
-	diff, err := r.Observer.FetchPRDiff(ctx, owner, repo, number)
+	if meta.State != "open" {
+		return "the pull request ended before the review started", cleanup, nil
+	}
+	if meta.HeadRefOID != head {
+		return fmt.Sprintf("the head moved from %s to %s before the review started", head, meta.HeadRefOID), cleanup, nil
+	}
+	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, meta.Number, meta.Title, meta.Body, meta.Author
+	req.HeadSHA, req.BaseRef = head, meta.BaseRefName
+	for _, f := range meta.Files {
+		req.ChangedFiles = append(req.ChangedFiles, f.Filename)
+	}
+	if r.Worktrees == nil {
+		return "", cleanup, nil
+	}
+	wt, err := r.Worktrees.PreparePRWorktree(ctx, owner, repo, m.Number, head)
 	if err != nil {
-		return nil, "", err
+		return "", cleanup, err
 	}
-	// The diff is fetched by PR number. If someone pushed in between, look again.
-	again, err := r.Observer.FetchPRMetadata(ctx, owner, repo, number)
-	if err != nil {
-		return nil, "", err
+	cleanup = func() { _ = wt.Cleanup() }
+	if wt.HeadSHA != head {
+		return "", cleanup, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, head)
 	}
-	if again.HeadRefOID != meta.HeadRefOID {
-		return nil, "", fmt.Errorf("the head moved from %s to %s while reading it", meta.HeadRefOID, again.HeadRefOID)
-	}
-	return again, diff, nil
+	req.WorktreePath = wt.WorktreePath
+	return "", cleanup, nil
 }
 
-func (r Reviewer) run(ctx context.Context, slug string, meta *ghclient.PRMetadata, req codexrpc.ReviewRequest) (report *codexrpc.ReviewReport, err error) {
+// run turns a panic into an error, like judge.
+func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest) (report *codexrpc.ReviewReport, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("panic: %v", p)
 		}
 	}()
-	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = slug, meta.Number, meta.Title, meta.Body, meta.Author
-	req.HeadSHA, req.BaseRef = meta.HeadRefOID, meta.BaseRefName
-	for _, f := range meta.Files {
-		req.ChangedFiles = append(req.ChangedFiles, f.Filename)
-	}
-	if r.Worktrees != nil {
-		owner, repo, _ := strings.Cut(slug, "/")
-		wt, err := r.Worktrees.PreparePRWorktree(ctx, owner, repo, meta.Number, meta.HeadRefOID)
-		if err != nil {
-			return nil, err
-		}
-		defer func() { _ = wt.Cleanup() }()
-		if wt.HeadSHA != meta.HeadRefOID {
-			return nil, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, meta.HeadRefOID)
-		}
-		req.WorktreePath = wt.WorktreePath
-	}
 	return r.Run(ctx, req)
 }

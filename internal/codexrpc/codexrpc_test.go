@@ -260,7 +260,7 @@ func (m *mockAppServer) handleClientRequest(id json.RawMessage, method string, p
 		if p.Permissions != checkoutOnly {
 			m.recordViolation(fmt.Sprintf("thread/start sandbox must be read-only, got %q", p.Permissions))
 		}
-		if p.ApprovalPolicy != ApprovalUntrusted {
+		if p.ApprovalPolicy != ApprovalNever {
 			m.recordViolation(fmt.Sprintf("thread/start approvalPolicy must be untrusted, got %q", p.ApprovalPolicy))
 		}
 		if p.ApprovalsReviewer != ReviewerUser {
@@ -318,7 +318,7 @@ func (m *mockAppServer) handleClientRequest(id json.RawMessage, method string, p
 		if p.Permissions != checkoutOnly {
 			m.recordViolation(fmt.Sprintf("turn/start must use %s, got %q", checkoutOnly, p.Permissions))
 		}
-		if p.ApprovalPolicy != ApprovalUntrusted {
+		if p.ApprovalPolicy != ApprovalNever {
 			m.recordViolation(fmt.Sprintf("turn/start approvalPolicy must be untrusted, got %q", p.ApprovalPolicy))
 		}
 
