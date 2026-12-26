@@ -107,6 +107,7 @@ type PRMetadata struct {
 	State              string            `json:"state"`
 	Merged             bool              `json:"merged"`
 	Labels             []string          `json:"labels,omitempty"`
+	Milestone          string            `json:"milestone,omitempty"`
 	HTMLURL            string            `json:"htmlUrl"`
 	HeadRefName        string            `json:"headRefName"`
 	HeadRepo           string            `json:"headRepo,omitempty"` // full name; empty if deleted
@@ -136,6 +137,7 @@ type IssueSummary struct {
 	HTMLURL       string    `json:"htmlUrl"`
 	Author        string    `json:"author"`
 	Labels        []string  `json:"labels,omitempty"`
+	Milestone     string    `json:"milestone,omitempty"`
 	IsPullRequest bool      `json:"isPullRequest"`
 	Comments      int       `json:"comments"`
 	CreatedAt     time.Time `json:"createdAt"`
@@ -501,6 +503,7 @@ func (c *Client) FetchPRMetadata(ctx context.Context, owner, repo string, prNum 
 		Body:           pr.GetBody(),
 		State:          pr.GetState(),
 		Merged:         pr.GetMerged(),
+		Milestone:      pr.GetMilestone().GetTitle(),
 		HeadRepo:       pr.GetHead().GetRepo().GetFullName(),
 		HTMLURL:        pr.GetHTMLURL(),
 		HeadRefName:    pr.GetHead().GetRef(),
@@ -617,6 +620,7 @@ func issueSummary(iss *gh.Issue) IssueSummary {
 		HTMLURL:       iss.GetHTMLURL(),
 		Author:        iss.GetUser().GetLogin(),
 		Labels:        labels,
+		Milestone:     iss.GetMilestone().GetTitle(),
 		IsPullRequest: iss.IsPullRequest(),
 		Comments:      iss.GetComments(),
 		CreatedAt:     iss.GetCreatedAt().Time,

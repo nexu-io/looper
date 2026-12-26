@@ -470,6 +470,9 @@ func TestTheGate(t *testing.T) {
 		{"not allowed here", pr, func(f *fake) { f.actOff = true }, reply, 0, "proposal"},
 		{"ended", pr, func(f *fake) { f.open = false }, reply, 0, "no longer open"},
 		{"review of ended", pr, func(f *fake) { f.open = false }, Step{Action: "review"}, 0, "no longer open"},
+		{"reopening", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{State: "open"}}, 1, "edit: done"},
+		{"editing what ended", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{Title: "x"}}, 0, "no longer open"},
+		{"something else on what ended", pr, func(f *fake) { f.open = false }, Step{Action: "label", IssueChange: &ghclient.IssueChange{State: "open"}}, 0, "no longer open"},
 		{"code change", pr, nil, Step{Action: "fix"}, 0, "proposal"},
 		{"the repository has no thread", home, nil, reply, 0, "leave a note"},
 		{"note to an unknown number", pr, nil, Step{Action: "note", To: "99"}, 0, "nothing is known"},
@@ -816,7 +819,7 @@ func TestOnlyTheRepositoryOpensIssuesAndEditsLabels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
-			if strings.Contains(prompt, `"open_issue","edit_label"`) != (m == home) {
+			if strings.Contains(prompt, `"open_issue","edit_label","edit_milestone"`) != (m == home) {
 				t.Errorf("%s was told the wrong actions", m)
 			}
 			if n > 1 {
@@ -894,6 +897,36 @@ func TestAnUnansweredPublicStepIsNotRepeatedAtOnce(t *testing.T) {
 		}
 		pass(10 * time.Minute)
 		if w.tries.Load() != 2 || f.count(pr, "did-reply") != 1 {
+			t.Fatal(w.tries.Load(), f.kinds(pr))
+		}
+	})
+}
+
+// Somebody may have undone an edit while GitHub gave no answer, so the model looks again instead.
+func TestAnUnansweredEditIsJudgedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n > 1 {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{{Action: "edit", IssueChange: &ghclient.IssueChange{State: "completed"}}}}, nil
+		}
+		l, w := f.loop(), &unsure{fake: f}
+		l.World = w
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); l.Wait() }()
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(5 * time.Minute)
+		f.mu.Lock()
+		f.open = false // it did happen
+		f.mu.Unlock()
+		pass(time.Hour)
+		if w.tries.Load() != 1 || f.count(pr, kindMovedOn) != 1 || len(f.prompts(pr)) != 2 {
 			t.Fatal(w.tries.Load(), f.kinds(pr))
 		}
 	})

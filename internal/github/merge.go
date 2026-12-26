@@ -36,8 +36,8 @@ func graphQLRepo(ctx context.Context) string {
 	return slug
 }
 
-// ErrRefused is an answer from GitHub that asking again will not change.
-var ErrRefused = errors.New("GitHub refused")
+// ErrRefused is an answer that asking again will not change.
+var ErrRefused = errors.New("refused")
 
 // allowedGraphQL reads the body of a request and puts it back.
 func allowedGraphQL(req *http.Request) bool {

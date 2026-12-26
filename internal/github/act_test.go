@@ -103,7 +103,7 @@ func TestActInAllowsOnlyCommentsLabelsAndIssues(t *testing.T) {
 		t.Fatal("an empty name must not match")
 	}
 	for _, req := range [][2]string{
-		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/r/issues/5"}, {"PATCH", "repos/o/r"}, {"PATCH", "repos/o/r/labels"}, {"PATCH", "repos/o/other/labels/bug"}, {"POST", "repos/o/other/labels"}, {"DELETE", "repos/o/other/labels/bug"}, {"DELETE", "repos/o/r/labels/.."}, {"DELETE", "repos/o/r/labels"}, {"DELETE", "repos/o/r/milestones/1"}, {"POST", "repos/o/other/issues"}, {"POST", "repos/o/r/issues/5"}, {"POST", "repos/o/r/pulls/5/reviews"},
+		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/other/issues/5"}, {"PATCH", "repos/o/r/issues/comments/5"}, {"PATCH", "repos/o/r/pulls/5"}, {"DELETE", "repos/o/r/issues/5"}, {"PUT", "repos/o/r/issues/5/lock"}, {"PATCH", "repos/o/r"}, {"PATCH", "repos/o/r/labels"}, {"PATCH", "repos/o/other/labels/bug"}, {"POST", "repos/o/other/labels"}, {"DELETE", "repos/o/other/labels/bug"}, {"DELETE", "repos/o/r/labels/.."}, {"DELETE", "repos/o/r/labels"}, {"DELETE", "repos/o/other/milestones/1"}, {"POST", "repos/o/other/milestones"}, {"POST", "repos/o/other/issues"}, {"POST", "repos/o/r/issues/5"}, {"POST", "repos/o/r/pulls/5/reviews"},
 		{"DELETE", "repos/o/r/issues/5/labels"}, {"DELETE", "repos/o/r/issues/comments/5"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"},
 		{"POST", "repos/o/r/issues/5/labels/../../../../other/r/issues/5/comments"}, {"POST", "repos/o%2Fr/x/issues/5/comments"},
 	} {

@@ -97,15 +97,26 @@ func final(err error) error {
 	return err
 }
 
-func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (string, error) {
-	if step.Action != "edit_label" {
-		return "", nil
-	}
-	if step.LabelChange == nil {
-		return "", fmt.Errorf("%w: labelChange is missing", loop.ErrFinal)
-	}
+func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (before string, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
-	before, err := w.LabelsBefore(ctx, owner, repo, step.LabelChange)
+	missing := fmt.Errorf("%w: the change is missing", loop.ErrFinal)
+	switch step.Action {
+	case "edit_label":
+		if step.LabelChange == nil {
+			return "", missing
+		}
+		before, err = w.LabelsBefore(ctx, owner, repo, step.LabelChange)
+	case "edit_milestone":
+		if step.MilestoneChange == nil {
+			return "", missing
+		}
+		before, err = w.MilestoneBefore(ctx, owner, repo, step.MilestoneChange)
+	case "edit":
+		if step.IssueChange == nil {
+			return "", missing
+		}
+		before, err = w.IssueBefore(ctx, owner, repo, m.Number, step.IssueChange)
+	}
 	return before, final(err)
 }
 
@@ -130,6 +141,14 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 	}
 	if step.Action == "edit_label" {
 		did, err := w.ChangeLabel(ctx, owner, repo, step.LabelChange)
+		return did, final(err)
+	}
+	if step.Action == "edit_milestone" {
+		did, err := w.ChangeMilestone(ctx, owner, repo, step.MilestoneChange)
+		return did, final(err)
+	}
+	if step.Action == "edit" {
+		did, err := w.ChangeIssue(ctx, owner, repo, m.Number, step.IssueChange)
 		return did, final(err)
 	}
 	if step.Action == "open_issue" {
@@ -159,14 +178,20 @@ var judgmentSchema = func() json.RawMessage {
 	text := map[string]any{"type": "string"}
 	list := func(of any) map[string]any { return map[string]any{"type": "array", "items": of} }
 	enum := func(of ...string) map[string]any { return map[string]any{"type": "string", "enum": of} }
+	yes := map[string]any{"type": "boolean"}
+	orNull := func(props map[string]any) map[string]any {
+		return map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(props)}}
+	}
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "edit_label", "approve", "merge", "cancel_merge", "close", "fix"),
+			"action": enum("note", "review", "reply", "label", "edit", "ask_human", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge", "fix"),
 			"to":     text, "why": text, "text": text, "labels": list(text),
-			"labelChange": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
-				"name": text, "newName": text, "description": text, "color": text, "remove": map[string]any{"type": "boolean"},
-			})}},
+			"labelChange": orNull(map[string]any{"name": text, "newName": text, "description": text, "color": text, "remove": yes}),
+			"milestoneChange": orNull(map[string]any{
+				"title": text, "newTitle": text, "description": text, "dueOn": text, "state": enum("", "open", "closed"), "remove": yes,
+			}),
+			"issueChange": orNull(map[string]any{"title": text, "body": text, "state": enum("", "open", "completed", "not_planned"), "milestone": text}),
 		})),
 	}))
 	if err != nil {
