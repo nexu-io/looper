@@ -102,33 +102,6 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 		case fmt.Sprintf("/repos/nexu-io/looper/commits/%s/check-runs", headSHA):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"total_count":1,"check_runs":[{"name":"go-test","status":"completed","conclusion":"success"}]}`)
-		case "/repos/nexu-io/looper/pulls/720":
-			if strings.Contains(r.Header.Get("Accept"), "diff") {
-				w.Header().Set("Content-Type", "text/plain")
-				_, _ = io.WriteString(w, "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+run: echo pwn\n")
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number":        720,
-				"title":         "ci: touch workflow",
-				"state":         "open",
-				"changed_files": 1,
-				"user":          map[string]any{"login": "external"},
-				"head":          map[string]any{"ref": "ci-edit", "sha": "deadbeef0000720"},
-				"base":          map[string]any{"ref": "main"},
-			})
-		case "/repos/nexu-io/looper/pulls/720/files":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"filename": ".github/workflows/ci.yml", "status": "modified", "additions": 1, "deletions": 0, "changes": 1},
-			})
-		case "/repos/nexu-io/looper/pulls/720/comments":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `[]`)
-		case "/repos/nexu-io/looper/commits/deadbeef0000720/check-runs":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"total_count":0,"check_runs":[]}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -288,22 +261,6 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 	}
 	if gh304Hits.Load() < 1 {
 		t.Fatalf("expected GitHub ETag 304 cache revalidation on second observation, got 304 hits=%d", gh304Hits.Load())
-	}
-
-	// (D) CharterGuard enforcement inside live Restate Virtual Object: forbidden `.github/workflows/` PR #720 is blocked!
-	escaped720 := url.PathEscape(restateobj.BuildEntityKey("nexu-io", "looper", 720))
-	var res720 restateobj.HandleResult
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escaped720), "gh-delivery-pr720-1", restateobj.GitHubEvent{
-		DeliveryID: "gh-delivery-pr720-1",
-		EventType:  "pull_request",
-		Action:     "opened",
-		Owner:      "nexu-io",
-		Repo:       "looper",
-		PRNumber:   720,
-		PolicyHash: "policy-e2e-v1",
-	}, &res720)
-	if !res720.Skipped || res720.Status != "blocked_charter" || !strings.Contains(res720.Reason, "forbidden_path_touched") {
-		t.Fatalf("expected blocked_charter for .github/workflows/, got %+v", res720)
 	}
 
 	// (E) RateLimiter Virtual Object burst test + GetBucket + Reset + durable Sleep wait!

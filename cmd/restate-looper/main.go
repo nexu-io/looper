@@ -642,7 +642,12 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 
 	reviewFn := func(rctx context.Context, in restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
 		rt.reviewCalls.Add(1)
+		role, err := gh.Permission(rctx, in.Owner, in.Repo, in.Author)
+		if err != nil {
+			role = "" // the reviewer then treats the author as unknown
+		}
 		rep, err := executor.ReviewPR(rctx, codexrpc.ReviewRequest{
+			AuthorRole:   role,
 			Repo:         fmt.Sprintf("%s/%s", in.Owner, in.Repo),
 			PRNumber:     in.PRNumber,
 			Title:        in.Title,
@@ -697,6 +702,7 @@ func previousReview(r *restateobj.ReviewSummary) string {
 	}
 	raw, err := json.MarshalIndent(map[string]any{
 		"verdict": r.Verdict, "summary": r.Summary, "findings": r.Findings, "enough": r.Enough, "enoughWhy": r.EnoughWhy,
+		"decider": r.Decider, "deciderWhy": r.DeciderWhy,
 	}, "", "  ")
 	if err != nil {
 		return ""
@@ -722,6 +728,8 @@ func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.Re
 		Summary:          rep.Summary,
 		Enough:           rep.Enough,
 		EnoughWhy:        rep.EnoughWhy,
+		Decider:          rep.Decider,
+		DeciderWhy:       rep.DeciderWhy,
 		Findings:         findings,
 		Executor:         rep.Executor,
 		Model:            model,

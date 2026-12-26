@@ -38,7 +38,7 @@ func TestE2EStewardBatchesBoundsAndRemembers(t *testing.T) {
 			}}, 1, nil
 		},
 	}
-	ledger := restateobj.NewItemLedger(restateobj.ItemLedgerConfig{Observer: workflowPR{}, PolicyHash: "p"})
+	ledger := approvingLedger(t)
 	ingress, stop := startRestateTestEnv(t, ctx, requireRestateServerBin(t), ledger, restateobj.NewRateLimiter(), steward)
 	defer stop()
 	base := ingress + "/Steward/nexu-io%2Flooper/"
@@ -107,7 +107,7 @@ func TestE2EStewardLateResultForOldCommit(t *testing.T) {
 			return restateobj.Decision{Steps: []restateobj.Step{{Action: "review_pr", Number: 7}}}, 1, nil
 		},
 	}
-	ledger := restateobj.NewItemLedger(restateobj.ItemLedgerConfig{Observer: workflowPR{}, PolicyHash: "p"})
+	ledger := approvingLedger(t)
 	ingress, stop := startRestateTestEnv(t, ctx, requireRestateServerBin(t), ledger, restateobj.NewRateLimiter(), steward)
 	defer stop()
 	base := ingress + "/Steward/nexu-io%2Flooper/"
@@ -123,7 +123,7 @@ func TestE2EStewardLateResultForOldCommit(t *testing.T) {
 		t.Fatalf("turn %d never happened", n)
 		return restateobj.StewardState{}
 	}
-	// Reviewing "abc" is accepted by the ledger and refused only by the charter: not retryable.
+	// Reviewing "abc" is done once and finished: not retryable.
 	send(restateobj.Signal{DeliveryID: "push", Event: "pull_request"})
 	if st := waitTurn(2); st.Reviews[7] != "abc@" {
 		t.Fatalf("review of abc not recorded: %v", st.Reviews)
@@ -151,11 +151,13 @@ func TestE2EStewardLateResultForOldCommit(t *testing.T) {
 	t.Fatal("a review for a commit that is no longer the head was not reported as stale")
 }
 
-// workflowPR is a PR the charter refuses to review, so its result is known without a model.
-type workflowPR struct{}
-
-func (workflowPR) FetchPRMetadata(context.Context, string, string, int) (*ghclient.PRMetadata, error) {
-	return &ghclient.PRMetadata{HeadRefOID: "abc", Files: []ghclient.ChangedFile{{Filename: ".github/workflows/ci.yml"}}}, nil
+// approvingLedger reviews a PR whose head is always "abc" and approves it.
+func approvingLedger(t *testing.T) *restateobj.ItemLedger {
+	return restateobj.NewItemLedger(restateobj.ItemLedgerConfig{
+		Observer: plainPR{}, PolicyHash: "p", ShadowDir: t.TempDir(), RateLimitBucket: "b",
+		RateLimitRequest: restateobj.AcquireReq{Tokens: 1, Capacity: 10, RefillPerHour: 1},
+		ReviewFn: func(context.Context, restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
+			return &restateobj.ReviewSummary{Verdict: "approve_advisory", Summary: "fine"}, nil
+		},
+	})
 }
-
-func (workflowPR) FetchPRDiff(context.Context, string, string, int) (string, error) { return "", nil }

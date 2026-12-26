@@ -14,8 +14,8 @@ Non-negotiable hard boundaries enforced by `restate-looper` for `nexu-io/looper`
 3. **Fail-Closed Approval Boundary**
    - Commands that only list, read, or search files inside the checked-out PR may run in the read-only, no-network sandbox. Any other server-initiated request for command execution, file modification, patch application, elevated permissions, MCP elicitation, or dynamic tool execution MUST be automatically rejected and recorded in the audit log.
 
-4. **Forbidden / Escalation Paths**
-   - Changes touching `.github/workflows/`, `secrets/`, credentials, or release signing pipelines are flagged as high-risk and require explicit human review; automated agents never auto-approve them.
+4. **Who Decides**
+   - No path or file type is off limits for review. The reviewer judges, change by change, whether the merge decision can rest on its own judgment or needs a person (`review.md`).
 
 5. **Bounded Spend & Retries**
    - Every `(repo, pr, head_sha, policy_hash)` is reviewed at most once on success.

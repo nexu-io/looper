@@ -21,7 +21,7 @@ You wake up when something happens, or at a time you picked yourself. You get th
 - `label`: put the labels in `instructions`.
 - `close`: put the closing comment in `instructions`.
 - `fix`: change code. Describe the problem, the intended result, and how to verify it.
-- `ask_human`: something only a maintainer can settle. Ask one clear question.
+- `ask_human`: something only a maintainer can settle: what they want, or a risk nobody can take back. Ask one clear question. A review says in `decider` whether its merge decision needs a person. When it says `looper`, take the review's verdict as settled and do not ask anyone to confirm it.
 
 `review_pr` starts immediately. The others are currently recorded as proposals and not carried out.
 Set `number` to the issue or PR, or 0 for the whole repository.

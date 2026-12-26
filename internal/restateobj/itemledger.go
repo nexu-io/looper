@@ -72,6 +72,8 @@ type ReviewSummary struct {
 	Summary          string          `json:"summary"`
 	Enough           bool            `json:"enough"`
 	EnoughWhy        string          `json:"enoughWhy,omitempty"`
+	Decider          string          `json:"decider,omitempty"` // who should decide the merge: looper or human
+	DeciderWhy       string          `json:"deciderWhy,omitempty"`
 	Findings         []ReviewFinding `json:"findings"`
 	Executor         string          `json:"executor"`
 	Model            string          `json:"model,omitempty"`
@@ -206,7 +208,7 @@ func NewItemLedger(cfg ItemLedgerConfig) *ItemLedger {
 		cfg.MaxAuditEntries = 100
 	}
 	// If caller passed zero CharterConfig, populate safe read-only defaults.
-	if cfg.Charter.MaxAttemptsPerSHA == 0 && cfg.Charter.MaxBudgetMicros == 0 && len(cfg.Charter.ForbiddenPathPrefixes) == 0 && !cfg.Charter.ShadowModeOnly {
+	if cfg.Charter.MaxAttemptsPerSHA == 0 && cfg.Charter.MaxBudgetMicros == 0 && !cfg.Charter.ShadowModeOnly {
 		cfg.Charter = DefaultCharterConfig()
 	}
 	return &ItemLedger{cfg: cfg}
@@ -337,7 +339,6 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		HeadSHA:        headSHA,
 		AttemptsForSHA: state.AttemptsBySHA[headSHA],
 		SpentMicros:    state.SpentMicros,
-		ChangedPaths:   changedPaths,
 		RequestedWrite: ev.RequestedWrite,
 	})
 	if !decision.Allowed {

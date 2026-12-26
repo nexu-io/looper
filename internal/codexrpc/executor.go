@@ -22,6 +22,7 @@ type ReviewRequest struct {
 	Instructions string // what to focus on, from the steward
 	Previous     string // JSON of the last review of this PR, if any
 	PreviousSHA  string
+	AuthorRole   string   // the author's permission on the repo, from GitHub
 	Repo         string   `json:"repo"`
 	PRNumber     int      `json:"pr_number"`
 	Title        string   `json:"title"`
@@ -59,6 +60,8 @@ type ReviewReport struct {
 	Summary          string                   `json:"summary"`
 	Enough           bool                     `json:"enough"` // another review would probably not change the outcome
 	EnoughWhy        string                   `json:"enough_why,omitempty"`
+	Decider          string                   `json:"decider,omitempty"`
+	DeciderWhy       string                   `json:"decider_why,omitempty"`
 	Findings         []ReviewFinding          `json:"findings"`
 	FilesReviewed    []string                 `json:"files_reviewed"`
 	ThreadID         string                   `json:"thread_id,omitempty"`
@@ -168,8 +171,8 @@ func staticAnalyzePR(req ReviewRequest, files []string) []ReviewFinding {
 			findings = append(findings, ReviewFinding{
 				Severity:   "high",
 				File:       f,
-				Title:      "CI workflow modification requires human security review",
-				Detail:     "Changes under .github/workflows/ fall under the charter forbidden/escalation boundary.",
+				Title:      "CI workflow changed",
+				Detail:     "The dry run cannot judge workflow changes; a live review can.",
 				Suggestion: "Verify permissions, pinned action SHAs, and secret exposure before merging.",
 			})
 		}
@@ -292,7 +295,7 @@ func shortSHA(sha string) string {
 // reviewSchema makes the model answer in the shape ParseReviewReportJSON reads.
 var reviewSchema = json.RawMessage(`{
   "type": "object", "additionalProperties": false,
-  "required": ["summary", "findings", "verdict", "enough", "enoughWhy"],
+  "required": ["summary", "findings", "verdict", "enough", "enoughWhy", "decider", "deciderWhy"],
   "properties": {
     "summary": {"type": "string"},
     "findings": {"type": "array", "items": {
@@ -306,7 +309,9 @@ var reviewSchema = json.RawMessage(`{
       }}},
     "verdict": {"type": "string", "enum": ["approve_advisory", "comment", "request_changes_advisory"]},
     "enough": {"type": "boolean"},
-    "enoughWhy": {"type": "string"}
+    "enoughWhy": {"type": "string"},
+    "decider": {"type": "string", "enum": ["looper", "human"]},
+    "deciderWhy": {"type": "string"}
   }
 }`)
 
@@ -347,6 +352,9 @@ func BuildReviewPrompt(req ReviewRequest) string {
 	fmt.Fprintf(&b, "Title: %s\n", req.Title)
 	if req.Author != "" {
 		fmt.Fprintf(&b, "Author: %s\n", req.Author)
+		if req.AuthorRole != "" {
+			fmt.Fprintf(&b, "Author's permission on this repository, verified with GitHub: %s\n", req.AuthorRole)
+		}
 	}
 	fmt.Fprintf(&b, "Head SHA: %s (Base: %s)\n", req.HeadSHA, req.BaseRef)
 	if req.WorktreePath != "" {
@@ -374,11 +382,13 @@ func BuildReviewPrompt(req ReviewRequest) string {
 }
 
 type rawModelReview struct {
-	Verdict   string          `json:"verdict"`
-	Summary   string          `json:"summary"`
-	Findings  []ReviewFinding `json:"findings"`
-	Enough    bool            `json:"enough"`
-	EnoughWhy string          `json:"enoughWhy"`
+	Verdict    string          `json:"verdict"`
+	Summary    string          `json:"summary"`
+	Findings   []ReviewFinding `json:"findings"`
+	Enough     bool            `json:"enough"`
+	EnoughWhy  string          `json:"enoughWhy"`
+	Decider    string          `json:"decider"`
+	DeciderWhy string          `json:"deciderWhy"`
 }
 
 // ParseReviewReportJSON extracts the structured review verdict, summary, and findings
@@ -401,6 +411,7 @@ func ParseReviewReportJSON(raw string, req ReviewRequest) *ReviewReport {
 			report.Verdict = normalizeVerdict(parsed.Verdict)
 			report.Summary = strings.TrimSpace(parsed.Summary)
 			report.Enough, report.EnoughWhy = parsed.Enough, strings.TrimSpace(parsed.EnoughWhy)
+			report.Decider, report.DeciderWhy = parsed.Decider, strings.TrimSpace(parsed.DeciderWhy)
 			if parsed.Findings != nil {
 				report.Findings = parsed.Findings
 			}

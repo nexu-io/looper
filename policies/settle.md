@@ -10,4 +10,4 @@ Hold the merge only for findings where you would honestly tell the author "I can
 
 For everything else choose: keep it as non-blocking if it is worth someone's time later, or drop it. Being correct is not enough to keep it.
 
-Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it.
+Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you?
