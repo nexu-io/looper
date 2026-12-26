@@ -68,12 +68,12 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
-func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, head string, s Step) (string, error) {
+func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, now State, s Step) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
 	}
 	f.mu.Lock()
-	f.acted = append(f.acted, s.Action+"@"+head)
+	f.acted = append(f.acted, s.Action+"@"+now.Head)
 	f.posted[m.String()+" "+key] = 1 // CommentOnce recognises the key in one thread
 	f.mu.Unlock()
 	return "done", f.cut()
@@ -897,9 +897,9 @@ type unsure struct {
 	tries atomic.Int32
 }
 
-func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, head string, s Step) (string, error) {
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, s Step) (string, error) {
 	if u.tries.Add(1) == 1 {
 		return "", errors.New("timeout")
 	}
-	return u.fake.Act(ctx, m, key, since, head, s)
+	return u.fake.Act(ctx, m, key, since, now, s)
 }

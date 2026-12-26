@@ -21,8 +21,8 @@ type World interface {
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
 	// Act carries out a public step. key names it, so one that was already done after since is
-	// recognised and not repeated. head is the commit it was decided for.
-	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, head string, step Step) (string, error)
+	// recognised and not repeated. now is the state it was checked against.
+	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, step Step) (string, error)
 }
 
 // State is what a step depends on.
@@ -87,7 +87,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case step.Action == openIssue && m.Number != 0:
 		return notDone("only the repository opens issues; leave it a note"), nil
 	case step.Action == openIssue:
-		return l.actInPublic(m, id, st.lastAt.Seen, "", step)
+		return l.actInPublic(m, id, st.lastAt.Seen, State{}, step)
 	case m.Number == 0:
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}
@@ -115,7 +115,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			}
 		}
 	}
-	return l.actInPublic(m, id, st.lastAt.Seen, now.Head, step)
+	return l.actInPublic(m, id, st.lastAt.Seen, now, step)
 }
 
 func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, error) {
@@ -143,7 +143,7 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	return ledger.Fact{Kind: "note-left", Text: "left at " + to.String()}, l.Wake(to)
 }
 
-func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, head string, step Step) (ledger.Fact, error) {
+func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, now State, step Step) (ledger.Fact, error) {
 	if !l.World.CanAct(m.Repo) {
 		return notDone("only recorded as a proposal"), nil
 	}
@@ -162,7 +162,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, head str
 	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
-	outcome, err := l.World.Act(l.ctx, m, id, since, head, step)
+	outcome, err := l.World.Act(l.ctx, m, id, since, now, step)
 	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}

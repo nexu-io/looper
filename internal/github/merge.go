@@ -89,7 +89,7 @@ type mergePR struct {
 }
 
 // mergeable reads the pull request again right before a change and checks that Looper may make it.
-func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, head string) (*mergePR, error) {
+func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, head, base string) (*mergePR, error) {
 	var out struct {
 		Repository struct{ PullRequest *mergePR }
 	}
@@ -102,15 +102,15 @@ func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, 
 		return nil, fmt.Errorf("%w: no pull request #%d", ErrRefused, number)
 	case !c.MayMerge(owner+"/"+repo, pr.BaseRefName):
 		return nil, fmt.Errorf("%w: merging into %s", ErrWriteBlocked, pr.BaseRefName)
-	case pr.HeadRefOid != head:
-		return nil, fmt.Errorf("%w: the head is now %s", ErrRefused, pr.HeadRefOid)
+	case pr.HeadRefOid != head || pr.BaseRefName != base:
+		return nil, fmt.Errorf("%w: it is now %s into %s", ErrRefused, pr.HeadRefOid, pr.BaseRefName)
 	}
 	return pr, nil
 }
 
 // Approve approves one commit, once.
-func (c *Client) Approve(ctx context.Context, owner, repo string, number int, head, body string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head)
+func (c *Client) Approve(ctx context.Context, owner, repo string, number int, head, base, body string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
 	if err != nil {
 		return "", err
 	}
@@ -145,8 +145,8 @@ func (c *Client) Approve(ctx context.Context, owner, repo string, number int, he
 // Merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
 // is told to merge it once everything the branch requires is there. It never merges directly, so
 // a branch that requires nothing gets nothing.
-func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head)
+func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head, base string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
 	switch {
 	case err != nil:
 		return "", err
@@ -176,8 +176,8 @@ func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head
 }
 
 // CancelMerge undoes Merge as long as the pull request is not merged.
-func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int, head string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head)
+func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int, head, base string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
 	if err != nil {
 		return "", err
 	}

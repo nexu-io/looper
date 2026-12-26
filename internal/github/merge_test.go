@@ -81,13 +81,13 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		}
 		return pr
 	}
-	merge := func(c *Client) (string, error) { return c.Merge(ctx, "O", "r", 5, "H") }
-	cancel := func(c *Client) (string, error) { return c.CancelMerge(ctx, "o", "r", 5, "H") }
+	merge := func(c *Client) (string, error) { return c.Merge(ctx, "O", "r", 5, "H", "v2/x") }
+	cancel := func(c *Client) (string, error) { return c.CancelMerge(ctx, "o", "r", 5, "H", "v2/x") }
 	approveTwice := func(c *Client) (string, error) {
-		if _, err := c.Approve(ctx, "o", "r", 5, "H", "fine"); err != nil {
+		if _, err := c.Approve(ctx, "o", "r", 5, "H", "v2/x", "fine"); err != nil {
 			return "", err
 		}
-		return c.Approve(ctx, "o", "r", 5, "H", "fine")
+		return c.Approve(ctx, "o", "r", 5, "H", "v2/x", "fine")
 	}
 	enqueue, auto := "enqueuePullRequest", "enablePullRequestAutoMerge"
 	for _, c := range []struct {
@@ -107,6 +107,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, nil, "GitHub merges it", nil},
 		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "merged", nil},
 		{"new commit", open(map[string]any{"headRefOid": "I"}), nil, merge, nil, "", ErrRefused},
+		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
 		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
 		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H"}, "u", nil},
@@ -117,7 +118,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 			s := &mergeServer{pr: c.pr, refuse: c.refuse}
 			srv := httptest.NewServer(s)
 			defer srv.Close()
-			cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r", "o/quiet"}, MergeInto: []string{"O/r:v2/x", ""}, DisableGHCLI: true})
+			cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r", "o/quiet"}, MergeInto: []string{"O/r:v2/x", "o/r:v3", ""}, DisableGHCLI: true})
 			if err != nil {
 				t.Fatal(err)
 			}

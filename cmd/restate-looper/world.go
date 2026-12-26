@@ -97,17 +97,17 @@ func final(err error) error {
 	return err
 }
 
-func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, head string, step loop.Step) (string, error) {
+func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now loop.State, step loop.Step) (string, error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	switch step.Action {
 	case "approve":
-		url, err := w.Approve(ctx, owner, repo, m.Number, head, step.Text)
+		url, err := w.Approve(ctx, owner, repo, m.Number, now.Head, now.Base, step.Text)
 		return url, final(err)
 	case "merge":
-		how, err := w.Merge(ctx, owner, repo, m.Number, head)
+		how, err := w.Merge(ctx, owner, repo, m.Number, now.Head, now.Base)
 		return how, final(err)
 	case "cancel_merge":
-		how, err := w.CancelMerge(ctx, owner, repo, m.Number, head)
+		how, err := w.CancelMerge(ctx, owner, repo, m.Number, now.Head, now.Base)
 		return how, final(err)
 	}
 	if step.Action == "label" {
