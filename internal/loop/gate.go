@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -90,9 +89,14 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if needs, err = l.World.Needs(m, step); err != nil {
 			return notDone("%v", err), nil
 		}
-		if tried, err := l.tried(m, id); err != nil {
+		tried, unclear, err := l.before(m, st, id)
+		if err != nil {
 			return ledger.Fact{}, err
-		} else if tried && needs == ghclient.Nothing {
+		}
+		if unclear && needs != ghclient.Branch { // taking a merge back is always right to do
+			return ledger.Fact{Kind: kindMovedOn, Text: "not done: it is unclear what became of an earlier step"}, nil
+		}
+		if tried && needs == ghclient.Nothing {
 			// Not repeated blindly: it may have happened, and people may have changed the same thing since.
 			return ledger.Fact{Kind: kindMovedOn, Text: "GitHub gave no answer, so it may have happened, wholly or in part. See how it is now, then decide again."}, nil
 		}
@@ -124,10 +128,15 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	return l.actInPublic(m, id, now, step)
 }
 
-// tried reports whether a public step was already sent, on whatever day.
-func (l *Loop) tried(m ledger.Matter, id string) (bool, error) {
+// before reports whether a public step was already sent, on whatever day, and whether another step
+// of the same judgment has to be looked at first.
+func (l *Loop) before(m ledger.Matter, st *state, id string) (tried, unclear bool, err error) {
 	entries, err := l.Ledger.Entries(m)
-	return slices.ContainsFunc(entries, func(e ledger.Entry) bool { return strings.HasPrefix(e.ID, id+".act.") }), err
+	for _, e := range entries {
+		tried = tried || strings.HasPrefix(e.ID, id+".act.")
+		unclear = unclear || e.Kind == kindMovedOn && strings.HasPrefix(e.ID, st.lastAt.ID+".")
+	}
+	return tried, unclear, err
 }
 
 func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, error) {

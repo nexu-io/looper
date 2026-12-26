@@ -105,7 +105,7 @@ func init() {
 		{on: "repo", method: "POST", path: "labels", fields: "name description color", check: (*call).freeLabels, about: "description at most 100 characters, color six hex digits"},
 		{on: "repo", method: "PATCH", path: "labels/{label}", fields: "new_name description color", before: aLabel, check: (*call).freeLabels, about: "everything that has it keeps it"},
 		{on: "repo", method: "DELETE", path: "labels/{label}", before: aLabel, check: (*call).freeLabels, about: "takes it off everything, closed work too"},
-		{on: "repo", method: "PUT", path: "labels/{label}/merged", fields: "into", before: aLabel, check: (*call).freeLabels, instead: (*call).mergeLabel, about: "everything that has it gets the label into instead, then it is removed"},
+		{on: "repo", method: "PUT", path: "labels/{label}/merged", fields: "into", before: aLabel + " labels/{into} issues?state=all&labels={into}", check: (*call).knownLabels, instead: (*call).mergeLabel, about: "everything that has it gets the label into instead, then it is removed"},
 		{on: "repo", method: "POST", path: "milestones", fields: "title description due_on state", about: "due_on like 2026-01-31T12:00:00Z"},
 		{on: "repo", method: "PATCH", path: "milestones/{id}", fields: "title description due_on state", before: aMilestone, about: "id is its number"},
 		{on: "repo", method: "DELETE", path: "milestones/{id}", before: aMilestone, about: "takes it off everything; closing it keeps its history"},
@@ -128,7 +128,7 @@ const (
 )
 
 const queryThreads = `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){
-reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}`
+reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{fullDatabaseId}}}}}}}`
 
 // Requests lists for the model what it may do about one issue, pull request (pull) or, for
 // number 0, the repository. merge says whether that includes approving and merging.
@@ -151,6 +151,9 @@ func Requests(number int, pull, merge bool) (out []string) {
 		}
 		if r.about != "" {
 			s += ": " + r.about
+		}
+		if !merge {
+			s = strings.ReplaceAll(s, "APPROVE, ", "")
 		}
 		out = append(out, s)
 	}
@@ -233,6 +236,12 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	}
 	if len(allowed) > 0 && len(p.body) == 0 && p.method != http.MethodPut {
 		return nil, fmt.Errorf("%w: nothing is given of %s", ErrRefused, p.fields)
+	}
+	if p.path == "labels/{label}/merged" {
+		p.vars["into"], _ = p.body["into"].(string)
+		if into := p.vars["into"]; into == "" || strings.Trim(into, ".") == "" || strings.EqualFold(into, p.vars["label"]) {
+			return nil, fmt.Errorf("%w: into must name another label", ErrRefused)
+		}
 	}
 	if p.path == "pulls/{n}/reviews" {
 		switch p.body["event"] {

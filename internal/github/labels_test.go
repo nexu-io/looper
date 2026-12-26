@@ -2,7 +2,6 @@ package github
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -167,9 +166,13 @@ func TestAMergeLosesNothing(t *testing.T) {
 	h, c := newLabelHub(t)
 	as := h.String()
 	for _, into := range []string{"gone", "KIND/bug", "", "looper:up"} {
-		if err := mergeLabels(t, c, "kind/bug", into); !errors.Is(err, ErrRefused) || h.String() != as {
+		if err := mergeLabels(t, c, "kind/bug", into); !Final(err) || h.String() != as {
 			t.Fatalf("into %q: %v %s", into, err, h)
 		}
+	}
+	before, err := c.RequestBefore(t.Context(), "o/r", 0, &Request{Method: "PUT", Path: "labels/kind/bug/merged", Fields: `{"into":"bug"}`})
+	if err != nil || !strings.Contains(before, `[2,3,4]`) || !strings.Contains(before, `[1,3]`) {
+		t.Fatalf("it cannot be told who had both: %s %v", before, err)
 	}
 	for n := 10; n < 250; n++ { // several pages
 		h.on[n] = []string{"kind/bug"}
@@ -192,7 +195,7 @@ func TestLabelChangesSeeEachOther(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := mergeLabels(t, c, "defect", "bug"); !errors.Is(err, ErrRefused) {
+	if err := mergeLabels(t, c, "defect", "bug"); !Final(err) {
 		t.Fatalf("a removed label came back: %v", err)
 	}
 	labels := []Label{{Name: "Defect"}, {Name: "new"}}

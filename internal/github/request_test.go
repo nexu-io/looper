@@ -36,7 +36,7 @@ func (h *requestHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/repos/o/r/")
 	if strings.Contains(string(raw), "reviewThreads") {
-		_, _ = io.WriteString(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{},"nodes":[{"id":"T","isResolved":true,"comments":{"nodes":[{"databaseId":20}]}}]}}}}}`)
+		_, _ = io.WriteString(w, `{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{},"nodes":[{"id":"T","isResolved":true,"comments":{"nodes":[{"fullDatabaseId":"20"}]}}]}}}}}`)
 		return
 	}
 	if strings.Contains(string(raw), "isMergeQueueEnabled") {

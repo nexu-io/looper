@@ -932,6 +932,32 @@ func TestAnUnansweredRequest(t *testing.T) {
 	}
 }
 
+// An approval after an update without an answer could be for the commit before it.
+func TestNothingFollowsAnUnclearStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n > 1 {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{ask("update"), say("updated")}}, nil
+		}
+		l, w := f.loop(), &unsure{fake: f}
+		l.World = w
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); l.Wait() }()
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(time.Hour)
+		if w.tries.Load() != 1 || f.count(pr, kindMovedOn) != 2 || len(f.prompts(pr)) != 2 {
+			t.Fatal(w.tries.Load(), f.kinds(pr))
+		}
+	})
+}
+
 type unsure struct {
 	*fake
 	tries atomic.Int32

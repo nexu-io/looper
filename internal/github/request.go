@@ -376,14 +376,7 @@ func (p *call) knownLabels(ctx context.Context) error {
 
 // mergeLabel gives everything that has a label another one instead.
 func (p *call) mergeLabel(ctx context.Context) (string, error) {
-	if err := p.knownLabels(ctx); err != nil {
-		return "", err
-	}
-	from := p.vars["label"]
-	into, _ := p.body["into"].(string)
-	if into == "" || strings.EqualFold(from, into) {
-		return "", fmt.Errorf("%w: into must name another label", ErrRefused)
-	}
+	into := p.vars["into"]
 	for range 2 { // moving many takes a while; look again for what got the label meanwhile
 		on, err := p.numbers(ctx, p.expand("issues?state=all&labels={label}"))
 		if err != nil {
@@ -402,7 +395,11 @@ func (p *call) mergeLabel(ctx context.Context) (string, error) {
 type thread struct {
 	ID         string
 	IsResolved bool
-	Comments   struct{ Nodes []struct{ DatabaseID int64 } }
+	Comments   struct {
+		Nodes []struct {
+			FullDatabaseID int64 `json:",string"`
+		}
+	}
 }
 
 // threads lists the discussions on a pull request's code by the id of their first comment.
@@ -428,7 +425,7 @@ func (c *Client) threads(ctx context.Context, owner, repo string, number int) (m
 		found := got.Repository.PullRequest.ReviewThreads
 		for _, t := range found.Nodes {
 			if len(t.Comments.Nodes) > 0 {
-				out[t.Comments.Nodes[0].DatabaseID] = t
+				out[t.Comments.Nodes[0].FullDatabaseID] = t
 			}
 		}
 		if !found.PageInfo.HasNextPage {
