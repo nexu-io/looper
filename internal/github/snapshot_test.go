@@ -38,7 +38,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		_, _ = io.WriteString(w, body)
 	}))
 	defer srv.Close()
-	c, err := NewClient(context.Background(), ClientConfig{BaseURL: srv.URL, DisableGHCLI: true})
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
 	}

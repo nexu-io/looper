@@ -1,0 +1,272 @@
+package github
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	gh "github.com/google/go-github/v68/github"
+)
+
+func generateTestRSAKeyPEM(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+}
+
+// Every read asks GitHub, although its answers claim to be fresh for a minute, and an answer that
+// did not change comes from the cache. A diff and its pull request share a URL but not a cache.
+func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
+	t.Parallel()
+	var full, unchanged atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := map[string]string{
+			"/repos/o/r/pulls/7":                `{"number":7,"title":"T","state":"open","head":{"sha":"abc"}}`,
+			"/repos/o/r/commits/abc/check-runs": `{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure"}]}`,
+			"/repos/o/r/pulls/7/comments":       `[{"id":1,"body":"old","original_position":3},{"id":2,"body":"now","position":4,"original_position":3,"original_line":9},{"id":3,"body":"on the file"}]`,
+		}[r.URL.Path]
+		if strings.Contains(r.Header.Get("Accept"), "diff") {
+			body = "diff"
+		}
+		if strings.HasSuffix(r.URL.Path, "/files") {
+			body = `[{"filename":"a.go"}]`
+			if r.URL.Query().Get("page") == "1" {
+				w.Header().Set("Link", `<http://x/?page=2>; rel="next"`)
+				body = `[{"filename":"b.go"}]`
+			}
+		}
+		tag := fmt.Sprintf("%q", fmt.Sprint(len(body)))
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("ETag", tag)
+		if r.Header.Get("If-None-Match") == tag {
+			unchanged.Add(1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		full.Add(1)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		p, err := c.observe(t.Context(), "o", "r", 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Title != "T" || fmt.Sprint(p.Files) != "[b.go a.go]" || len(p.Checks) != 1 || p.Checks[0].Conclusion != "failure" {
+			t.Fatalf("%+v", p)
+		}
+		if len(p.Comments) != 2 || p.Comments[0].ID != 2 || p.Comments[0].Line != 9 || p.Comments[1].ID != 3 {
+			t.Fatalf("comments on code that is gone do not count: %+v", p.Comments)
+		}
+		if diff, err := c.FetchPRDiff(t.Context(), "o", "r", 7); err != nil || diff != "diff" {
+			t.Fatal(diff, err)
+		}
+	}
+	if full.Load() != 6 || unchanged.Load() != 6 {
+		t.Fatalf("%d full answers, %d unchanged", full.Load(), unchanged.Load())
+	}
+}
+
+func TestSignsInAsTheAppAndChangesNothingUnasked(t *testing.T) {
+	t.Parallel()
+	var found, minted, changes atomic.Int32
+	missing := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		asApp := strings.HasPrefix(auth, "Bearer ") && strings.Count(auth, ".") == 2
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/installation") && asApp && !missing:
+			found.Add(1)
+			_, _ = w.Write([]byte(`{"id":5}`))
+		case r.URL.Path == "/app/installations/5/access_tokens" && asApp:
+			minted.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":"of-the-repo","expires_at":%q}`, time.Now().Add(time.Hour).Format(time.RFC3339))
+		case r.URL.Path == "/app/hook/deliveries" && asApp:
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/repos/o/r" && auth == "token of-the-repo":
+			_, _ = w.Write([]byte(`{"id":7}`))
+		default:
+			if r.Method != http.MethodGet {
+				changes.Add(1)
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	open := func() *Client {
+		c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := open()
+	for range 2 {
+		if id, err := c.RepositoryID(t.Context(), "O", "r"); id == 7 {
+			t.Fatal("the server knows only o/r", err)
+		}
+		if id, err := c.RepositoryID(t.Context(), "o", "r"); err != nil || id != 7 {
+			t.Fatal(id, err)
+		}
+	}
+	if _, err := c.ListDeliveriesSince(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if found.Load() != 1 || minted.Load() != 1 {
+		t.Errorf("signed in %d times with %d tokens", found.Load(), minted.Load())
+	}
+	for name, client := range map[string]*gh.Client{"reads": c.gh, "diffs": c.diffGH, "acts": c.writeGH} {
+		for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+			req, _ := client.NewRequest(method, "repos/o/r/issues/7/comments", map[string]string{"body": "no"})
+			if _, err := client.Do(t.Context(), req, nil); !errors.Is(err, ErrWriteBlocked) {
+				t.Errorf("%s: %s got %v", name, method, err)
+			}
+		}
+	}
+	if changes.Load() != 0 {
+		t.Errorf("%d changes were sent", changes.Load())
+	}
+	missing = true
+	_, err := open().RepositoryID(t.Context(), "o", "r")
+	if err == nil || Final(err) || !strings.Contains(err.Error(), "https://github.com/apps/bot/installations/new") {
+		t.Errorf("without an installation: %v", err)
+	}
+}
+
+func TestAppCredentialsStayPrivate(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "secrets", "app.json")
+	if err := SaveApp(path, &gh.AppConfig{ID: gh.Ptr(int64(1)), Slug: gh.Ptr("bot")}); err == nil {
+		t.Error("saved an App without a key")
+	}
+	if err := SaveApp(path, &gh.AppConfig{ID: gh.Ptr(int64(1)), Slug: gh.Ptr("bot"), PEM: gh.Ptr("KEY"), WebhookSecret: gh.Ptr("HOOK")}); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]os.FileMode{path: 0o600, filepath.Dir(path): 0o700} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: %v %v", p, info.Mode(), err)
+		}
+	}
+	if left, _ := os.ReadDir(filepath.Dir(path)); len(left) != 1 {
+		t.Errorf("left behind: %v", left)
+	}
+	a, err := LoadApp(path)
+	if err != nil || a.ID != 1 || a.Slug != "bot" || a.PEM != "KEY" {
+		t.Fatal(err)
+	}
+	if said := fmt.Sprintf("%v %+v %s", a, *a, a); strings.Contains(said, "KEY") {
+		t.Error(said)
+	}
+	for _, broken := range []string{`{"id":1,"slug":"bot"}`, `{"pem":"KEY"}`, `KEY`} {
+		if err := os.WriteFile(path, []byte(broken), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadApp(path); err == nil || strings.Contains(err.Error(), "KEY") {
+			t.Errorf("%s: %v", broken, err)
+		}
+	}
+	if _, err := LoadApp(path + "x"); err == nil {
+		t.Error("a missing file must be an error")
+	}
+}
+
+func TestCheckout(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	origin, work := filepath.Join(tmp, "origin.git"), filepath.Join(tmp, "work")
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=T", "-c", "user.email=t@example.com"}, args...)...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commit := func(text string) string {
+		if err := os.WriteFile(filepath.Join(work, "a.go"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(work, "add", ".")
+		run(work, "commit", "-m", text)
+		run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
+		return run(work, "rev-parse", "HEAD")
+	}
+	run(tmp, "init", "--bare", origin)
+	run(tmp, "clone", origin, work)
+	if err := os.Symlink("/etc/hosts", filepath.Join(work, "link")); err != nil {
+		t.Fatal(err)
+	}
+	first := commit("one")
+	c := &Checkouts{Dir: filepath.Join(tmp, "own"), Remote: origin}
+	see := func(sha, want string) {
+		t.Helper()
+		dir, remove, err := c.Checkout(t.Context(), "o/r", 7, sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "a.go")); string(got) != want {
+			t.Errorf("%q instead of %q", got, want)
+		}
+		if info, err := os.Lstat(filepath.Join(dir, "link")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			t.Errorf("the link came out as a link: %v", err)
+		}
+		remove()
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("still there: %v", err)
+		}
+	}
+	see(first, "one")
+	second := commit("two")
+	see(second, "two")
+	see(first, "one") // the commit asked for, not the latest
+	bare := filepath.Join(c.Dir, "mirrors", "o", "r.git")
+	if to := run(tmp, "--git-dir", bare, "remote", "get-url", "--push", "origin"); to != "no_push" {
+		t.Errorf("would push to %s", to)
+	}
+	if list := run(tmp, "--git-dir", bare, "worktree", "list"); strings.Contains(list, "\n") {
+		t.Errorf("git still knows of folders that are gone:\n%s", list)
+	}
+	for slug, sha := range map[string]string{"o/r": strings.Repeat("0", 40), "../r": first, "o/..": first, "o/r/x": first} {
+		if _, _, err := c.Checkout(t.Context(), slug, 7, sha); err == nil {
+			t.Errorf("%s at %s must fail", slug, sha)
+		}
+	}
+}
+
+func TestGitGivesUpOnASilentServer(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := git(ctx, "ls-remote", srv.URL+"/x.git"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("git helpers kept running for %s after the deadline", d)
+	}
+}

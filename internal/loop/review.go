@@ -16,20 +16,16 @@ import (
 
 // PRObserver reads a pull request (implemented by *github.Client).
 type PRObserver interface {
-	FetchPRMetadata(ctx context.Context, owner, repo string, prNum int) (*ghclient.PRMetadata, error)
-	FetchPRDiff(ctx context.Context, owner, repo string, prNum int) (string, error)
-}
-
-// WorktreePreparer checks out a pull request read-only (implemented by *github.MirrorManager).
-type WorktreePreparer interface {
-	PreparePRWorktree(ctx context.Context, owner, repo string, prNum int, expectedSHA string) (*ghclient.MaterializedWorktree, error)
+	FetchPR(ctx context.Context, owner, repo string, number int) (*ghclient.PR, error)
+	FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error)
 }
 
 // Reviewer gives an independent judgment of one commit. It gets the material and its own last
 // review, not what the matter's model thinks.
 type Reviewer struct {
-	Observer   PRObserver
-	Worktrees  WorktreePreparer // nil skips the checkout
+	Observer PRObserver
+	// Checkout puts one commit of a pull request into a folder. nil skips it.
+	Checkout   func(ctx context.Context, slug string, number int, sha string) (dir string, remove func(), err error)
 	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
 	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
@@ -351,34 +347,27 @@ func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req
 	if req.Diff, err = r.Observer.FetchPRDiff(ctx, owner, repo, m.Number); err != nil {
 		return "", cleanup, err
 	}
-	meta, err := r.Observer.FetchPRMetadata(ctx, owner, repo, m.Number)
+	pr, err := r.Observer.FetchPR(ctx, owner, repo, m.Number)
 	if err != nil {
 		return "", cleanup, err
 	}
-	if meta.State != "open" {
+	if pr.State != "open" {
 		return "the pull request ended before the review started", cleanup, nil
 	}
-	if meta.HeadRefOID != head {
-		return fmt.Sprintf("the head moved from %s to %s before the review started", head, meta.HeadRefOID), cleanup, nil
+	if pr.HeadSHA != head {
+		return fmt.Sprintf("the head moved from %s to %s before the review started", head, pr.HeadSHA), cleanup, nil
 	}
-	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, meta.Number, meta.Title, meta.Body, meta.Author
-	req.HeadSHA, req.BaseRef = head, meta.BaseRefName
-	for _, f := range meta.Files {
-		req.ChangedFiles = append(req.ChangedFiles, f.Filename)
-	}
-	if r.Worktrees == nil {
+	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, pr.Number, pr.Title, pr.Body, pr.Author
+	req.HeadSHA, req.BaseRef, req.ChangedFiles = head, pr.Base, pr.AllFiles
+	if r.Checkout == nil {
 		return "", cleanup, nil
 	}
-	wt, err := r.Worktrees.PreparePRWorktree(ctx, owner, repo, m.Number, head)
+	dir, remove, err := r.Checkout(ctx, m.Repo, m.Number, head)
 	if err != nil {
 		return "", cleanup, err
 	}
-	cleanup = func() { _ = wt.Cleanup() }
-	if wt.HeadSHA != head {
-		return "", cleanup, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, head)
-	}
-	req.WorktreePath = wt.WorktreePath
-	return "", cleanup, nil
+	req.WorktreePath = dir
+	return "", remove, nil
 }
 
 // run turns a panic into an error, like judge.

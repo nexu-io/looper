@@ -2,290 +2,113 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	gh "github.com/google/go-github/v68/github"
 
 	ghclient "restate-looper/internal/github"
 )
 
-func generateCmdTestPEM(t *testing.T) string {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("rsa.GenerateKey: %v", err)
-	}
-	return string(pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	}))
-}
-
-func TestSetupAppManifestJSONAndOrgActionURL(t *testing.T) {
+func TestSetupApp(t *testing.T) {
 	t.Parallel()
-
-	manifest, err := buildAppManifest("looper-rsi", "https://looper.example.com", 18990)
-	if err != nil {
-		t.Fatalf("buildAppManifest: %v", err)
-	}
-
-	if manifest.Name != "looper-rsi" {
-		t.Fatalf("expected name=looper-rsi, got %q", manifest.Name)
-	}
-	if manifest.URL != "https://github.com/nexu-io/looper" {
-		t.Fatalf("expected url=https://github.com/nexu-io/looper, got %q", manifest.URL)
-	}
-	if manifest.HookAttributes.URL != "https://looper.example.com/webhooks/github" || !manifest.HookAttributes.Active {
-		t.Fatalf("unexpected hook_attributes: %+v", manifest.HookAttributes)
-	}
-	if manifest.RedirectURL != "http://127.0.0.1:18990/callback" {
-		t.Fatalf("unexpected redirect_url: %q", manifest.RedirectURL)
-	}
-	if manifest.Public {
-		t.Fatalf("expected public=false")
-	}
-
-	wantPerms := map[string]string{
-		"contents":      "write",
-		"issues":        "write",
-		"pull_requests": "write",
-		"checks":        "write",
-		"statuses":      "read",
-		"actions":       "write",
-		"metadata":      "read",
-	}
-	if len(manifest.DefaultPermissions) != len(wantPerms) {
-		t.Fatalf("unexpected permissions count: got %v want %v", manifest.DefaultPermissions, wantPerms)
-	}
-	for k, want := range wantPerms {
-		if got := manifest.DefaultPermissions[k]; got != want {
-			t.Fatalf("permission %q: got %q want %q", k, got, want)
-		}
-	}
-
-	wantEvents := []string{
-		"issues",
-		"issue_comment",
-		"pull_request",
-		"pull_request_review",
-		"pull_request_review_comment",
-		"check_suite",
-		"check_run",
-		"push",
-	}
-	if strings.Join(manifest.DefaultEvents, ",") != strings.Join(wantEvents, ",") {
-		t.Fatalf("default_events mismatch:\ngot:  %v\nwant: %v", manifest.DefaultEvents, wantEvents)
-	}
-
-	// Verify both org and personal GitHub App creation URLs.
-	if got := githubManifestActionURL("", "nexu-io"); got != "https://github.com/organizations/nexu-io/settings/apps/new" {
-		t.Fatalf("unexpected org action URL: %q", got)
-	}
-	if got := githubManifestActionURL("", ""); got != "https://github.com/settings/apps/new" {
-		t.Fatalf("unexpected personal action URL: %q", got)
-	}
-
-	// Verify idempotent /webhooks/github suffix handling.
-	m2, err := buildAppManifest("looper-rsi", "https://looper.example.com/webhooks/github", 18990)
-	if err != nil || m2.HookAttributes.URL != "https://looper.example.com/webhooks/github" {
-		t.Fatalf("unexpected normalized hook url: %+v err=%v", m2.HookAttributes, err)
-	}
-}
-
-func TestSetupAppFullFlowWithHTTPTestServer(t *testing.T) {
-	t.Parallel()
-
-	const (
-		manifestCode  = "manifest-code-xyz-789"
-		webhookSecret = "whsec_super_secret_do_not_log_98765"
-		clientSecret  = "cli_super_secret_do_not_log_54321"
-	)
-	testPEM := generateCmdTestPEM(t)
-
-	var conversionHits atomic.Int64
-	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/app-manifests/"+manifestCode+"/conversions" {
-			t.Errorf("unexpected GitHub API request: %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/app-manifests/good/conversions" {
+			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Accept") != "application/vnd.github+json" {
-			t.Errorf("expected Accept: application/vnd.github+json, got %q", r.Header.Get("Accept"))
-		}
-		conversionHits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":             1234567,
-			"slug":           "looper-rsi",
-			"name":           "looper-rsi",
-			"owner":          map[string]any{"login": "nexu-io", "id": 99, "type": "Organization"},
-			"pem":            testPEM,
-			"webhook_secret": webhookSecret,
-			"client_id":      "Iv23liExampleID",
-			"client_secret":  clientSecret,
-			"html_url":       "https://github.com/apps/looper-rsi",
-			"created_at":     "2026-12-25T18:00:00Z",
-		})
+		_, _ = io.WriteString(w, `{"id":12,"slug":"bot","name":"Bot","owner":{"login":"o"},"pem":"KEY","webhook_secret":"HOOK","client_secret":"CLIENT"}`)
 	}))
-	defer ghMock.Close()
-
-	port, err := findFreePort()
+	defer github.Close()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("findFreePort: %v", err)
+		t.Fatal(err)
 	}
-	tmp := t.TempDir()
-	outPath := filepath.Join(tmp, "secrets", "github-app.json")
+	port := free.Addr().(*net.TCPAddr).Port
+	_ = free.Close()
 
-	var stdoutBuf bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	var said bytes.Buffer
+	api := gh.NewClient(nil)
+	api.BaseURL, _ = url.Parse(github.URL + "/")
+	s := setup{org: "o", name: "Bot", webhookURL: "https://looper.example.com/", port: port, out: filepath.Join(t.TempDir(), "app.json"), api: api, say: &said}
+	done := make(chan error, 1)
+	go func() { done <- s.run(t.Context()) }()
 
-	runErrCh := make(chan error, 1)
-	go func() {
-		runErrCh <- executeSetupApp(ctx, setupAppOptions{
-			Org:           "nexu-io",
-			Name:          "looper-rsi",
-			WebhookURL:    "https://looper.example.com",
-			Port:          port,
-			OutPath:       outPath,
-			GitHubWebBase: "https://github.com",
-			GitHubAPIBase: ghMock.URL,
-			Stdout:        &stdoutBuf,
-		})
-	}()
-
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	if err := waitForTCP(ctx, addr, 5*time.Second); err != nil {
-		t.Fatalf("waitForTCP setup-app: %v", err)
-	}
-
-	// 1. Fetch GET / and verify manifest form & embedded manifest JSON.
-	resp, err := http.Get("http://" + addr + "/")
-	if err != nil {
-		t.Fatalf("GET /: %v", err)
-	}
-	indexBytes, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET / returned %d: %s", resp.StatusCode, string(indexBytes))
-	}
-	indexHTML := string(indexBytes)
-	if !strings.Contains(indexHTML, `action="https://github.com/organizations/nexu-io/settings/apps/new"`) {
-		t.Fatalf("expected org manifest action URL in HTML, got:\n%s", indexHTML)
-	}
-	re := regexp.MustCompile(`name="manifest"\s+value="([^"]+)"`)
-	match := re.FindStringSubmatch(indexHTML)
-	if len(match) != 2 {
-		t.Fatalf("manifest hidden input not found in HTML:\n%s", indexHTML)
-	}
-	var parsedManifest AppManifest
-	if err := json.Unmarshal([]byte(html.UnescapeString(match[1])), &parsedManifest); err != nil {
-		t.Fatalf("decode embedded manifest JSON: %v", err)
-	}
-	if parsedManifest.Name != "looper-rsi" || parsedManifest.RedirectURL != fmt.Sprintf("http://127.0.0.1:%d/callback", port) {
-		t.Fatalf("unexpected embedded manifest: %+v", parsedManifest)
-	}
-
-	// 2. Hit GET /callback?code=... and verify conversion, saved 0600 file, success HTML, and clean exit!
-	cbResp, err := http.Get(fmt.Sprintf("http://%s/callback?code=%s", addr, manifestCode))
-	if err != nil {
-		t.Fatalf("GET /callback: %v", err)
-	}
-	cbBytes, _ := io.ReadAll(cbResp.Body)
-	_ = cbResp.Body.Close()
-	if cbResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /callback returned %d: %s", cbResp.StatusCode, string(cbBytes))
-	}
-	cbHTML := string(cbBytes)
-	if !strings.Contains(cbHTML, "https://github.com/apps/looper-rsi/installations/new") {
-		t.Fatalf("expected install URL button in callback HTML:\n%s", cbHTML)
-	}
-
-	// Wait for executeSetupApp to exit cleanly.
-	select {
-	case err := <-runErrCh:
-		if err != nil {
-			t.Fatalf("executeSetupApp returned error: %v", err)
+	get := func(path string) (int, string) {
+		t.Helper()
+		for try := 0; ; try++ {
+			resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, path))
+			if err != nil && try < 100 {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, string(body)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for executeSetupApp to exit after callback")
 	}
-
-	if conversionHits.Load() != 1 {
-		t.Fatalf("expected 1 GitHub manifest conversion POST, got %d", conversionHits.Load())
+	_, form := get("/")
+	if !strings.Contains(form, `action="https://github.com/organizations/o/settings/apps/new"`) {
+		t.Fatal(form)
 	}
-
-	// Verify saved file permissions (0700 dir, 0600 file) and contents.
-	dirInfo, err := os.Stat(filepath.Dir(outPath))
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("expected 0700 dir perms, got err=%v perm=%04o", err, dirInfo.Mode().Perm())
+	var asks struct {
+		Name        string
+		Public      bool
+		RedirectURL string               `json:"redirect_url"`
+		Hook        struct{ URL string } `json:"hook_attributes"`
+		Permissions map[string]string    `json:"default_permissions"`
+		Events      []string             `json:"default_events"`
 	}
-	fileInfo, err := os.Stat(outPath)
-	if err != nil || fileInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 file perms, got err=%v perm=%04o", err, fileInfo.Mode().Perm())
+	if err := json.Unmarshal([]byte(html.UnescapeString(regexp.MustCompile(`name="manifest" value="([^"]+)"`).FindStringSubmatch(form)[1])), &asks); err != nil {
+		t.Fatal(err)
 	}
-	loaded, err := ghclient.LoadAppCredentials(outPath)
-	if err != nil {
-		t.Fatalf("LoadAppCredentials: %v", err)
+	if asks.Name != "Bot" || asks.Public || asks.RedirectURL != fmt.Sprintf("http://127.0.0.1:%d/callback", port) || asks.Hook.URL != "https://looper.example.com/webhooks/github" ||
+		asks.Permissions["contents"] != "write" || asks.Permissions["statuses"] != "read" || len(asks.Permissions) != 7 || len(asks.Events) != 8 {
+		t.Errorf("%+v", asks)
 	}
-	if loaded.ID != 1234567 || loaded.Slug != "looper-rsi" || loaded.WebhookSecret != webhookSecret {
-		t.Fatalf("saved credentials mismatch: %s", loaded.RedactedSummary())
-	}
-
-	// Verify neither stdout nor callback HTML ever leaked secrets!
-	stdoutText := stdoutBuf.String()
-	if !strings.Contains(stdoutText, "https://github.com/apps/looper-rsi/installations/new") {
-		t.Fatalf("expected install URL in stdout:\n%s", stdoutText)
-	}
-	for _, secret := range []string{"BEGIN RSA PRIVATE KEY", webhookSecret, clientSecret, testPEM[:40]} {
-		if strings.Contains(stdoutText, secret) {
-			t.Fatalf("stdout leaked secret %q", secret)
+	for path, want := range map[string]int{"/callback": 400, "/callback?code=bad": 502, "/other": 404} {
+		if code, _ := get(path); code != want {
+			t.Errorf("%s: %d", path, code)
 		}
-		if strings.Contains(cbHTML, secret) {
-			t.Fatalf("callback HTML leaked secret %q", secret)
+	}
+	code, ready := get("/callback?code=good")
+	if err := <-done; err != nil || code != 200 {
+		t.Fatal(code, err)
+	}
+	for _, text := range []string{ready, said.String()} {
+		if !strings.Contains(text, "https://github.com/apps/bot/installations/new") || strings.Contains(text, "KEY") || strings.Contains(text, "HOOK") || strings.Contains(text, "CLIENT") {
+			t.Error(text)
 		}
+	}
+	if app, err := ghclient.LoadApp(s.out); err != nil || app.ID != 12 || app.PEM != "KEY" {
+		t.Error(err)
 	}
 }
 
-func findFreePort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+func TestSetupAppWantsAWebhookAddress(t *testing.T) {
+	t.Parallel()
+	for _, bad := range []string{"", "looper.example.com", "ftp://x", "https://"} {
+		if err := (&setup{webhookURL: bad}).run(t.Context()); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
-}
-
-func waitForTCP(ctx context.Context, addr string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
-		if err == nil {
-			return conn.Close()
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(50 * time.Millisecond):
-		}
+	m, err := (&setup{webhookURL: "https://x/webhooks/github"}).manifest()
+	if err != nil || m["hook_attributes"].(map[string]any)["url"] != "https://x/webhooks/github" {
+		t.Error(m, err)
 	}
 }

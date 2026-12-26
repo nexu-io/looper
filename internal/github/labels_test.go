@@ -141,7 +141,7 @@ func newLabelHub(t *testing.T) (*labelHub, *Client) {
 	}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, ReservedLabels: []string{"looper:"}, DisableGHCLI: true})
+	c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, ReservedLabels: []string{"looper:"}})
 	if err != nil {
 		t.Fatal(err)
 	}

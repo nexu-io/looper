@@ -1,10 +1,12 @@
 package github
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"slices"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
@@ -37,6 +39,51 @@ type PRState struct {
 	Labels         []string          `json:"labels,omitempty"`
 	Milestone      string            `json:"milestone,omitempty"`
 	Comments       []CommentSummary  `json:"commentsOnCode"`
+}
+
+// PR is what is read about every pull request at least.
+type PR struct {
+	PRState  // Checks and Comments only after observe
+	Body     string
+	State    string // open, closed or merged
+	HeadRepo string // full name; empty if it was deleted
+	AllFiles []string
+}
+
+// CheckRunSummary is one check on the current commit.
+type CheckRunSummary struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion,omitempty"`
+	HTMLURL    string `json:"htmlUrl,omitempty"`
+	DetailsURL string `json:"detailsUrl,omitempty"`
+}
+
+// CommentSummary is a comment on the code.
+type CommentSummary struct {
+	ID        int64     `json:"id"`
+	Author    string    `json:"author"`
+	Path      string    `json:"path,omitempty"`
+	Line      int       `json:"line,omitempty"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"createdAt"`
+	ReplyTo   int64     `json:"replyTo,omitempty"`
+	Resolved  bool      `json:"resolved,omitempty"`
+}
+
+// IssueSummary is an issue or pull request in a list.
+type IssueSummary struct {
+	Number        int       `json:"number"`
+	Title         string    `json:"title"`
+	State         string    `json:"state"`
+	HTMLURL       string    `json:"htmlUrl"`
+	Author        string    `json:"author"`
+	Labels        []string  `json:"labels,omitempty"`
+	Milestone     string    `json:"milestone,omitempty"`
+	IsPullRequest bool      `json:"isPullRequest"`
+	Comments      int       `json:"comments"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 // IssueView is an issue now.
@@ -89,6 +136,7 @@ const (
 	snapshotPRs     = 20
 	snapshotBody    = 1200
 	snapshotFiles   = 40
+	allFiles        = 300
 	snapshotComment = 10
 )
 
@@ -110,9 +158,11 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		Description: r.GetDescription(), DefaultBranch: r.GetDefaultBranch(), TakenAt: time.Now().UTC(),
 		OpenPRs: []PRState{}, OpenIssues: []IssueSummary{},
 	}
-	items, err := c.ListOpenIssues(ctx, owner, repo, snapshotItems)
+	items, _, err := c.gh.Issues.ListByRepo(ctx, owner, repo, &gh.IssueListByRepoOptions{
+		State: "open", Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotItems},
+	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list open issues: %w", err)
 	}
 	s.Truncated = len(items) == snapshotItems
 	if s.Labels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
@@ -127,20 +177,19 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		}
 	}
 	for _, it := range items {
-		if !it.IsPullRequest {
-			it.Body = ""
-			s.OpenIssues = append(s.OpenIssues, it)
+		if !it.IsPullRequest() {
+			s.OpenIssues = append(s.OpenIssues, issueSummary(it))
 			continue
 		}
 		if len(s.OpenPRs) == snapshotPRs {
 			s.Truncated = true
 			continue
 		}
-		m, err := c.FetchPRMetadata(ctx, owner, repo, it.Number)
+		m, err := c.observe(ctx, owner, repo, it.GetNumber())
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("snapshot PR #%d", it.Number), err)
+			return nil, err
 		}
-		s.OpenPRs = append(s.OpenPRs, prState(m))
+		s.OpenPRs = append(s.OpenPRs, m.PRState)
 	}
 	return s, nil
 }
@@ -164,32 +213,107 @@ func (c *Client) Goals(ctx context.Context, owner, repo string) (string, error) 
 	return text, nil
 }
 
-func prState(m *PRMetadata) PRState {
-	p := PRState{
-		Number: m.Number, Title: m.Title, Author: m.Author, Draft: m.IsDraft,
-		Base: m.BaseRefName, HeadBranch: m.HeadRefName, HeadSHA: m.HeadRefOID, MergeableState: m.MergeableState,
-		Checks: m.CheckRuns, Labels: m.Labels, Milestone: m.Milestone,
+func issueSummary(it *gh.Issue) IssueSummary {
+	return IssueSummary{
+		Number: it.GetNumber(), Title: it.GetTitle(), State: it.GetState(), HTMLURL: it.GetHTMLURL(), Author: it.GetUser().GetLogin(),
+		Labels: names(it.Labels), Milestone: it.GetMilestone().GetTitle(), IsPullRequest: it.IsPullRequest(), Comments: it.GetComments(),
+		CreatedAt: it.GetCreatedAt().Time, UpdatedAt: it.GetUpdatedAt().Time,
 	}
-	for _, f := range m.Files[:min(len(m.Files), snapshotFiles)] {
-		p.Files = append(p.Files, f.Filename)
+}
+
+func names(labels []*gh.Label) (out []string) {
+	for _, l := range labels {
+		out = append(out, l.GetName())
 	}
-	for _, cm := range m.UnresolvedComments[max(0, len(m.UnresolvedComments)-snapshotComment):] {
-		cm.Body = clip(cm.Body, snapshotBody)
-		p.Comments = append(p.Comments, cm)
+	return out
+}
+
+// FetchPR reads a pull request and which files it changes.
+func (c *Client) FetchPR(ctx context.Context, owner, repo string, number int) (*PR, error) {
+	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
+	if err != nil {
+		return nil, fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	return p
+	p := &PR{Body: pr.GetBody(), State: pr.GetState(), HeadRepo: pr.GetHead().GetRepo().GetFullName()}
+	if pr.GetMerged() {
+		p.State = "merged"
+	}
+	if p.AllFiles, err = c.files(ctx, owner, repo, number); err != nil {
+		return nil, err
+	}
+	p.PRState = PRState{
+		Number: pr.GetNumber(), Title: pr.GetTitle(), Author: pr.GetUser().GetLogin(), Draft: pr.GetDraft(),
+		Base: pr.GetBase().GetRef(), HeadBranch: pr.GetHead().GetRef(), HeadSHA: pr.GetHead().GetSHA(), MergeableState: pr.GetMergeableState(),
+		Files: p.AllFiles[:min(len(p.AllFiles), snapshotFiles)], Labels: names(pr.Labels), Milestone: pr.GetMilestone().GetTitle(),
+	}
+	return p, nil
+}
+
+// FetchPRDiff reads what a pull request changes.
+func (c *Client) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
+	diff, _, err := c.diffGH.PullRequests.GetRaw(ctx, owner, repo, number, gh.RawOptions{Type: gh.Diff})
+	if err != nil {
+		return "", fmt.Errorf("get the diff of #%d: %w", number, err)
+	}
+	return diff, nil
+}
+
+func (c *Client) files(ctx context.Context, owner, repo string, number int) (out []string, err error) {
+	files, err := pages(allFiles, func(at gh.ListOptions) ([]*gh.CommitFile, *gh.Response, error) {
+		return c.gh.PullRequests.ListFiles(ctx, owner, repo, number, &at)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the files of #%d: %w", number, err)
+	}
+	for _, f := range files {
+		out = append(out, f.GetFilename())
+	}
+	return out, nil
+}
+
+// observe also reads the checks and the latest comments on the current code.
+func (c *Client) observe(ctx context.Context, owner, repo string, number int) (*PR, error) {
+	p, err := c.FetchPR(ctx, owner, repo, number)
+	if err != nil {
+		return nil, err
+	}
+	runs, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.CheckRun, *gh.Response, error) {
+		res, resp, err := c.gh.Checks.ListCheckRunsForRef(ctx, owner, repo, p.HeadSHA, &gh.ListCheckRunsOptions{ListOptions: at})
+		if err != nil {
+			return nil, resp, err
+		}
+		return res.CheckRuns, resp, nil
+	})
+	if err != nil && !Final(err) { // an App may lack the permission to see checks
+		return nil, fmt.Errorf("list the checks of #%d: %w", number, err)
+	}
+	for _, r := range runs {
+		p.Checks = append(p.Checks, CheckRunSummary{r.GetName(), r.GetStatus(), r.GetConclusion(), r.GetHTMLURL(), r.GetDetailsURL()})
+	}
+	comments, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.PullRequestComment, *gh.Response, error) {
+		return c.gh.PullRequests.ListComments(ctx, owner, repo, number, &gh.PullRequestListCommentsOptions{ListOptions: at})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the comments on the code of #%d: %w", number, err)
+	}
+	// GitHub gives no position to a comment on code that has changed since.
+	comments = slices.DeleteFunc(comments, func(cm *gh.PullRequestComment) bool { return cm.Position == nil && cm.OriginalPosition != nil })
+	for _, cm := range comments[max(0, len(comments)-snapshotComment):] {
+		p.Comments = append(p.Comments, CommentSummary{
+			ID: cm.GetID(), Author: cm.GetUser().GetLogin(), Path: cm.GetPath(), Line: cmp.Or(cm.GetLine(), cm.GetOriginalLine()),
+			Body: clip(cm.GetBody(), snapshotBody), CreatedAt: cm.GetCreatedAt().Time, ReplyTo: cm.GetInReplyTo(),
+		})
+	}
+	return p, nil
 }
 
 // ViewPR reads one pull request and how the other open ones relate to it.
 func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*PRView, error) {
-	m, err := c.FetchPRMetadata(ctx, owner, repo, number)
+	m, err := c.observe(ctx, owner, repo, number)
 	if err != nil {
 		return nil, err
 	}
-	v := &PRView{PRState: prState(m), State: m.State, Neighbours: []PRNeighbour{}}
-	if m.Merged {
-		v.State = "merged"
-	}
+	v := &PRView{PRState: m.PRState, State: m.State, Neighbours: []PRNeighbour{}}
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
@@ -208,10 +332,6 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 			v.Comments[i].Resolved = threads[cm.ID].IsResolved || threads[cm.ReplyTo].IsResolved
 		}
 	}
-	mine := map[string]bool{}
-	for _, f := range m.Files {
-		mine[f.Filename] = true
-	}
 	others, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1}})
 	if err != nil {
 		return nil, fmt.Errorf("list open pull requests: %w", err)
@@ -223,15 +343,15 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		n := PRNeighbour{Number: o.GetNumber(), Title: o.GetTitle(), Base: o.GetBase().GetRef()}
 		// Branch names repeat across forks, so a stack only counts within this repository.
 		here := m.HeadRepo == o.GetBase().GetRepo().GetFullName()
-		n.OnTopOfThis = here && n.Base == m.HeadRefName
-		n.BelowThis = o.GetHead().GetRepo().GetFullName() == o.GetBase().GetRepo().GetFullName() && m.BaseRefName == o.GetHead().GetRef()
-		files, err := c.listPRFiles(ctx, owner, repo, n.Number)
+		n.OnTopOfThis = here && n.Base == m.HeadBranch
+		n.BelowThis = o.GetHead().GetRepo().GetFullName() == o.GetBase().GetRepo().GetFullName() && m.Base == o.GetHead().GetRef()
+		files, err := c.files(ctx, owner, repo, n.Number)
 		if err != nil {
 			return nil, err
 		}
 		for _, f := range files {
-			if mine[f.Filename] && len(n.SharedFiles) < snapshotFiles {
-				n.SharedFiles = append(n.SharedFiles, f.Filename)
+			if slices.Contains(m.AllFiles, f) && len(n.SharedFiles) < snapshotFiles {
+				n.SharedFiles = append(n.SharedFiles, f)
 			}
 		}
 		v.Neighbours = append(v.Neighbours, n)
@@ -246,7 +366,6 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 		return nil, fmt.Errorf("get issue: %w", err)
 	}
 	v := &IssueView{IssueSummary: issueSummary(it)}
-	v.Body = "" // the ledger has it
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}

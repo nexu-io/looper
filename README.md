@@ -26,8 +26,9 @@ One process per work directory. Back up `<work-dir>/ledger`: GitHub's facts can 
 
 ## Safety Boundaries
 
-- **Shadow mode by default (`--shadow=true`)**: every write to GitHub fails, except the requests listed in `internal/github/rules.go`, in repositories named by `--act-in`; approvals and merges only into branches named by `--merge-into`. Bare mirrors cannot push.
-- **Acting (`--act-in owner/repo`)**: off by default, and refused without GitHub App credentials, so Looper never speaks as a person. It grants every request in `internal/github/rules.go`, so read what changed there before you upgrade. Everything Looper changes on GitHub goes one way, the step `github`: the model writes a request itself. It must match a line of `internal/github/rules.go` and concern the issue or pull request being looked after; one line there is one permission. Before it is sent, how things were (for a label or milestone also the numbers of everything that has it) is written to the ledger (`acting` facts), so it can be undone. A request without an answer is not repeated, except taking a merge back: the model looks again and decides. Only the repository matter opens issues and edits the repository's lists of labels and milestones, so there is one place that sees everything. Rerunning CI needs the App permission "Actions: write". At most 1000 public steps a day (UTC) per repository. `--reserved-labels` names prefixes it must leave alone. What Looper itself caused is recorded but wakes nobody, except a new issue, which is looked after like any other, and the end of a merge.
+- **Read-only unless told otherwise**: every write to GitHub fails, except the requests listed in `internal/github/rules.go`, in repositories named by `--act-in`; approvals and merges only into branches named by `--merge-into`. No option turns this off. Local copies of repositories cannot push.
+- **Identity**: Looper only runs as its GitHub App and never uses a person's token. Pull requests are checked out without signing in, so for now only public repositories can be reviewed.
+- **Acting (`--act-in owner/repo`)**: off by default. It grants every request in `internal/github/rules.go`, so read what changed there before you upgrade. Everything Looper changes on GitHub goes one way, the step `github`: the model writes a request itself. It must match a line of `internal/github/rules.go` and concern the issue or pull request being looked after; one line there is one permission. Before it is sent, how things were (for a label or milestone also the numbers of everything that has it) is written to the ledger (`acting` facts), so it can be undone. A request without an answer is not repeated, except taking a merge back: the model looks again and decides. Only the repository matter opens issues and edits the repository's lists of labels and milestones, so there is one place that sees everything. Rerunning CI needs the App permission "Actions: write". At most 1000 public steps a day (UTC) per repository. `--reserved-labels` names prefixes it must leave alone. What Looper itself caused is recorded but wakes nobody, except a new issue, which is looked after like any other, and the end of a merge.
 - **Approvals and merges (`--merge-into owner/repo:branch`)**: off by default. The gate asks for a stored review of exactly this commit and target branch, under the current policy, that approves it without a blocking finding. If the review leaves a question to a person, the model reads whether a maintainer has answered it. Looper never merges directly: it uses the merge queue, or else auto-merge, with the commit pinned. GitHub therefore enforces what the branch requires. Protect such a branch with: CI required, one approval, approvals dismissed on new commits, merge queue, and the check `Looper: into <branch>` from Looper's App (needs "Checks: write" and the event "Push"). Only Looper can set that check, on a commit it approved, so nothing gets into the branch without it. Do not use "restrict who can push" for this: GitHub then refuses every merge from the queue. Without required checks GitHub refuses auto-merge and nothing is merged. CI must run on `merge_group`. GitHub lets an App merge changes to `.github/workflows` only if it has the "Workflows: write" permission, so give it that too. In an emergency an administrator takes the check out of the ruleset and puts it back afterwards.
 - **Cost**: `--calls-per-hour` (2000) bounds the model calls of all repositories together (a review counts twice). In each pull request a commit is reviewed once per review policy, with at most 100 attempts, ten minutes apart. `--at-once` (40) bounds how many judgments and reviews run together. Calls and public steps are recorded before they are made, so a crash cannot make room for more.
 - **Secrets**: `setup-app` saves credentials with `0600` permissions and never prints them. Known key formats are removed before a fact is stored.
@@ -35,27 +36,18 @@ One process per work directory. Back up `<work-dir>/ledger`: GitHub's facts can 
 
 ## Usage
 
-### 1. One-Click GitHub App Onboarding (`setup-app`)
-
-Creates the `looper-rsi` GitHub App via GitHub's official App Manifest flow, converts the callback code via `POST https://api.github.com/app-manifests/<code>/conversions`, writes credentials (`0600`) to `~/.restate-looper/secrets/github-app.json`, and prints the direct installation link:
+### 1. Create the GitHub App (`setup-app`)
 
 ```bash
-go run ./cmd/restate-looper setup-app \
-  --org nexu-io \
-  --name looper-rsi \
-  --webhook-url https://looper.example.com \
-  --port 18990 \
-  --out ~/.restate-looper/secrets/github-app.json
+go run ./cmd/restate-looper setup-app --org nexu-io --name looper-rsi --webhook-url https://looper.example.com
 ```
 
-Pass `--org ""` to register the App under a personal GitHub account instead of an organization.
+It opens a local page that creates the App on GitHub after you confirm there, saves the credentials (`0600`) to `~/.restate-looper/secrets/github-app.json` (or `--out`), and prints the link to install it. `--org ""` creates it under your own account.
 
-Whenever `~/.restate-looper/secrets/github-app.json` exists (or `--app-creds` is passed), `serve` automatically authenticates as the `looper-rsi` GitHub App via `ghinstallation/v2`.
-
-### 2. Run the long-lived service (`serve`)
+### 2. Run the service (`serve`)
 
 ```bash
-go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true
+go run ./cmd/restate-looper serve --repos nexu-io/looper
 ```
 
 **How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 5s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
