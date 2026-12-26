@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestClientETag304AndMetadataParsing(t *testing.T) {
@@ -372,5 +373,24 @@ func TestReadsRevalidateDespiteGitHubMaxAge(t *testing.T) {
 	}
 	if hits.Load() != 2 || notModified.Load() != 1 {
 		t.Fatalf("expected the second read to revalidate with a 304: hits=%d 304=%d", hits.Load(), notModified.Load())
+	}
+}
+
+func TestGitGivesUpOnASilentServer(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	defer srv.Close()
+	m, err := NewMirrorManager(MirrorConfig{BaseDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := m.runGit(ctx, "ls-remote", srv.URL+"/x.git"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("git helpers kept running for %s after the deadline", d)
 	}
 }

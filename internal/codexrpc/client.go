@@ -886,6 +886,9 @@ type CodexReviewExecutor struct {
 
 var _ ReviewExecutor = (*CodexReviewExecutor)(nil)
 
+// reviewTimeout is far above a normal review (about a minute) and only catches a dead session.
+const reviewTimeout = 15 * time.Minute
+
 // ReviewPR runs a read-only review turn on a fresh ephemeral thread hosted by the
 // shared AppServerClient, parses the structured ReviewReport, and unsubscribes the thread.
 func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (*ReviewReport, error) {
@@ -893,6 +896,8 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 		return nil, errors.New("CodexReviewExecutor.Client is nil")
 	}
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
+	defer cancel()
 
 	policiesDir := req.PoliciesDir
 	if policiesDir == "" {

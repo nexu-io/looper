@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 var validSlugRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -176,8 +178,14 @@ func (m *MirrorManager) PreparePRWorktree(ctx context.Context, owner, repo strin
 	refspec := fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", prNum, prNum)
 	fetchArgs := m.safeGitPrefix(remote)
 	fetchArgs = append(fetchArgs, "--git-dir", mp, "fetch", "--no-tags", "origin", refspec)
-	if _, err := m.runGit(ctx, fetchArgs...); err != nil {
-		return nil, fmt.Errorf("fetch PR #%d ref: %w", prNum, err)
+	for try := 1; ; try++ {
+		_, err := m.runGit(ctx, fetchArgs...)
+		if err == nil {
+			break
+		}
+		if try == 3 || ctx.Err() != nil {
+			return nil, fmt.Errorf("fetch PR #%d ref: %w", prNum, err)
+		}
 	}
 
 	targetRef := fmt.Sprintf("refs/looper/pr/%d", prNum)
@@ -261,8 +269,19 @@ func (m *MirrorManager) safeGitPrefix(remote string) []string {
 	return args
 }
 
+// gitTimeout bounds one git command. A dropped connection can otherwise hang it forever.
+const gitTimeout = 10 * time.Minute
+
 func (m *MirrorManager) runGit(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	// Give up on a transfer that has been nearly silent for 20s, long before the hard limit.
+	args = append([]string{"-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=20"}, args...)
 	cmd := exec.CommandContext(ctx, "git", args...)
+	// git runs helpers that hold our pipes open, so stop the whole group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
