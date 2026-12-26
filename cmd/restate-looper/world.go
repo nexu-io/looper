@@ -80,9 +80,8 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
-	var base string
-	s.Open, s.Pull, s.Head, base, err = w.OpenState(ctx, owner, repo, m.Number)
-	s.MayMerge = s.Pull && w.MayMerge(m.Repo, base)
+	s.Open, s.Pull, s.Head, s.Base, err = w.OpenState(ctx, owner, repo, m.Number)
+	s.MayMerge = s.Pull && w.MayMerge(m.Repo, s.Base)
 	return s, final(err)
 }
 

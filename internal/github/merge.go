@@ -25,6 +25,17 @@ id url state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabled
 	mutNoAuto    = `mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}`
 )
 
+const graphQLPath = "/graphql"
+
+type graphQLRepoKey struct{}
+
+// graphQLRepo is the owner/repo a GraphQL request is about. Its URL does not say, and both the
+// App's identity and the write guard depend on it.
+func graphQLRepo(ctx context.Context) string {
+	slug, _ := ctx.Value(graphQLRepoKey{}).(string)
+	return slug
+}
+
 // ErrRefused is an answer from GitHub that asking again will not change.
 var ErrRefused = errors.New("GitHub refused")
 
@@ -46,7 +57,7 @@ func (c *Client) MayMerge(slug, branch string) bool {
 	return c.CanAct(slug) && slices.Contains(c.mergeInto, strings.ToLower(slug)+":"+branch)
 }
 
-func (c *Client) graphQL(ctx context.Context, query string, vars map[string]any, out any) error {
+func (c *Client) graphQL(ctx context.Context, slug, query string, vars map[string]any, out any) error {
 	req, err := c.writeGH.NewRequest(http.MethodPost, "graphql", map[string]any{"query": query, "variables": vars})
 	if err != nil {
 		return err
@@ -55,7 +66,7 @@ func (c *Client) graphQL(ctx context.Context, query string, vars map[string]any,
 		Data   json.RawMessage
 		Errors []struct{ Type, Message string }
 	}
-	if _, err := c.writeGH.Do(ctx, req, &res); err != nil {
+	if _, err := c.writeGH.Do(context.WithValue(ctx, graphQLRepoKey{}, slug), req, &res); err != nil {
 		return err
 	}
 	if len(res.Errors) > 0 {
@@ -82,7 +93,7 @@ func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, 
 	var out struct {
 		Repository struct{ PullRequest *mergePR }
 	}
-	if err := c.graphQL(ctx, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
+	if err := c.graphQL(ctx, owner+"/"+repo, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
 		return nil, err
 	}
 	pr := out.Repository.PullRequest
@@ -149,14 +160,17 @@ func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head
 	vars := map[string]any{"id": pr.ID, "head": head}
 	var notReady error
 	if pr.IsMergeQueueEnabled {
-		if notReady = c.graphQL(ctx, mutEnqueue, vars, nil); notReady == nil {
+		if notReady = c.graphQL(ctx, owner+"/"+repo, mutEnqueue, vars, nil); notReady == nil {
 			return "in the merge queue", nil
 		} else if !errors.Is(notReady, ErrRefused) {
 			return "", notReady
 		}
 	}
-	if err := c.graphQL(ctx, mutAutoMerge, vars, nil); err != nil {
-		return "", errors.Join(err, notReady)
+	if err := c.graphQL(ctx, owner+"/"+repo, mutAutoMerge, vars, nil); err != nil {
+		if notReady != nil {
+			err = fmt.Errorf("%w (the queue said: %v)", err, notReady)
+		}
+		return "", err
 	}
 	return "GitHub merges it once the branch's requirements are met", nil
 }
@@ -172,12 +186,12 @@ func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int
 	}
 	vars := map[string]any{"id": pr.ID}
 	if pr.AutoMergeRequest != nil {
-		if err := c.graphQL(ctx, mutNoAuto, vars, nil); err != nil {
+		if err := c.graphQL(ctx, owner+"/"+repo, mutNoAuto, vars, nil); err != nil {
 			return "", err
 		}
 	}
 	if pr.MergeQueueEntry != nil {
-		if err := c.graphQL(ctx, mutDequeue, vars, nil); err != nil {
+		if err := c.graphQL(ctx, owner+"/"+repo, mutDequeue, vars, nil); err != nil {
 			return "", err
 		}
 	}

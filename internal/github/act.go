@@ -36,12 +36,12 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return t.next.RoundTrip(req)
 	case http.MethodPost:
 		path := req.URL.EscapedPath()
-		if path == "/graphql" && len(t.merge) > 0 && allowedGraphQL(req) {
+		if path == graphQLPath && t.mayMergeIn(graphQLRepo(req.Context())) && allowedGraphQL(req) {
 			return t.next.RoundTrip(req)
 		}
 		if m = addPath.FindStringSubmatch(path); m == nil {
 			m = reviewPath.FindStringSubmatch(path)
-			if m != nil && !slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, strings.ToLower(m[1])+":") }) {
+			if m != nil && !t.mayMergeIn(m[1]) {
 				m = nil
 			}
 		}
@@ -52,6 +52,10 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
 	}
 	return t.next.RoundTrip(req)
+}
+
+func (t *actGuardTransport) mayMergeIn(slug string) bool {
+	return slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, strings.ToLower(slug)+":") })
 }
 
 // CanAct reports whether Looper may comment, label and open issues in owner/repo.

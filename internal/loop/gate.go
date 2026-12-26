@@ -31,7 +31,8 @@ type State struct {
 	Pull bool
 	Head string // the current commit of a pull request
 
-	MayMerge bool // Looper may approve and merge into this pull request's branch
+	Base     string // the branch it goes into
+	MayMerge bool   // Looper may approve and merge into this pull request's branch
 }
 
 // publicActions are visible to everyone on GitHub.
@@ -109,7 +110,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			return notDone("only recorded as a proposal: people merge into this branch"), nil
 		}
 		if step.Action != "cancel_merge" {
-			if missing, err := l.reviewMissing(m, now.Head); err != nil || missing != "" {
+			if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
 				return notDone("%s", missing), err
 			}
 		}

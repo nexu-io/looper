@@ -20,6 +20,7 @@ type mergeServer struct {
 	refuse  map[string]string // mutation -> error type
 	reviews []map[string]any
 	calls   []string
+	badAuth bool
 }
 
 func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,6 +34,7 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
 	case r.URL.Path == "/graphql":
+		s.badAuth = s.badAuth || r.Header.Get("Authorization") != "token t" // the App itself cannot read a pull request
 		var in struct {
 			Query     string
 			Variables map[string]any
@@ -45,7 +47,14 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		name := in.Query[strings.Index(in.Query, "{")+1:]
 		name = name[:strings.Index(name, "(")]
 		head, _ := in.Variables["head"].(string)
+		if in.Variables["id"] != "ID" || head != "" && !strings.Contains(in.Query, "pullRequestId:$id,expectedHeadOid:$head") {
+			name += " is not pinned"
+		}
 		s.calls = append(s.calls, name+" "+head)
+		if s.refuse[name] == "TIMEOUT" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		if kind := s.refuse[name]; kind != "" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{"type": kind, "message": name + " says no"}}})
 			return
@@ -113,12 +122,15 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, err := c.do(cl)
-			if !errors.Is(err, c.err) || (err == nil) != (c.err == nil) || !strings.HasPrefix(out, c.out) && !strings.Contains(out, c.out) || !slices.Equal(s.calls, c.calls) {
+			if !errors.Is(err, c.err) || (err == nil) != (c.err == nil) || !strings.HasPrefix(out, c.out) && !strings.Contains(out, c.out) || !slices.Equal(s.calls, c.calls) || s.badAuth {
 				t.Fatalf("%q %v, calls %q", out, err, s.calls)
 			}
 			// The transport itself refuses everything else.
-			if err := cl.graphQL(ctx, `mutation{deleteRef(input:{refId:"x"}){clientMutationId}}`, nil, nil); !errors.Is(err, ErrWriteBlocked) {
+			if err := cl.graphQL(ctx, "o/r", `mutation{deleteRef(input:{refId:"x"}){clientMutationId}}`, nil, nil); !errors.Is(err, ErrWriteBlocked) {
 				t.Fatalf("another mutation went through: %v", err)
+			}
+			if err := cl.graphQL(ctx, "o/quiet", mutNoAuto, map[string]any{"id": "ID"}, nil); !errors.Is(err, ErrWriteBlocked) {
+				t.Fatalf("another repository went through: %v", err)
 			}
 			for _, path := range []string{"repos/o/quiet/pulls/5/reviews", "repos/o/r/pulls/5/merge", "repos/o/r/pulls/5/reviews/1/events"} {
 				req, _ := cl.writeGH.NewRequest("POST", path, nil)
@@ -127,6 +139,16 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 				}
 			}
 		})
+	}
+	s := &mergeServer{pr: open(nil), refuse: map[string]string{enqueue: "UNPROCESSABLE", auto: "TIMEOUT"}}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	cl, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := merge(cl); err == nil || errors.Is(err, ErrRefused) {
+		t.Fatalf("an outage after the queue refused must be tried again: %v", err)
 	}
 	if _, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, ActIn: []string{"o/r"}, MergeInto: []string{"o/other:main"}, DisableGHCLI: true}); err == nil {
 		t.Fatal("merging was allowed in a repository Looper may not act in")

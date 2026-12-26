@@ -299,7 +299,11 @@ func (t *AppAuthTransport) Credentials() *AppCredentials {
 // RoundTrip authenticates repository requests with the repo's installation token
 // and non-repo App endpoints with the App JWT.
 func (t *AppAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if owner, repo, ok := extractOwnerRepoFromPath(req.URL.Path); ok {
+	owner, repo, ok := extractOwnerRepoFromPath(req.URL.Path)
+	if !ok && req.URL.Path == graphQLPath {
+		owner, repo, ok = strings.Cut(graphQLRepo(req.Context()), "/")
+	}
+	if ok {
 		tr, err := t.transportForRepo(req.Context(), owner, repo)
 		if err != nil {
 			return nil, err
