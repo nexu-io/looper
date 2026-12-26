@@ -49,7 +49,6 @@ type TurnOptions struct {
 	Cwd          string
 	Model        string
 	OutputSchema json.RawMessage
-	ReadRoot     string // commands that only read below this directory are allowed
 	OnDelta      func(delta string)
 }
 
@@ -73,7 +72,6 @@ type rpcResult struct {
 }
 
 type turnSubscription struct {
-	readRoot         string
 	mu               sync.Mutex
 	threadID         string
 	turnID           string
@@ -186,7 +184,7 @@ func normalizeClientOptions(opts ClientOptions) ClientOptions {
 		opts.Binary = DefaultCodexBinary()
 	}
 	if len(opts.Args) == 0 {
-		opts.Args = []string{"-c", checkoutOnlyConfig, "-c", `default_permissions="` + checkoutOnly + `"`, "app-server"}
+		opts.Args = []string{"-c", checkoutOnlyConfig, "-c", `default_permissions="` + checkoutOnly + `"`, "-c", cleanEnvironment, "app-server"}
 	}
 	if opts.ClientName == "" {
 		opts.ClientName = "restate-looper"
@@ -280,12 +278,12 @@ func (c *AppServerClient) ListThreads(ctx context.Context, limit int) (*ThreadLi
 }
 
 // StartThread creates a new isolated thread on the shared app-server process.
-// It always enforces read-only sandbox, untrusted approval policy, user approvals
-// reviewer (routing all escalations to our fail-closed handler), and ephemeral mode.
+// Commands run freely inside the read-only sandbox. Nothing can be approved to run outside it, and
+// the thread is ephemeral.
 func (c *AppServerClient) StartThread(ctx context.Context, params ThreadStartParams) (*ThreadStartResponse, error) {
 	// Hard fail-closed enforcement: read-only review mode can never be escalated.
 	params.Permissions = checkoutOnly
-	params.ApprovalPolicy = ApprovalUntrusted
+	params.ApprovalPolicy = ApprovalNever
 	params.ApprovalsReviewer = ReviewerUser
 	if params.Ephemeral == nil {
 		ephemeral := true
@@ -319,7 +317,6 @@ func (c *AppServerClient) StartTurn(ctx context.Context, threadID, prompt string
 	}
 
 	sub := newTurnSubscription(threadID, opts.OnDelta)
-	sub.readRoot = opts.ReadRoot
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -345,7 +342,7 @@ func (c *AppServerClient) StartTurn(ctx context.Context, threadID, prompt string
 		Input:             []UserInput{NewTextInput(prompt)},
 		Cwd:               opts.Cwd,
 		Model:             opts.Model,
-		ApprovalPolicy:    ApprovalUntrusted,
+		ApprovalPolicy:    ApprovalNever,
 		ApprovalsReviewer: ReviewerUser,
 		Permissions:       checkoutOnly,
 		OutputSchema:      opts.OutputSchema,
@@ -782,14 +779,6 @@ func (c *AppServerClient) handleServerRequest(id json.RawMessage, method string,
 		cmdStr = "write:" + extracted.GrantRoot
 	}
 
-	if method == ServerReqCommandExecutionApproval && (extracted.Kind == "" || extracted.Kind == "command") &&
-		(len(extracted.Network) == 0 || string(extracted.Network) == "null") {
-		if sub := c.getTurnSub(threadID); sub != nil && readsOnlyInside(sub.readRoot, extracted.Cwd, cmdStr, extracted.CommandActions) {
-			_ = c.writeJSON(jsonRPCResponseOut{ID: id, Result: simpleDecisionResponse{Decision: "accept"}})
-			return
-		}
-	}
-
 	attempt := BlockedApprovalAttempt{
 		Timestamp: time.Now().UTC(),
 		Method:    method,
@@ -910,7 +899,7 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 	ephemeral := true
 	threadResp, err := e.Client.StartThread(ctx, ThreadStartParams{
 		Cwd:                   req.WorktreePath,
-		ApprovalPolicy:        ApprovalUntrusted,
+		ApprovalPolicy:        ApprovalNever,
 		ApprovalsReviewer:     ReviewerUser,
 		DeveloperInstructions: sysInstructions,
 		Ephemeral:             &ephemeral,
@@ -931,7 +920,6 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 			Cwd:          req.WorktreePath,
 			Model:        model,
 			OutputSchema: reviewSchema,
-			ReadRoot:     req.WorktreePath,
 		})
 		if err != nil {
 			return nil, err
@@ -975,7 +963,7 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 	report.TurnID = turnRes.TurnID
 	report.BlockedApprovals = turnRes.BlockedApprovals
 	trace := make([]string, 0, len(turnRes.ProtocolTrace)+3)
-	trace = append(trace, fmt.Sprintf("-> %s (permissions=%s approvalPolicy=%s approvalsReviewer=%s)", MethodThreadStart, checkoutOnly, ApprovalUntrusted, ReviewerUser))
+	trace = append(trace, fmt.Sprintf("-> %s (permissions=%s approvalPolicy=%s approvalsReviewer=%s)", MethodThreadStart, checkoutOnly, ApprovalNever, ReviewerUser))
 	trace = append(trace, fmt.Sprintf("<- %s (thread=%s model=%s/%s)", MethodThreadStart, threadID, threadResp.ModelProvider, threadResp.Model))
 	trace = append(trace, turnRes.ProtocolTrace...)
 	trace = append(trace, fmt.Sprintf("-> %s (thread=%s)", MethodThreadUnsubscribe, threadID))

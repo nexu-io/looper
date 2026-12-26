@@ -1,48 +1,73 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	ghclient "restate-looper/internal/github"
-	"restate-looper/internal/restateobj"
-)
-
-type forwardOutcome int
-
-const (
-	forwardAccepted forwardOutcome = iota
-	forwardIgnored                 // from a repo we do not look after, or caused by ourselves
+	"restate-looper/internal/ledger"
 )
 
 // errBadEvent marks events that can never succeed, so callers must not retry them.
 var errBadEvent = errors.New("bad event")
 
-// eventForwarder hands GitHub events to Restate. Webhook push and delivery pull share it,
-// and both use the delivery GUID as the idempotency key, so an event seen twice runs once.
-type eventForwarder struct {
-	ingress string
-	self    string          // our own account; its actions are not news to us
-	repos   map[string]bool // lowercase owner/repo; empty accepts every repo
-	client  *http.Client
+// channel turns what GitHub reports into facts, without judging importance. Event
+// deliveries and the daily catch-up share it; a thing reported twice has one ID and is kept once.
+type channel struct {
+	ledger *ledger.Ledger
+	self   string          // our own account; its actions are recorded but wake nobody
+	repos  map[string]bool // lowercase owner/repo
+	wake   func(ledger.Matter) error
 }
 
-func newEventForwarder(ingress string) *eventForwarder {
-	return &eventForwarder{
-		ingress: strings.TrimRight(ingress, "/"),
-		client:  &http.Client{Timeout: 10 * time.Second},
-	}
+// eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
+type eventItem struct {
+	ID          int64     `json:"id"`
+	Number      int       `json:"number"`
+	Title       string    `json:"title"`
+	Body        string    `json:"body"`
+	State       string    `json:"state"`
+	Link        string    `json:"html_url"`
+	Path        string    `json:"path"`
+	Line        int       `json:"line"`
+	IssueURL    string    `json:"issue_url"`
+	PullURL     string    `json:"pull_request_url"`
+	CommitID    string    `json:"commit_id"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	SubmittedAt time.Time `json:"submitted_at"`
+	ClosedAt    time.Time `json:"closed_at"`
+	MergedAt    time.Time `json:"merged_at"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Head struct {
+		SHA string `json:"sha"`
+	} `json:"head"`
+	// Set on an issue that is really a pull request.
+	PullRequest *struct {
+		MergedAt time.Time `json:"merged_at"`
+	} `json:"pull_request"`
+}
+
+type checkItem struct {
+	Name         string `json:"name"`
+	Status       string `json:"status"`
+	Conclusion   string `json:"conclusion"`
+	HeadSHA      string `json:"head_sha"`
+	Link         string `json:"html_url"`
+	PullRequests []struct {
+		Number int `json:"number"`
+	} `json:"pull_requests"`
 }
 
 type eventPayload struct {
@@ -59,145 +84,247 @@ type eventPayload struct {
 	Review      *eventItem `json:"review"`
 	CheckRun    *checkItem `json:"check_run"`
 	CheckSuite  *checkItem `json:"check_suite"`
+	Label       struct {
+		Name string `json:"name"`
+	} `json:"label"`
+	Ref     string `json:"ref"`
+	Commits []struct {
+		ID      string `json:"id"`
+		Message string `json:"message"`
+	} `json:"commits"`
 }
 
-type eventItem struct {
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	Body   string `json:"body"`
-	State  string `json:"state"`
-	// Set on an issue event when the issue is really a pull request.
-	PullRequest *struct{} `json:"pull_request"`
+func (it *eventItem) opened() ledger.Fact {
+	return ledger.Fact{ID: "opened", Kind: "opened", By: it.User.Login, At: it.CreatedAt, Link: it.Link, Text: strings.TrimSpace(it.Title + "\n\n" + it.Body)}
 }
 
-type checkItem struct {
-	Name         string `json:"name"`
-	Status       string `json:"status"`
-	Conclusion   string `json:"conclusion"`
-	PullRequests []struct {
-		Number int `json:"number"`
-	} `json:"pull_requests"`
+func (it *eventItem) ended() ledger.Fact {
+	f := ledger.Fact{ID: fmt.Sprintf("ended-%d", it.ClosedAt.Unix()), Kind: "closed", At: it.ClosedAt, Link: it.Link, Text: it.Title}
+	if !it.MergedAt.IsZero() || it.PullRequest != nil && !it.PullRequest.MergedAt.IsZero() {
+		f.Kind = "merged"
+	}
+	return f
 }
 
-const signalTextLimit = 3000
+// comment is one version of a comment; an edit is a new fact.
+func (it *eventItem) comment(kind string, edited bool) ledger.Fact {
+	f := ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.ID), Kind: kind, By: it.User.Login, At: it.CreatedAt, Link: it.Link, Commit: it.CommitID, Text: it.Body}
+	if edited {
+		f.ID, f.Kind, f.At = fmt.Sprintf("%s-%d", f.ID, it.UpdatedAt.Unix()), kind+"-edited", it.UpdatedAt
+	}
+	if it.Path != "" {
+		f.Text = fmt.Sprintf("%s:%d\n%s", it.Path, it.Line, it.Body)
+	}
+	return f
+}
 
-// toSignal keeps what a reader needs to understand the event. It does not judge importance.
-func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signal {
-	sig := restateobj.Signal{DeliveryID: guid, Event: event, Action: p.Action, Sender: p.Sender.Login, At: at.UTC()}
-	for _, it := range []*eventItem{p.PullRequest, p.Issue} {
-		if it != nil {
-			sig.Number, sig.Text = it.Number, it.Title
+var notKind = regexp.MustCompile(`[^a-z0-9.]+`)
+
+// facts reads one webhook payload. Most give one fact; a check can belong to several pull requests.
+func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f ledger.Fact) {
+	f = ledger.Fact{ID: guid, Kind: notKind.ReplaceAllString(strings.ToLower(event+"."+p.Action), "-"), At: at}
+	f.Kind = strings.Trim(f.Kind, ".-")
+	item := p.PullRequest
+	if item == nil {
+		item = p.Issue
+	}
+	if item != nil {
+		numbers = []int{item.Number}
+		f.Link, f.Text = item.Link, item.Title
+	}
+	switch {
+	case p.CheckRun != nil || p.CheckSuite != nil:
+		c := p.CheckRun
+		if c == nil {
+			c = p.CheckSuite
+		}
+		numbers = nil
+		for _, pr := range c.PullRequests {
+			numbers = append(numbers, pr.Number)
+		}
+		f.Kind, f.Link, f.Commit = ciKind(event, c), c.Link, c.HeadSHA
+		f.Text = strings.Join(strings.Fields(strings.Join([]string{event, c.Name, c.Status, c.Conclusion}, " ")), " ")
+	case p.Comment != nil && p.Action != "deleted":
+		kind := "comment"
+		if event == "pull_request_review_comment" {
+			kind = "line-comment"
+		}
+		f = p.Comment.comment(kind, p.Action == "edited")
+	case p.Comment != nil:
+		f.Link, f.Text = p.Comment.Link, "The comment is gone: "+p.Comment.Link
+	case p.Review != nil && p.Action == "submitted":
+		r := p.Review
+		f = ledger.Fact{ID: fmt.Sprintf("review-%d", r.ID), Kind: "review-submitted", At: r.SubmittedAt, Link: r.Link, Commit: r.CommitID, Text: strings.TrimSpace(r.State + "\n" + r.Body)}
+	case item != nil && p.Action == "opened":
+		f = item.opened()
+	case item != nil && p.Action == "closed":
+		f = item.ended()
+	case item != nil && p.Action == "edited":
+		f.Kind, f.Text = "edited", item.opened().Text
+	case item != nil && p.Action == "reopened":
+		f.Kind = "reopened"
+	case p.Action == "synchronize":
+		f.Commit, f.Text = item.Head.SHA, "new commits, the head is now "+item.Head.SHA
+	case p.Label.Name != "":
+		f.Text = p.Label.Name
+	case p.Ref != "":
+		f.Text = p.Ref
+		for _, c := range p.Commits {
+			f.Text += "\n" + c.ID + " " + c.Message
 		}
 	}
-	// The newest words matter most: a comment or review replaces the item title.
-	for _, it := range []*eventItem{p.Review, p.Comment} {
-		if it != nil {
-			sig.Text = strings.TrimSpace(it.State + " " + it.Body)
-		}
+	if f.By == "" {
+		f.By = p.Sender.Login
 	}
-	for _, c := range []*checkItem{p.CheckRun, p.CheckSuite} {
-		if c != nil {
-			sig.Text = strings.TrimSpace(strings.Join([]string{c.Name, c.Status, c.Conclusion}, " "))
-			sig.Kind = ciKind(event, c)
-			if len(c.PullRequests) > 0 {
-				sig.Number = c.PullRequests[0].Number
-			}
-		}
-	}
-	if r := []rune(sig.Text); len(r) > signalTextLimit {
-		sig.Text = string(r[:signalTextLimit]) + " …[truncated]"
-	}
-	return sig
-}
-
-func (c *checkItem) pulls() (out []int) {
-	for _, p := range c.PullRequests {
-		out = append(out, p.Number)
-	}
-	return out
+	return numbers, f
 }
 
 // ciKind sorts CI events into progress and results. A suite passes once; its runs pass one by one.
 func ciKind(event string, c *checkItem) string {
 	switch {
 	case c.Status != "completed":
-		return "ci_progress"
+		return "ci-progress"
 	case !slices.Contains([]string{"success", "neutral", "skipped"}, c.Conclusion):
-		return "ci_failed"
+		return "ci-failed"
 	case event == "check_suite":
-		return "ci_passed"
+		return "ci-passed"
 	default:
-		return "ci_progress"
+		return "ci-progress"
 	}
 }
 
-// address returns the signal once for each Restate object that looks after it: every pull
-// request concerned, or else the repository.
-func address(repo string, p eventPayload, sig restateobj.Signal) map[string]restateobj.Signal {
-	var pulls []int
-	switch {
-	case p.PullRequest != nil, p.Issue != nil && p.Issue.PullRequest != nil:
-		pulls = []int{sig.Number}
-	case p.CheckRun != nil:
-		pulls = p.CheckRun.pulls()
-	case p.CheckSuite != nil:
-		pulls = p.CheckSuite.pulls()
-	}
-	if len(pulls) == 0 {
-		return map[string]restateobj.Signal{"Steward/" + url.PathEscape(repo): sig}
-	}
-	to := map[string]restateobj.Signal{}
-	for _, n := range pulls {
-		sig.Number = n
-		to["Matter/"+url.PathEscape(restateobj.PullKey(repo, n))] = sig
-	}
-	return to
-}
-
-// Forward queues the event for the matter it belongs to (/send returns at once, well inside
-// GitHub's 10s webhook timeout). The model, not this code, decides what matters.
-func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body []byte, at time.Time) (forwardOutcome, error) {
+// Receive records one event and wakes what it belongs to. It reports false for repositories we
+// do not look after.
+func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, error) {
 	var p eventPayload
 	if err := json.Unmarshal(body, &p); err != nil {
-		return 0, fmt.Errorf("%w: invalid json payload", errBadEvent)
+		return false, fmt.Errorf("%w: invalid json payload", errBadEvent)
 	}
 	repo := strings.ToLower(p.Repository.FullName)
-	if repo == "" || (len(f.repos) > 0 && !f.repos[repo]) {
-		return forwardIgnored, nil
+	if !c.repos[repo] {
+		return false, nil
 	}
-	if f.self != "" && p.Sender.Login == f.self {
-		return forwardIgnored, nil
+	numbers, f := p.facts(event, guid, at)
+	if len(numbers) == 0 {
+		numbers = []int{0}
 	}
-	for object, sig := range address(repo, p, toSignal(event, guid, p, at)) {
-		// If one fails, the whole delivery is tried again; the GUID keeps the others from repeating.
-		if err := f.send(ctx, object, sig); err != nil {
-			return 0, err
+	for _, n := range numbers {
+		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
+		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, false); err != nil {
+			return false, err
 		}
 	}
-	return forwardAccepted, nil
+	return true, nil
 }
 
-func (f *eventForwarder) send(ctx context.Context, object string, sig restateobj.Signal) error {
-	raw, err := json.Marshal(sig)
+func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) {
+	f.Source = "github"
+	f.Quiet = quiet || c.self != "" && f.By == c.self
+	isNew, err := c.ledger.Add(m, f)
+	if err != nil || !isNew || f.Quiet || c.wake == nil {
+		return isNew, err
+	}
+	return true, c.wake(m)
+}
+
+const (
+	catchUpEvery = 24 * time.Hour
+	caughtUp     = "caught-up"
+)
+
+type changeSource interface {
+	Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error
+}
+
+// CatchUp reads what changed since the last time, in case an event was missed. The first time it
+// reads the whole history; what happened before the boundary then wakes nobody.
+func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string, boundary time.Time) error {
+	home, start := ledger.Matter{Repo: repo}, time.Now().UTC()
+	last, err := c.latest(home, caughtUp)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/%s/OnEvent/send", f.ingress, object), bytes.NewReader(raw))
+	since, added := time.Time{}, 0
+	if last.ID != "" {
+		since = last.At.Add(-time.Hour)
+	}
+	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
+		var it eventItem
+		if err := json.Unmarshal(raw, &it); err != nil {
+			return err
+		}
+		m, facts := ledger.Matter{Repo: repo, Number: it.Number}, []ledger.Fact{}
+		if what == "issue" {
+			if facts, err = c.missed(m, &it); err != nil {
+				return err
+			}
+		} else {
+			url := it.IssueURL
+			if what == "line_comment" {
+				url = it.PullURL
+			}
+			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
+				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
+			}
+			facts = append(facts, it.comment(strings.ReplaceAll(what, "_", "-"), it.UpdatedAt.After(it.CreatedAt)))
+		}
+		for _, f := range facts {
+			isNew, err := c.add(m, f, last.ID == "" && f.At.Before(boundary))
+			if err != nil {
+				return err
+			}
+			if isNew {
+				added++
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("idempotency-key", sig.DeliveryID)
-	resp, err := f.client.Do(req)
+	fmt.Printf("[events] %s: caught up, %d facts were missing\n", repo, added)
+	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.Unix()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprintf("%d facts were missing", added)})
+	return err
+}
+
+// missed compares an issue or pull request with what the ledger says about it.
+func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err error) {
+	words, err := c.latest(m, "opened", "edited")
 	if err != nil {
-		return fmt.Errorf("restate ingress: %w", err)
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("restate ingress returned %d: %s", resp.StatusCode, msg)
+	state, err := c.latest(m, "closed", "merged", "reopened")
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	changed := func(kind, text string) ledger.Fact {
+		return ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.UpdatedAt.Unix()), Kind: kind, At: it.UpdatedAt, Link: it.Link, Text: text}
+	}
+	if now := it.opened(); words.ID == "" {
+		out = append(out, now)
+	} else if ledger.HideSecrets(now.Text) != words.Text {
+		out = append(out, changed("edited", now.Text))
+	}
+	if it.State == "closed" {
+		out = append(out, it.ended())
+	} else if state.Kind == "closed" {
+		out = append(out, changed("reopened", it.Title))
+	}
+	return out, nil
+}
+
+// latest returns a matter's newest fact of these kinds, or an empty one.
+func (c *channel) latest(m ledger.Matter, kinds ...string) (ledger.Fact, error) {
+	entries, err := c.ledger.Entries(m)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
+	for _, e := range slices.Backward(entries) {
+		if slices.Contains(kinds, e.Kind) {
+			return c.ledger.Read(m, e)
+		}
+	}
+	return ledger.Fact{}, nil
 }
 
 const (
@@ -216,7 +343,7 @@ type deliverySource interface {
 // after downtime it resumes from the saved cursor.
 type deliveryPuller struct {
 	source     deliverySource
-	forwarder  *eventForwarder
+	channel    *channel
 	repoIDs    map[int64]bool
 	cursorPath string
 
@@ -224,8 +351,8 @@ type deliveryPuller struct {
 	seen   map[int64]time.Time
 }
 
-func newDeliveryPuller(source deliverySource, fwd *eventForwarder, repoIDs map[int64]bool, cursorPath string, now time.Time) (*deliveryPuller, error) {
-	p := &deliveryPuller{source: source, forwarder: fwd, repoIDs: repoIDs, cursorPath: cursorPath, seen: map[int64]time.Time{}}
+func newDeliveryPuller(source deliverySource, ch *channel, repoIDs map[int64]bool, cursorPath string, now time.Time) (*deliveryPuller, error) {
+	p := &deliveryPuller{source: source, channel: ch, repoIDs: repoIDs, cursorPath: cursorPath, seen: map[int64]time.Time{}}
 	raw, err := os.ReadFile(cursorPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -252,7 +379,7 @@ func (p *deliveryPuller) saveCursor(t time.Time) error {
 	return os.Rename(tmp, p.cursorPath)
 }
 
-// Poll forwards new deliveries oldest first. On a retryable error it stops without moving
+// Poll records new deliveries oldest first. On a retryable error it stops without moving
 // the cursor past the failed delivery, so the next poll picks it up again.
 func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int, err error) {
 	since := p.cursor.Add(-deliveryOverlap)
@@ -268,10 +395,10 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 	for _, d := range deliveries {
 		if _, dup := p.seen[d.ID]; !dup {
 			if p.repoIDs[d.RepoID] {
-				var outcome forwardOutcome
+				var outcome bool
 				body, ferr := p.source.DeliveryPayload(ctx, d.ID)
 				if ferr == nil {
-					outcome, ferr = p.forwarder.Forward(ctx, d.Event, d.GUID, body, d.DeliveredAt)
+					outcome, ferr = p.channel.Receive(d.Event, d.GUID, body, d.DeliveredAt)
 				}
 				if ferr != nil && !errors.Is(ferr, errBadEvent) && !errors.Is(ferr, ghclient.ErrNoPayload) {
 					err = fmt.Errorf("delivery %s: %w", d.GUID, ferr)
@@ -279,9 +406,9 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 				}
 				if ferr != nil {
 					fmt.Printf("[events] skipped delivery %s: %v\n", d.GUID, ferr)
-				} else if outcome == forwardAccepted {
+				} else if outcome {
 					accepted++
-					fmt.Printf("[events] %s.%s delivery=%s queued %s after GitHub recorded it\n",
+					fmt.Printf("[events] %s.%s delivery=%s recorded %s after GitHub had it\n",
 						d.Event, d.Action, d.GUID, now.Sub(d.DeliveredAt).Round(time.Second))
 				}
 			}

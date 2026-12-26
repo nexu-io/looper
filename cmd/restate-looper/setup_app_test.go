@@ -3,12 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -265,66 +262,6 @@ func TestSetupAppFullFlowWithHTTPTestServer(t *testing.T) {
 	}
 }
 
-func TestWebhookHandlerHMACFromAppCreds(t *testing.T) {
-	t.Parallel()
-
-	creds := &ghclient.AppCredentials{
-		ID:            9001,
-		Slug:          "looper-rsi",
-		WebhookSecret: "app-derived-secret-value",
-	}
-	secret, source := resolveWebhookSecret("", creds)
-	if secret != creds.WebhookSecret || source != "github-app-creds" {
-		t.Fatalf("expected webhook secret from app creds, got secret=%q source=%q", secret, source)
-	}
-
-	var forwardedDelivery string
-	var forwardedPath string
-	restateMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		forwardedDelivery = r.Header.Get("idempotency-key")
-		forwardedPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"reviewed"}`))
-	}))
-	defer restateMock.Close()
-
-	h := newWebhookHandler(newEventForwarder(restateMock.URL), secret)
-	payload := []byte(`{"action":"synchronize","pull_request":{"number":719,"head":{"sha":"abc123"}},"repository":{"full_name":"nexu-io/looper"}}`)
-
-	// Missing/invalid HMAC signature -> 401 Unauthorized.
-	badReq := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(payload))
-	badReq.Header.Set("X-GitHub-Event", "pull_request")
-	badReq.Header.Set("X-GitHub-Delivery", "deliv-1")
-	badReq.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
-	badRec := httptest.NewRecorder()
-	h.ServeHTTP(badRec, badReq)
-	if badRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for bad signature, got %d", badRec.Code)
-	}
-
-	// Valid HMAC-SHA256 signature on /webhooks/github -> forwarded with idempotency-key!
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(payload)
-	validSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-
-	goodReq := httptest.NewRequest(http.MethodPost, "/webhooks/github", bytes.NewReader(payload))
-	goodReq.Header.Set("X-GitHub-Event", "pull_request")
-	goodReq.Header.Set("X-GitHub-Delivery", "deliv-719-valid")
-	goodReq.Header.Set("X-Hub-Signature-256", validSig)
-	goodRec := httptest.NewRecorder()
-	h.ServeHTTP(goodRec, goodReq)
-	if goodRec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 for valid signed webhook, got %d: %s", goodRec.Code, goodRec.Body.String())
-	}
-	if forwardedDelivery != "deliv-719-valid" {
-		t.Fatalf("expected idempotency-key deliv-719-valid, got %q", forwardedDelivery)
-	}
-	if !strings.HasPrefix(forwardedPath, "/Matter/") || !strings.HasSuffix(forwardedPath, "/OnEvent/send") {
-		t.Fatalf("unexpected Restate target path: %q", forwardedPath)
-	}
-}
-
 func findFreePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -333,4 +270,20 @@ func findFreePort() (int, error) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
 	return port, nil
+}
+
+func waitForTCP(ctx context.Context, addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		if err == nil {
+			return conn.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }

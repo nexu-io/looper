@@ -123,26 +123,19 @@ type PRMetadata struct {
 	FetchedAt          time.Time         `json:"fetchedAt"`
 }
 
-// PRSnapshot bundles metadata and unified diff for a pull request.
-type PRSnapshot struct {
-	Metadata PRMetadata `json:"metadata"`
-	Diff     string     `json:"diff"`
-}
-
 // IssueSummary summarizes an open GitHub issue or pull request returned by ListOpenIssues.
 type IssueSummary struct {
-	Number        int              `json:"number"`
-	Title         string           `json:"title"`
-	Body          string           `json:"body"`
-	State         string           `json:"state"`
-	HTMLURL       string           `json:"htmlUrl"`
-	Author        string           `json:"author"`
-	Labels        []string         `json:"labels,omitempty"`
-	IsPullRequest bool             `json:"isPullRequest"`
-	Comments      int              `json:"comments"`
-	Recent        []CommentSummary `json:"recentComments,omitempty"` // set in repo snapshots
-	CreatedAt     time.Time        `json:"createdAt"`
-	UpdatedAt     time.Time        `json:"updatedAt"`
+	Number        int       `json:"number"`
+	Title         string    `json:"title"`
+	Body          string    `json:"body,omitempty"`
+	State         string    `json:"state"`
+	HTMLURL       string    `json:"htmlUrl"`
+	Author        string    `json:"author"`
+	Labels        []string  `json:"labels,omitempty"`
+	IsPullRequest bool      `json:"isPullRequest"`
+	Comments      int       `json:"comments"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 // PublishedComment represents the response from GitHub after creating an issue/PR comment.
@@ -448,14 +441,6 @@ func (c *Client) AuthMode() string {
 	return c.authMode
 }
 
-// AppCredentials returns the loaded GitHub App credentials metadata, if active.
-func (c *Client) AppCredentials() *AppCredentials {
-	if c == nil {
-		return nil
-	}
-	return c.appCreds
-}
-
 // InstallationToken returns a repository-scoped GitHub App installation token when
 // authenticated as a GitHub App, or falls back to the configured static token.
 func (c *Client) InstallationToken(ctx context.Context, owner, repo string) (string, error) {
@@ -560,22 +545,6 @@ func (c *Client) FetchPRDiff(ctx context.Context, owner, repo string, prNum int)
 	return diff, nil
 }
 
-// FetchPRSnapshot fetches both PRMetadata and unified diff.
-func (c *Client) FetchPRSnapshot(ctx context.Context, owner, repo string, prNum int) (*PRSnapshot, error) {
-	meta, err := c.FetchPRMetadata(ctx, owner, repo, prNum)
-	if err != nil {
-		return nil, err
-	}
-	diff, err := c.FetchPRDiff(ctx, owner, repo, prNum)
-	if err != nil {
-		return nil, err
-	}
-	return &PRSnapshot{
-		Metadata: *meta,
-		Diff:     diff,
-	}, nil
-}
-
 // ListOpenIssues lists open issues and pull requests for owner/repo sorted by most recently updated,
 // capped at limit (defaults to 10 if limit <= 0). Items with IsPullRequest == true are PRs.
 func (c *Client) ListOpenIssues(ctx context.Context, owner, repo string, limit int) ([]IssueSummary, error) {
@@ -603,25 +572,7 @@ func (c *Client) ListOpenIssues(ctx context.Context, owner, repo string, limit i
 			return nil, fmt.Errorf("list open issues %s/%s: %w", owner, repo, err)
 		}
 		for _, iss := range issues {
-			labels := make([]string, 0, len(iss.Labels))
-			for _, l := range iss.Labels {
-				if name := strings.TrimSpace(l.GetName()); name != "" {
-					labels = append(labels, name)
-				}
-			}
-			out = append(out, IssueSummary{
-				Number:        iss.GetNumber(),
-				Title:         iss.GetTitle(),
-				Body:          iss.GetBody(),
-				State:         iss.GetState(),
-				HTMLURL:       iss.GetHTMLURL(),
-				Author:        iss.GetUser().GetLogin(),
-				Labels:        labels,
-				IsPullRequest: iss.IsPullRequest(),
-				Comments:      iss.GetComments(),
-				CreatedAt:     iss.GetCreatedAt().Time,
-				UpdatedAt:     iss.GetUpdatedAt().Time,
-			})
+			out = append(out, issueSummary(iss))
 			if len(out) >= limit {
 				return out, nil
 			}
@@ -632,6 +583,28 @@ func (c *Client) ListOpenIssues(ctx context.Context, owner, repo string, limit i
 		opts.Page = resp.NextPage
 	}
 	return out, nil
+}
+
+func issueSummary(iss *gh.Issue) IssueSummary {
+	labels := make([]string, 0, len(iss.Labels))
+	for _, l := range iss.Labels {
+		if name := strings.TrimSpace(l.GetName()); name != "" {
+			labels = append(labels, name)
+		}
+	}
+	return IssueSummary{
+		Number:        iss.GetNumber(),
+		Title:         iss.GetTitle(),
+		Body:          iss.GetBody(),
+		State:         iss.GetState(),
+		HTMLURL:       iss.GetHTMLURL(),
+		Author:        iss.GetUser().GetLogin(),
+		Labels:        labels,
+		IsPullRequest: iss.IsPullRequest(),
+		Comments:      iss.GetComments(),
+		CreatedAt:     iss.GetCreatedAt().Time,
+		UpdatedAt:     iss.GetUpdatedAt().Time,
+	}
 }
 
 // PostComment publishes an issue or pull request comment on GitHub.

@@ -1,0 +1,796 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"restate-looper/internal/codexrpc"
+	ghclient "restate-looper/internal/github"
+	"restate-looper/internal/ledger"
+)
+
+var (
+	home = ledger.Matter{Repo: "o/r"}
+	pr   = ledger.Matter{Repo: "o/r", Number: 7}
+)
+
+// fake is GitHub and the model. What it did survives a restart of the loop.
+type fake struct {
+	t      *testing.T
+	l      *ledger.Ledger
+	mu     sync.Mutex
+	open   bool
+	head   string
+	actOff bool
+	posted map[string]int // by key
+	paid   int            // reviews that were run
+	asked  map[ledger.Matter][]string
+	judge  func(m ledger.Matter, nth int, prompt string) (Judgment, error)
+	review func() (*codexrpc.Opinion, error)
+	during func() // while the pull request is being read
+	down   bool   // GitHub does not answer
+	policy string
+	cut    func() error
+}
+
+func newFake(t *testing.T) *fake {
+	l, err := ledger.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fake{t: t, l: l, open: true, head: "A", posted: map[string]int{}, asked: map[ledger.Matter][]string{},
+		cut: func() error { return nil }}
+}
+
+func (f *fake) Present(context.Context, ledger.Matter, []string) (Present, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return Present{Goals: "be good", Now: "now", Head: f.head}, nil
+}
+func (f *fake) State(context.Context, ledger.Matter) (State, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return State{}, errors.New("502")
+	}
+	return State{Open: f.open, Pull: true, Head: f.head}, nil
+}
+func (f *fake) CanAct(string) bool { return !f.actOff }
+func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, _ Step) (string, error) {
+	if err := f.cut(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	f.posted[m.String()+" "+key] = 1 // CommentOnce recognises the key in one thread
+	f.mu.Unlock()
+	return "done", f.cut()
+}
+func (f *fake) FetchPRMetadata(context.Context, string, string, int) (*ghclient.PRMetadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state := "closed"
+	if f.open {
+		state = "open"
+	}
+	return &ghclient.PRMetadata{Number: 7, State: state, HeadRefOID: f.head}, nil
+}
+func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error) {
+	if f.during != nil {
+		f.during()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return "", errors.New("502")
+	}
+	return "diff", nil
+}
+
+func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
+
+func (f *fake) loop() *Loop {
+	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, PublicPerDay: 30,
+		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
+			if err := f.cut(); err != nil {
+				return Judgment{}, 0, err
+			}
+			f.mu.Lock()
+			f.asked[m] = append(f.asked[m], prompt)
+			n := len(f.asked[m])
+			f.mu.Unlock()
+			if f.judge == nil {
+				return Judgment{}, 1, nil
+			}
+			j, err := f.judge(m, n, prompt)
+			return j, 1, err
+		},
+		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(context.Context, codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+			if err := f.cut(); err != nil {
+				return nil, err
+			}
+			f.mu.Lock()
+			f.paid++
+			f.mu.Unlock()
+			o := &codexrpc.Opinion{Verdict: "approve"}
+			var err error
+			if f.review != nil {
+				o, err = f.review()
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &codexrpc.ReviewReport{Opinion: *o}, nil
+		}},
+	}
+}
+
+func (f *fake) add(l *Loop, m ledger.Matter, id, kind, text string) {
+	f.t.Helper()
+	if _, err := f.l.Add(m, ledger.Fact{ID: id, Kind: kind, By: "ann", At: time.Now(), Text: text}); err != nil {
+		f.t.Fatal(err)
+	}
+	if l != nil {
+		if err := l.Wake(m); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func (f *fake) kinds(m ledger.Matter) (out []string) {
+	es, err := f.l.Entries(m)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, e := range es {
+		out = append(out, e.Kind)
+	}
+	return out
+}
+
+func (f *fake) count(m ledger.Matter, kind string) (n int) {
+	for _, k := range f.kinds(m) {
+		if k == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// run starts a loop in fake time and returns what stops it.
+func (f *fake) run() (*Loop, func()) {
+	l := f.loop()
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := l.Start(ctx); err != nil {
+		f.t.Fatal(err)
+	}
+	return l, func() { cancel(); l.Wait() }
+}
+
+func pass(d time.Duration) { time.Sleep(d); synctest.Wait() }
+
+// quietRepo marks the repository as looked at, so only the pull request moves.
+func quietRepo(f *fake) {
+	if _, err := f.l.Add(home, ledger.Fact{ID: "j0", Kind: kindJudgment, Quiet: true, Text: `{"through":""}`}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func review(text string) Judgment { return Judgment{Steps: []Step{{Action: "review", Text: text}}} }
+
+func (f *fake) prompts(m ledger.Matter) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.asked[m])
+}
+
+func (f *fake) judgments() (n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.asked {
+		n += len(p)
+	}
+	return n
+}
+func (f *fake) lookedAt() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.asked) }
+func (f *fake) public() int   { f.mu.Lock(); defer f.mu.Unlock(); return len(f.posted) }
+func (f *fake) reviews() int  { f.mu.Lock(); defer f.mu.Unlock(); return f.paid }
+
+// The power can go at any write and around any call to the outside. Whatever the moment, after
+// a restart everything happens, and nothing public happens twice.
+func TestPowerCutAnywhere(t *testing.T) {
+	for at := 1; ; at++ {
+		finished := false
+		t.Run(fmt.Sprint(at), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.judge = func(m ledger.Matter, _ int, prompt string) (Judgment, error) {
+					switch {
+					case m == home:
+						return Judgment{Assessment: "ok"}, nil
+					case strings.Contains(prompt, `"verdict": "approve"`):
+						return Judgment{Assessment: "ready"}, nil
+					}
+					return Judgment{Steps: []Step{{Action: "reply", Text: "hi"}, {Action: "note", To: "repo", Text: "look"}, {Action: "review", Text: "focus"}, {Action: "label", Labels: []string{"x"}}}}, nil
+				}
+				quietRepo(f)
+				f.add(nil, pr, "c1", "comment", "please look")
+
+				write, points, dead := f.l.Write, 0, false
+				ctx, pull := context.WithCancel(context.Background())
+				var mu sync.Mutex
+				f.cut = func() error {
+					mu.Lock()
+					defer mu.Unlock()
+					if points++; points == at {
+						dead = true
+						pull()
+					}
+					if dead {
+						return errors.New("no power")
+					}
+					return nil
+				}
+				f.l.Write = func(path string, raw []byte) error {
+					if err := f.cut(); err != nil {
+						return err
+					}
+					if err := write(path, raw); err != nil {
+						return err
+					}
+					return f.cut()
+				}
+				l := f.loop()
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				pass(5 * time.Minute)
+				finished = !dead
+				pull()
+				l.Wait()
+
+				f.l.Write, f.cut = write, func() error { return nil }
+				_, stop := f.run()
+				pass(30 * time.Minute)
+				stop()
+				if f.public() != 2 {
+					t.Errorf("public steps: %v", f.public())
+				}
+				if f.count(home, kindNote) != 1 || f.count(home, kindJudgment) != 2 {
+					t.Errorf("repository: %v", f.kinds(home))
+				}
+				if f.count(pr, kindReview) != 1 || f.count(pr, kindReviewFailed) != 0 || f.reviews() > 2 {
+					t.Errorf("reviews: paid %d, %v", f.reviews(), f.kinds(pr))
+				}
+				if f.count(pr, kindJudgment) != 2 || f.count(pr, kindFailed) != 0 {
+					t.Errorf("pull request: %v", f.kinds(pr))
+				}
+			})
+		})
+		if finished || t.Failed() {
+			t.Logf("%d places to cut", at-1)
+			return
+		}
+	}
+}
+
+func TestOnlyWhatItWaitsForWakesIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			return Judgment{WaitingFor: []string{"ci-failed"}, NextCheckMinutes: 600}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "opened", "opened", "a change")
+		f.add(l, pr, "c0", "comment", "a burst is one judgment")
+		pass(time.Minute)
+		f.add(l, pr, "c1", "ci-progress", "")
+		f.add(l, pr, "c2", "ci-passed", "suite passed")
+		pass(time.Hour)
+		if n := len(f.prompts(pr)); n != 1 {
+			t.Fatalf("CI nobody waits for woke it: %d", n)
+		}
+		f.add(l, pr, "c3", "ci-failed", "lint failed")
+		pass(time.Minute)
+		if n := len(f.prompts(pr)); n != 2 || !strings.Contains(f.prompts(pr)[1], "suite passed") || !strings.Contains(f.prompts(pr)[1], "lint failed") {
+			t.Fatalf("%d %v", n, f.prompts(pr))
+		}
+		pass(9 * time.Hour)
+		if n := len(f.prompts(pr)); n != 2 {
+			t.Fatal("too early", n)
+		}
+		pass(2 * time.Hour)
+		if n := len(f.prompts(pr)); n != 3 {
+			t.Fatal("missed the time it picked", n)
+		}
+	})
+}
+
+func TestAFailedJudgmentLosesNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, prompt string) (Judgment, error) {
+			switch n {
+			case 1:
+				return Judgment{}, errors.New("model process ended")
+			case 2:
+				panic("bad answer")
+			}
+			return Judgment{}, nil
+		}
+		l, stop := f.run()
+		f.add(l, pr, "c1", "comment", "do not lose me")
+		pass(time.Minute)
+		stop() // the wait survives a restart too
+		if _, stop = f.run(); len(f.prompts(pr)) != 1 {
+			t.Fatal("did not wait")
+		}
+		pass(15 * time.Minute)
+		if len(f.prompts(pr)) != 2 {
+			t.Fatal(len(f.prompts(pr)))
+		}
+		pass(time.Hour)
+		stop()
+		if n := len(f.prompts(pr)); n != 3 || !strings.Contains(f.prompts(pr)[2], "NEW") || !strings.Contains(f.prompts(pr)[2], "do not lose me") {
+			t.Fatal(n)
+		}
+	})
+}
+
+func TestWhatArrivesWhileThinkingIsSeenNext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		var l *Loop
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				f.add(l, pr, "late", "comment", "one more thing")
+				time.Sleep(time.Minute)
+			}
+			return Judgment{}, nil
+		}
+		var stop func()
+		l, stop = f.run()
+		defer stop()
+		f.add(l, pr, "c1", "comment", "first")
+		pass(time.Hour)
+		if n := len(f.prompts(pr)); n != 2 || !strings.Contains(f.prompts(pr)[1], "NEW 2000-01-01 00:00 comment by ann\none more thing") {
+			t.Fatalf("%d\n%s", n, f.prompts(pr)[n-1])
+		}
+	})
+}
+
+func TestACommitIsReviewedOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, _ int, prompt string) (Judgment, error) {
+			if i := strings.LastIndex(prompt, "## NEW"); strings.Contains(prompt[i:], "push") {
+				return review(""), nil
+			}
+			return Judgment{}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		for i, head := range []string{"A", "B", "A"} { // back to a commit that was reviewed before the last one
+			f.mu.Lock()
+			f.head = head
+			f.mu.Unlock()
+			f.add(l, pr, fmt.Sprint("s", i), "synchronize", "push")
+			pass(5 * time.Minute)
+		}
+		if f.reviews() != 2 {
+			t.Fatalf("paid %d: %v", f.reviews(), f.kinds(pr))
+		}
+	})
+}
+
+func TestReviewsStopAfterThreePaidFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.review = func() (*codexrpc.Opinion, error) { return nil, errors.New("model process ended") }
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) { return review(""), nil }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		pass(6 * time.Hour)
+		if f.reviews() != 3 || len(f.prompts(pr)) != 4 {
+			t.Fatalf("paid %d, asked %d %v", f.reviews(), len(f.prompts(pr)), f.kinds(pr))
+		}
+	})
+}
+
+// The present is read again before paying.
+func TestNoReviewForWhatHasMovedOn(t *testing.T) {
+	for name, change := range map[string]func(*fake){
+		"closed while reading, same commit": func(f *fake) { f.open = false },
+		"new commit":                        func(f *fake) { f.head = "B" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.during = func() { f.mu.Lock(); defer f.mu.Unlock(); change(f) }
+				f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+					if n == 1 {
+						return review(""), nil
+					}
+					return Judgment{}, nil
+				}
+				l, stop := f.run()
+				defer stop()
+				f.add(l, pr, "c", "comment", "")
+				pass(time.Hour)
+				if f.reviews() != 0 || f.count(pr, kindReviewFailed) != 1 || len(f.prompts(pr)) != 2 {
+					t.Fatalf("paid %d %v", f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+func TestTheGate(t *testing.T) {
+	reply := Step{Action: "reply", Text: "hi"}
+	for _, c := range []struct {
+		name   string
+		m      ledger.Matter
+		setup  func(*fake)
+		step   Step
+		posted int
+		want   string
+	}{
+		{"reply", pr, nil, reply, 1, "reply: done"},
+		{"not allowed here", pr, func(f *fake) { f.actOff = true }, reply, 0, "proposal"},
+		{"ended", pr, func(f *fake) { f.open = false }, reply, 0, "no longer open"},
+		{"review of ended", pr, func(f *fake) { f.open = false }, Step{Action: "review"}, 0, "no longer open"},
+		{"code change", pr, nil, Step{Action: "fix"}, 0, "proposal"},
+		{"the repository has no thread", home, nil, reply, 0, "leave a note"},
+		{"note to an unknown number", pr, nil, Step{Action: "note", To: "99"}, 0, "nothing is known"},
+		{"note outside the repository", pr, nil, Step{Action: "note", To: "../x"}, 0, "neither"},
+		{"note to itself", pr, nil, Step{Action: "note", To: "#7"}, 0, "another matter"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				if c.setup != nil {
+					c.setup(f)
+				}
+				if c.m != home {
+					quietRepo(f)
+				}
+				f.judge = func(ledger.Matter, int, string) (Judgment, error) { return Judgment{Steps: []Step{c.step}}, nil }
+				l, stop := f.run()
+				defer stop()
+				f.add(l, c.m, "c", "comment", "")
+				pass(time.Minute)
+				es, _ := f.l.Entries(c.m)
+				last, err := f.l.Read(c.m, es[len(es)-1])
+				if err != nil || f.public() != c.posted || !strings.Contains(last.Text, c.want) {
+					t.Fatalf("%d posted, %q %v", f.public(), last.Text, err)
+				}
+			})
+		})
+	}
+}
+
+// All matters of a repository share one limit, counted on the UTC day a step is carried out.
+func TestPublicStepsPerDay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		var slow time.Duration
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			time.Sleep(slow)
+			return Judgment{Steps: slices.Repeat([]Step{{Action: "reply"}}, 5)}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		for n := range 10 {
+			f.add(l, ledger.Matter{Repo: "o/r", Number: n + 1}, "c", "comment", "")
+		}
+		pass(23*time.Hour + 50*time.Minute)
+		if f.public() != 30 {
+			t.Fatal(f.public())
+		}
+		slow = 20 * time.Minute // decided before midnight, carried out after
+		f.add(l, pr, "d", "comment", "")
+		pass(time.Hour)
+		if f.public() != 35 {
+			t.Fatal(f.public())
+		}
+	})
+}
+
+func TestModelCallsPerHour(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, _ int, prompt string) (Judgment, error) {
+			time.Sleep(10 * time.Second)
+			if strings.Contains(prompt, "verdict") {
+				return Judgment{}, nil
+			}
+			return review(""), nil
+		}
+		l := f.loop()
+		l.CallsPerHour = 5
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for n := range 10 {
+			f.add(l, ledger.Matter{Repo: "o/r", Number: n + 1}, "c", "comment", "")
+		}
+		spent := func() int { return f.judgments() + 2*f.reviews() }
+		pass(50 * time.Minute)
+		if spent() != 5 {
+			t.Fatal("not exactly the limit", spent())
+		}
+		pass(12 * time.Hour)
+		cancel()
+		l.Wait()
+		if f.reviews() != 10 || f.judgments() != 20 {
+			t.Fatal("some were forgotten", f.reviews(), f.judgments())
+		}
+	})
+}
+
+// Two pull requests can be judged in the same second and look exactly alike.
+func TestTwinsDoNotShareAnything(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(m ledger.Matter, n int, _ string) (Judgment, error) {
+			if m == home || n > 1 {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{{Action: "note", To: "repo", Text: "x"}, {Action: "review"}}}, nil
+		}
+		f.review = func() (*codexrpc.Opinion, error) { time.Sleep(time.Minute); return &codexrpc.Opinion{}, nil }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c", "comment", "")
+		pass(10 * time.Minute)
+		if f.count(home, kindNote) != 2 || f.reviews() != 2 {
+			t.Fatal(f.kinds(home), f.reviews())
+		}
+	})
+}
+
+func TestACrashMakesNoRoomForMorePublicSteps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, _ int, prompt string) (Judgment, error) {
+			if strings.Contains(prompt, "Check whether it happened") {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+		}
+		l := f.loop()
+		l.PublicPerDay = 1
+		ctx, cancel := context.WithCancel(context.Background())
+		write := f.l.Write
+		f.l.Write = func(path string, raw []byte) error {
+			if strings.Contains(path, "_did-reply_") {
+				cancel()
+				return errors.New("no power")
+			}
+			return write(path, raw)
+		}
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(time.Minute)
+		l.Wait()
+		f.l.Write = write
+		time.Sleep(2 * time.Hour)
+		l = f.loop()
+		l.PublicPerDay = 1
+		ctx, cancel = context.WithCancel(context.Background())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c", "comment", "")
+		pass(time.Hour)
+		cancel()
+		l.Wait()
+		if f.public() != 1 {
+			t.Fatal(f.public())
+		}
+	})
+}
+
+// While GitHub is down nothing is given up and no model call is wasted.
+func TestAnOutageDelaysAndDropsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				f.setDown(true)
+				return Judgment{Steps: []Step{{Action: "review"}, {Action: "reply"}}}, nil
+			}
+			return Judgment{}, nil
+		}
+		f.during = func() { f.mu.Lock(); defer f.mu.Unlock(); f.down = time.Now().Minute() < 45 }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		pass(25 * time.Minute)
+		if f.public() != 0 || f.judgments() != 1 {
+			t.Fatal(f.public(), f.judgments())
+		}
+		f.setDown(false)
+		pass(time.Hour)
+		if f.public() != 1 || f.reviews() != 1 || f.judgments() != 2 || f.count(pr, kindReviewFailed) != 0 {
+			t.Fatal(f.public(), f.reviews(), f.judgments(), f.kinds(pr))
+		}
+	})
+}
+
+func TestStepsBelongToTheCommitTheyWereDecidedFor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n > 1 {
+				return Judgment{}, nil
+			}
+			f.mu.Lock()
+			f.head = "B" // pushed while the model was thinking about A
+			f.mu.Unlock()
+			return Judgment{Steps: []Step{{Action: "review"}, {Action: "reply"}}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		pass(time.Hour)
+		if f.public() != 0 || f.reviews() != 0 || f.count(pr, kindMovedOn) != 2 || f.judgments() != 2 {
+			t.Fatal(f.public(), f.reviews(), f.kinds(pr))
+		}
+	})
+}
+
+func TestALongOutageDoesNotUseUpTheAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				return review(""), nil
+			}
+			return Judgment{}, nil
+		}
+		start := time.Now()
+		f.during = func() { f.setDown(time.Since(start) < 5*time.Hour) }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		pass(6 * time.Hour)
+		if f.reviews() != 1 || f.judgments() != 2 {
+			t.Fatal(f.reviews(), f.judgments(), f.kinds(pr))
+		}
+	})
+}
+
+// A step tried before midnight and done after it uses up the new day's room.
+func TestAStepCountsOnTheDayItHappens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		l.PublicPerDay = 1
+		pass(23*time.Hour + 55*time.Minute)
+		f.cut = func() error {
+			if time.Now().UTC().Day() == 1 {
+				return errors.New("502")
+			}
+			return nil
+		}
+		// The fake uses cut for the model as well; judge first, then lose GitHub.
+		judged := l.Judge
+		l.Judge = func(ctx context.Context, m ledger.Matter, p string) (Judgment, int64, error) {
+			cut := f.cut
+			f.cut = func() error { return nil }
+			defer func() { f.cut = cut }()
+			return judged(ctx, m, p)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(30 * time.Minute)
+		if f.public() != 1 {
+			t.Fatal("not recovered", f.kinds(pr))
+		}
+		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c", "comment", "")
+		pass(time.Hour)
+		if f.public() != 1 {
+			t.Fatal(f.public())
+		}
+	})
+}
+
+func TestANewPolicyStartsNoOldReview(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0", Kind: kindReviewAsked, Quiet: true, Commit: "A@older"}); err != nil {
+			t.Fatal(err)
+		}
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				return review(""), nil
+			}
+			return Judgment{}, nil
+		}
+		_, stop := f.run()
+		defer stop()
+		pass(time.Hour)
+		if f.reviews() != 1 || f.count(pr, kindReviewFailed) != 1 || f.count(pr, kindReview) != 1 {
+			t.Fatal(f.reviews(), f.kinds(pr))
+		}
+	})
+}
+
+func TestStepsLeftOverForLongAreJudgedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j", Kind: kindJudgment, Quiet: true, Text: `{"steps":[{"action":"reply","text":"old"}]}`}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(3 * time.Hour)
+		_, stop := f.run()
+		defer stop()
+		pass(time.Hour)
+		if f.public() != 0 || len(f.prompts(pr)) != 1 || !strings.Contains(f.prompts(pr)[0], "Check whether it happened") {
+			t.Fatal(f.posted, f.prompts(pr))
+		}
+	})
+}
+
+func TestThePromptNeverDropsNewWords(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		for i := range 40 {
+			f.add(nil, pr, fmt.Sprint("ci", i), "ci-failed", strings.Repeat("x", 5000))
+			f.add(nil, pr, fmt.Sprint("c", i), "comment", fmt.Sprintf("word%d. %s", i, strings.Repeat("y", 5000)))
+		}
+		if _, err := f.l.Add(ledger.Matter{Repo: "o/r", Number: 3}, ledger.Fact{ID: "opened", Kind: "opened", Quiet: true, Text: "An old title\n\nbody"}); err != nil {
+			t.Fatal(err)
+		}
+		_, stop := f.run()
+		pass(time.Minute)
+		stop()
+		p := f.prompts(pr)[0]
+		for i := range 40 {
+			if !strings.Contains(p, fmt.Sprintf("word%d.", i)) {
+				t.Fatal("lost", i)
+			}
+		}
+		if strings.Count(p, "xxxxx") > 40*1000 && len(p) > 300_000 {
+			t.Fatal("old CI results were kept", len(p))
+		}
+		index, err := os.ReadFile(f.l.RepoDir("o/r") + "/index.md")
+		if err != nil || !strings.Contains(string(index), "#3 0001-01-01 open | An old title | 1 facts") {
+			t.Fatalf("%s %v", index, err)
+		}
+	})
+}

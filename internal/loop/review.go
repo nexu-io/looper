@@ -1,0 +1,284 @@
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"restate-looper/internal/codexrpc"
+	ghclient "restate-looper/internal/github"
+	"restate-looper/internal/ledger"
+)
+
+// PRObserver reads a pull request (implemented by *github.Client).
+type PRObserver interface {
+	FetchPRMetadata(ctx context.Context, owner, repo string, prNum int) (*ghclient.PRMetadata, error)
+	FetchPRDiff(ctx context.Context, owner, repo string, prNum int) (string, error)
+}
+
+// WorktreePreparer checks out a pull request read-only (implemented by *github.MirrorManager).
+type WorktreePreparer interface {
+	PreparePRWorktree(ctx context.Context, owner, repo string, prNum int, expectedSHA string) (*ghclient.MaterializedWorktree, error)
+}
+
+// Reviewer gives an independent judgment of one commit. It gets the material and its own last
+// review, not what the matter's model thinks.
+type Reviewer struct {
+	Observer   PRObserver
+	Worktrees  WorktreePreparer // nil skips the checkout
+	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error)
+	PolicyHash func() string // a new review policy makes old commits reviewable again
+}
+
+// maxAttempts bounds the reviews of one commit that may fail, paid or not.
+const maxAttempts = 3
+
+// covers names what a review was about: a commit, read under one version of the policy.
+func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash() }
+
+// openReviews lists requests without a result.
+func (st *state) openReviews() (out []ledger.Entry) {
+	for _, e := range st.entries {
+		if e.Kind == kindReviewAsked && !st.has(e.ID+".result") {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (l *Loop) facts(m ledger.Matter, kinds ...string) (out []ledger.Fact, err error) {
+	entries, err := l.Ledger.Entries(m)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if slices.Contains(kinds, e.Kind) {
+			f, err := l.Ledger.Read(m, e)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// askReview records that a review is wanted. Wake starts it, now or after a restart.
+func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
+	if !now.Pull {
+		return notDone("only a pull request has code to review"), nil
+	}
+	subject := l.Review.covers(now.Head)
+	asked, err := l.facts(m, kindReviewAsked)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
+	n := 0
+	for _, f := range asked {
+		if f.Commit != subject {
+			continue
+		}
+		n++
+		if failed, err := l.failed(m, f.ID); err != nil {
+			return ledger.Fact{}, err
+		} else if !failed {
+			return notDone("this commit was already reviewed, or is being reviewed"), nil
+		}
+	}
+	if n >= maxAttempts {
+		return notDone("reviewing this commit already failed %d times", n), nil
+	}
+	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
+}
+
+// failed reports whether a requested review ended without an opinion.
+func (l *Loop) failed(m ledger.Matter, askedID string) (bool, error) {
+	entries, err := l.Ledger.Entries(m)
+	return slices.ContainsFunc(entries, func(e ledger.Entry) bool { return e.ID == askedID+".result" && e.Kind == kindReviewFailed }), err
+}
+
+func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
+	key := m.String() + " " + asked.ID
+	l.mu.Lock()
+	running := l.reviews[key]
+	l.reviews[key] = true
+	l.mu.Unlock()
+	if running {
+		return
+	}
+	l.goDo(func() {
+		err := l.review(m, asked)
+		if err != nil && l.ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "[loop] review of %s: %v\n", m, err)
+			select { // the request is still open
+			case <-time.After(l.Retry):
+			case <-l.ctx.Done():
+			}
+		}
+		l.mu.Lock()
+		delete(l.reviews, key)
+		l.mu.Unlock()
+		if l.ctx.Err() == nil {
+			if err := l.Wake(m); err != nil {
+				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.alarm(m, time.Now().Add(l.Retry))
+			}
+		}
+	})
+}
+
+// review runs one requested review and records the result, whatever it is. An error means there
+// is no result yet and it is tried again later.
+func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
+	if done, err := l.Ledger.Has(m, entry.ID+".result"); err != nil || done {
+		return err // finished since Wake read the ledger
+	}
+	asked, err := l.Ledger.Read(m, entry)
+	if err != nil {
+		return err
+	}
+	head, _, _ := strings.Cut(asked.Commit, "@")
+	result := func(kind, text string) error {
+		if l.ctx.Err() != nil {
+			return l.ctx.Err() // shutting down: the request stays open
+		}
+		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Text: text})
+	}
+	runs, err := l.facts(m, kindReviewRun, kindReview)
+	if err != nil {
+		return err
+	}
+	paid, req := 0, codexrpc.ReviewRequest{}
+	for _, f := range runs {
+		if f.Kind == kindReview { // the last one wins
+			req.Previous = f.Text
+			req.PreviousSHA, _, _ = strings.Cut(f.Commit, "@")
+		} else if f.Commit == asked.Commit {
+			paid++
+		}
+	}
+	if paid >= maxAttempts {
+		return result(kindReviewFailed, fmt.Sprintf("commit %s already had %d attempts", head, paid))
+	}
+	if req.Instructions, err = l.instructions(m, asked.ID); err != nil {
+		return err
+	}
+	if used, err := l.spent(); err != nil || used+2 > l.CallsPerHour {
+		return errors.Join(err, errNoCalls) // cheaper to find out before preparing
+	}
+	if !l.slots.take(l.ctx) {
+		return l.ctx.Err()
+	}
+	defer l.slots.free()
+
+	// Everything that can fail without the model comes before paying for it.
+	stale, cleanup, err := l.Review.prepare(l.ctx, m, head, &req)
+	defer cleanup()
+	if stale != "" {
+		return result(kindReviewFailed, stale)
+	}
+	if err != nil {
+		if errors.Is(err, ErrFinal) {
+			return result(kindReviewFailed, "could not prepare the review: "+err.Error())
+		}
+		return err
+	}
+	if l.Review.covers(head) != asked.Commit {
+		return result(kindReviewFailed, "the review policy changed before the review started")
+	}
+	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errNoCalls
+	}
+	report, err := l.Review.run(l.ctx, req)
+	if err != nil {
+		return result(kindReviewFailed, err.Error())
+	}
+	raw, err := json.MarshalIndent(report.Opinion, "", " ")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, report.TotalTokens)
+	return result(kindReview, string(raw))
+}
+
+var errNoCalls = errors.New("no model calls left this hour")
+
+// instructions finds the step that asked for a review.
+func (l *Loop) instructions(m ledger.Matter, askedID string) (string, error) {
+	id, i, _ := strings.Cut(askedID, ".")
+	entries, err := l.Ledger.Entries(m)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range entries {
+		if e.ID == id && e.Kind == kindJudgment {
+			j, err := l.readJudgment(m, e)
+			if err != nil {
+				return "", err
+			}
+			for n, s := range j.Steps {
+				if fmt.Sprint(n) == i {
+					return s.Text, nil
+				}
+			}
+		}
+	}
+	return "", nil
+}
+
+// prepare reads the pull request and checks it out. stale says why a review no longer makes sense.
+func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req *codexrpc.ReviewRequest) (stale string, cleanup func(), err error) {
+	cleanup = func() {}
+	owner, repo, _ := strings.Cut(m.Repo, "/")
+	// The diff is fetched by number, so the pull request is read after it: what counts is the last look.
+	if req.Diff, err = r.Observer.FetchPRDiff(ctx, owner, repo, m.Number); err != nil {
+		return "", cleanup, err
+	}
+	meta, err := r.Observer.FetchPRMetadata(ctx, owner, repo, m.Number)
+	if err != nil {
+		return "", cleanup, err
+	}
+	if meta.State != "open" {
+		return "the pull request ended before the review started", cleanup, nil
+	}
+	if meta.HeadRefOID != head {
+		return fmt.Sprintf("the head moved from %s to %s before the review started", head, meta.HeadRefOID), cleanup, nil
+	}
+	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, meta.Number, meta.Title, meta.Body, meta.Author
+	req.HeadSHA, req.BaseRef = head, meta.BaseRefName
+	for _, f := range meta.Files {
+		req.ChangedFiles = append(req.ChangedFiles, f.Filename)
+	}
+	if r.Worktrees == nil {
+		return "", cleanup, nil
+	}
+	wt, err := r.Worktrees.PreparePRWorktree(ctx, owner, repo, m.Number, head)
+	if err != nil {
+		return "", cleanup, err
+	}
+	cleanup = func() { _ = wt.Cleanup() }
+	if wt.HeadSHA != head {
+		return "", cleanup, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, head)
+	}
+	req.WorktreePath = wt.WorktreePath
+	return "", cleanup, nil
+}
+
+// run turns a panic into an error, like judge.
+func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest) (report *codexrpc.ReviewReport, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return r.Run(ctx, req)
+}

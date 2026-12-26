@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -54,23 +55,29 @@ func (c *Client) Login() string {
 	return c.appCreds.Slug + "[bot]"
 }
 
-// CommentOnce posts body unless a recent comment already carries key, so a retry after a lost
-// response does not post twice.
-func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int, key, body string) (string, error) {
+// CommentOnce posts body unless a comment made after since already carries key, so a retry after
+// a lost response does not post twice.
+func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int, key string, since time.Time, body string) (string, error) {
 	if !c.CanAct(owner + "/" + repo) {
 		return "", fmt.Errorf("%w: commenting in %s/%s", ErrWriteBlocked, owner, repo)
 	}
 	marker := "<!-- looper:" + key + " -->"
-	recent, _, err := c.writeGH.Issues.ListComments(ctx, owner, repo, number, &gh.IssueListCommentsOptions{
-		Since: gh.Ptr(time.Now().Add(-24 * time.Hour)), ListOptions: gh.ListOptions{PerPage: 100},
-	})
-	if err != nil {
-		return "", fmt.Errorf("check for an earlier comment: %w", err)
+	opts := &gh.IssueListCommentsOptions{
+		Since:       gh.Ptr(since.Add(-time.Minute)), // clocks differ a little
+		ListOptions: gh.ListOptions{PerPage: 100},
 	}
-	for _, cm := range recent {
-		if cm.GetUser().GetLogin() == c.Login() && strings.Contains(cm.GetBody(), marker) {
-			return cm.GetHTMLURL(), nil
+	for page := 1; page > 0; {
+		opts.Page = page
+		recent, resp, err := c.writeGH.Issues.ListComments(ctx, owner, repo, number, opts)
+		if err != nil {
+			return "", fmt.Errorf("check for an earlier comment: %w", err)
 		}
+		for _, cm := range recent {
+			if cm.GetUser().GetLogin() == c.Login() && strings.Contains(cm.GetBody(), marker) {
+				return cm.GetHTMLURL(), nil
+			}
+		}
+		page = resp.NextPage
 	}
 	posted, err := c.PostComment(ctx, owner, repo, number, strings.TrimSpace(body)+"\n\n"+marker)
 	if err != nil {
@@ -78,6 +85,9 @@ func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int
 	}
 	return posted.HTMLURL, nil
 }
+
+// ErrUnknownLabel is returned for labels the repository does not have or Looper may not touch.
+var ErrUnknownLabel = errors.New("no such label in this repository")
 
 // ChangeLabels adds each label, or removes it when it starts with "-". GitHub would silently
 // create an unknown label, so those are refused.
@@ -93,7 +103,7 @@ func (c *Client) ChangeLabels(ctx context.Context, owner, repo string, number in
 	for _, l := range labels {
 		name, removing := strings.CutPrefix(strings.TrimSpace(l), "-")
 		if !slices.ContainsFunc(known, func(k Label) bool { return k.Name == name }) {
-			return fmt.Errorf("no label named %q in this repository", name)
+			return fmt.Errorf("%w: %q", ErrUnknownLabel, name)
 		}
 		if removing {
 			remove = append(remove, name)
@@ -141,23 +151,4 @@ func (c *Client) labels(ctx context.Context, owner, repo string) ([]Label, error
 		}
 		opts.Page = resp.NextPage
 	}
-}
-
-// issueComments returns the repo's 100 newest issue and PR comments, oldest first, by number.
-func (c *Client) issueComments(ctx context.Context, owner, repo string) (map[int][]CommentSummary, error) {
-	page, _, err := c.gh.Issues.ListComments(ctx, owner, repo, 0, &gh.IssueListCommentsOptions{
-		Sort: gh.Ptr("created"), Direction: gh.Ptr("desc"), ListOptions: gh.ListOptions{PerPage: 100},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list recent comments: %w", err)
-	}
-	out := map[int][]CommentSummary{}
-	for _, cm := range slices.Backward(page) {
-		var n int
-		if _, err := fmt.Sscanf(cm.GetIssueURL()[strings.LastIndex(cm.GetIssueURL(), "/")+1:], "%d", &n); err != nil {
-			continue
-		}
-		out[n] = append(out[n], CommentSummary{ID: cm.GetID(), Author: cm.GetUser().GetLogin(), Body: clip(cm.GetBody(), snapshotBody), CreatedAt: cm.GetCreatedAt().Time})
-	}
-	return out, nil
 }

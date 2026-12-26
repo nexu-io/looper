@@ -10,11 +10,10 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// RepoSnapshot is what the steward sees when it decides what to do next.
+// RepoSnapshot is a repository now. What people wrote is in the ledger, not here.
 type RepoSnapshot struct {
 	Description   string         `json:"description"`
 	DefaultBranch string         `json:"defaultBranch"`
-	Goals         string         `json:"goals,omitempty"` // LOOPER.md on the default branch
 	OpenPRs       []PRState      `json:"openPullRequests"`
 	OpenIssues    []IssueSummary `json:"openIssues"`
 	Labels        []Label        `json:"labels"`    // every label that exists here
@@ -26,7 +25,6 @@ type RepoSnapshot struct {
 type PRState struct {
 	Number         int               `json:"number"`
 	Title          string            `json:"title"`
-	Body           string            `json:"body"`
 	Author         string            `json:"author"`
 	Draft          bool              `json:"draft"`
 	Base           string            `json:"base"`
@@ -36,15 +34,19 @@ type PRState struct {
 	Files          []string          `json:"files"`
 	Checks         []CheckRunSummary `json:"checks"`
 	Labels         []string          `json:"labels,omitempty"`
-	Comments       []CommentSummary  `json:"comments"` // on lines of code
-	Conversation   []CommentSummary  `json:"conversation,omitempty"`
+	Comments       []CommentSummary  `json:"commentsOnCode"`
 }
 
-// PRView is what a pull request's own matter sees.
+// IssueView is an issue now.
+type IssueView struct {
+	IssueSummary
+	RepoLabels []Label `json:"repositoryLabels"`
+}
+
+// PRView is a pull request now.
 type PRView struct {
 	PRState
 	State      string        `json:"state"` // open, closed or merged
-	Goals      string        `json:"-"`     // the repository's; shown in its brief
 	RepoLabels []Label       `json:"repositoryLabels"`
 	Neighbours []PRNeighbour `json:"otherOpenPullRequests"`
 }
@@ -85,10 +87,6 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		Description: r.GetDescription(), DefaultBranch: r.GetDefaultBranch(), TakenAt: time.Now().UTC(),
 		OpenPRs: []PRState{}, OpenIssues: []IssueSummary{},
 	}
-	if s.Goals, err = c.goals(ctx, owner, repo); err != nil {
-		return nil, err
-	}
-
 	items, err := c.ListOpenIssues(ctx, owner, repo, snapshotItems)
 	if err != nil {
 		return nil, err
@@ -97,14 +95,9 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 	if s.Labels, err = c.labels(ctx, owner, repo); err != nil {
 		return nil, err
 	}
-	comments, err := c.issueComments(ctx, owner, repo)
-	if err != nil {
-		return nil, err
-	}
 	for _, it := range items {
 		if !it.IsPullRequest {
-			it.Body = clip(it.Body, snapshotBody)
-			it.Recent = lastComments(comments[it.Number])
+			it.Body = ""
 			s.OpenIssues = append(s.OpenIssues, it)
 			continue
 		}
@@ -116,13 +109,13 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("snapshot PR #%d", it.Number), err)
 		}
-		s.OpenPRs = append(s.OpenPRs, prState(m, comments[it.Number]))
+		s.OpenPRs = append(s.OpenPRs, prState(m))
 	}
 	return s, nil
 }
 
-// goals reads LOOPER.md on the default branch, or returns "" if there is none.
-func (c *Client) goals(ctx context.Context, owner, repo string) (string, error) {
+// Goals reads LOOPER.md on the default branch, or returns "" if there is none.
+func (c *Client) Goals(ctx context.Context, owner, repo string) (string, error) {
 	file, _, resp, err := c.gh.Repositories.GetContents(ctx, owner, repo, "LOOPER.md", &gh.RepositoryContentGetOptions{})
 	if resp != nil && resp.StatusCode == http.StatusNotFound {
 		return "", nil
@@ -140,16 +133,16 @@ func (c *Client) goals(ctx context.Context, owner, repo string) (string, error) 
 	return text, nil
 }
 
-func prState(m *PRMetadata, conversation []CommentSummary) PRState {
+func prState(m *PRMetadata) PRState {
 	p := PRState{
-		Number: m.Number, Title: m.Title, Body: clip(m.Body, snapshotBody), Author: m.Author, Draft: m.IsDraft,
+		Number: m.Number, Title: m.Title, Author: m.Author, Draft: m.IsDraft,
 		Base: m.BaseRefName, HeadBranch: m.HeadRefName, HeadSHA: m.HeadRefOID, MergeableState: m.MergeableState,
-		Checks: m.CheckRuns, Labels: m.Labels, Conversation: lastComments(conversation),
+		Checks: m.CheckRuns, Labels: m.Labels,
 	}
 	for _, f := range m.Files[:min(len(m.Files), snapshotFiles)] {
 		p.Files = append(p.Files, f.Filename)
 	}
-	for _, cm := range lastComments(m.UnresolvedComments) {
+	for _, cm := range m.UnresolvedComments[max(0, len(m.UnresolvedComments)-snapshotComment):] {
 		cm.Body = clip(cm.Body, snapshotBody)
 		p.Comments = append(p.Comments, cm)
 	}
@@ -162,16 +155,9 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	if err != nil {
 		return nil, err
 	}
-	comments, err := c.issueComments(ctx, owner, repo)
-	if err != nil {
-		return nil, err
-	}
-	v := &PRView{PRState: prState(m, comments[number]), State: m.State, Neighbours: []PRNeighbour{}}
+	v := &PRView{PRState: prState(m), State: m.State, Neighbours: []PRNeighbour{}}
 	if m.Merged {
 		v.State = "merged"
-	}
-	if v.Goals, err = c.goals(ctx, owner, repo); err != nil {
-		return nil, err
 	}
 	if v.RepoLabels, err = c.labels(ctx, owner, repo); err != nil {
 		return nil, err
@@ -207,8 +193,32 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	return v, nil
 }
 
-func lastComments(cs []CommentSummary) []CommentSummary {
-	return cs[max(0, len(cs)-snapshotComment):]
+// ViewIssue reads one issue.
+func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) (*IssueView, error) {
+	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		return nil, fmt.Errorf("get issue: %w", err)
+	}
+	v := &IssueView{IssueSummary: issueSummary(it)}
+	v.Body = "" // the ledger has it
+	v.RepoLabels, err = c.labels(ctx, owner, repo)
+	return v, err
+}
+
+// OpenState says whether an issue or pull request is open, and a pull request's current commit.
+func (c *Client) OpenState(ctx context.Context, owner, repo string, number int) (open, pull bool, head string, err error) {
+	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		return false, false, "", fmt.Errorf("get #%d: %w", number, err)
+	}
+	if open = it.GetState() == "open"; !it.IsPullRequest() {
+		return open, false, "", nil
+	}
+	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
+	if err != nil {
+		return false, true, "", fmt.Errorf("get pull request #%d: %w", number, err)
+	}
+	return pr.GetState() == "open", true, pr.GetHead().GetSHA(), nil
 }
 
 const permissionTTL = time.Hour

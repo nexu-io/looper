@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// AskRequest is one read-only question to the model with a JSON-schema answer.
+// AskRequest is one question to the model with a JSON-schema answer. The model can read the files in Cwd and nothing else.
 type AskRequest struct {
 	Instructions string
 	Prompt       string
@@ -22,7 +22,7 @@ type AskRequest struct {
 func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) (int64, error) {
 	ephemeral := true
 	th, err := c.StartThread(ctx, ThreadStartParams{
-		Cwd: req.Cwd, ApprovalPolicy: ApprovalUntrusted, ApprovalsReviewer: ReviewerUser,
+		Cwd: req.Cwd, ApprovalPolicy: ApprovalNever, ApprovalsReviewer: ReviewerUser,
 		DeveloperInstructions: req.Instructions, Ephemeral: &ephemeral, Model: req.Model,
 	})
 	if err != nil {

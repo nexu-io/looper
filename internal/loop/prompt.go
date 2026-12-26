@@ -1,0 +1,149 @@
+package loop
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"restate-looper/internal/ledger"
+)
+
+// Present is a matter as GitHub shows it now.
+type Present struct {
+	Goals  string            // LOOPER.md, or what stands in for it
+	You    string            // the account Looper posts as
+	People map[string]string // login -> repository permission
+	Now    any               // shown as JSON
+	Head   string            // the current commit of a pull request
+}
+
+const (
+	promptFacts = 60_000 // bytes of facts put in front of the model; it can look up the rest
+	promptFact  = 6_000  // bytes of one fact
+)
+
+// prompt shows the matter's facts, oldest first so that most of it stays the same from one look
+// to the next, and then the present.
+func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error) {
+	isNew := map[string]bool{}
+	for _, f := range st.news {
+		isNew[f.ID] = true
+	}
+	var shown, who []string
+	room, left := promptFacts, 0
+	for _, e := range slices.Backward(st.entries) {
+		// New words and the last judgment are never dropped. CI results are, because the present shows them.
+		must := isNew[e.ID] && !isCI(e.Kind) || st.last != nil && e.ID == st.lastAt.ID
+		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || (room <= 0 && !must) {
+			left++
+			continue
+		}
+		f, err := l.Ledger.Read(m, e)
+		if err != nil {
+			return "", "", err
+		}
+		s := render(f, isNew[f.ID])
+		room -= len(s)
+		shown = append(shown, s)
+		if f.By != "looper" && !slices.Contains(who, f.By) {
+			who = append(who, f.By)
+		}
+	}
+	slices.Reverse(shown)
+	present, err := l.World.Present(l.ctx, m, who)
+	if err != nil {
+		return "", "", err
+	}
+	if err := l.writeIndex(m.Repo); err != nil {
+		return "", "", err
+	}
+
+	folder := "repo"
+	if m.Number != 0 {
+		folder = fmt.Sprint(m.Number)
+	}
+	acts := []string{"note"}
+	if m.Number != 0 {
+		acts = append(acts, "review")
+		if l.World.CanAct(m.Repo) {
+			acts = append(acts, publicActions...)
+		}
+	}
+	now, err := json.Marshal(map[string]any{"you": present.You, "people": present.People, "actionsThatHappen": acts, "github": present.Now})
+	if err != nil {
+		return "", "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
+	if left > 0 {
+		fmt.Fprintf(&b, "(%d facts, older ones, CI progress or bookkeeping, are only in the folder.)\n\n", left)
+	}
+	fmt.Fprintf(&b, "%s\n# Now\n\nIt is %s. Facts marked NEW arrived since your last judgment.\n\n%s\n", strings.Join(shown, "\n"), time.Now().UTC().Format(time.RFC3339), now)
+	return b.String(), present.Head, nil
+}
+
+func render(f ledger.Fact, isNew bool) string {
+	mark := ""
+	if isNew {
+		mark = "NEW "
+	}
+	text := f.Text
+	if len(text) > promptFact {
+		text = strings.ToValidUTF8(text[:promptFact], "") + " …[the rest is in the file]"
+	}
+	head := fmt.Sprintf("## %s%s %s by %s", mark, f.At.UTC().Format("2006-01-02 15:04"), f.Kind, f.By)
+	if f.Link != "" {
+		head += " " + f.Link
+	}
+	return head + "\n" + text + "\n"
+}
+
+// writeIndex makes one line per issue and pull request, so the model can see what exists. It is
+// written fresh each time and never read by code.
+func (l *Loop) writeIndex(repo string) error {
+	l.waking.Lock()
+	defer l.waking.Unlock()
+	matters, err := l.Ledger.Matters(repo)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, m := range matters {
+		entries, err := l.Ledger.Entries(m)
+		if err != nil {
+			return err
+		}
+		if m.Number == 0 || len(entries) == 0 {
+			continue
+		}
+		title, state := entries[0], "open"
+		for _, e := range entries {
+			switch e.Kind {
+			case "opened":
+				title = e
+			case "closed", "merged":
+				state = e.Kind
+			case "reopened":
+				state = "open"
+			}
+		}
+		f, err := l.Ledger.Read(m, title)
+		if err != nil {
+			return err
+		}
+		first, _, _ := strings.Cut(f.Text, "\n")
+		fmt.Fprintf(&b, "#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries))
+	}
+	path := filepath.Join(l.Ledger.RepoDir(repo), "index.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".tmp", []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestActInNeverUsesAPersonalToken(t *testing.T) {
@@ -70,7 +71,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", "hello"); err != nil || url != "first" {
+		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", time.Now(), "hello"); err != nil || url != "first" {
 			t.Fatalf("comment: %q %v", url, err)
 		}
 	}
@@ -87,7 +88,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		t.Fatalf("writes %q", writes)
 	}
 
-	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", "hello"); !errors.Is(err, ErrWriteBlocked) {
+	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", time.Now(), "hello"); !errors.Is(err, ErrWriteBlocked) {
 		t.Fatalf("commented in another repository: %v", err)
 	}
 	if c.CanAct("") {
@@ -105,5 +106,37 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		if _, err := c.writeGH.Do(ctx, r, nil); !errors.Is(err, ErrWriteBlocked) {
 			t.Errorf("%s %s was not blocked: %v", req[0], req[1], err)
 		}
+	}
+}
+
+// Between a comment and the retry that looks for it, a busy thread can fill many pages.
+func TestCommentOnceLooksThroughAllPages(t *testing.T) {
+	t.Parallel()
+	posts := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/app/"):
+			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+		case r.URL.Path == "/repos/o/r/installation":
+			_, _ = io.WriteString(w, `{"id":1}`)
+		case r.Method == http.MethodPost:
+			posts++
+			_, _ = io.WriteString(w, `{}`)
+		case r.URL.Query().Get("page") == "2":
+			_, _ = io.WriteString(w, `[{"body":"x <!-- looper:k -->","html_url":"there","user":{"login":"bot[bot]"}}]`)
+		default:
+			w.Header().Set("Link", "<"+srv.URL+r.URL.Path+`?page=2>; rel="next"`)
+			_, _ = io.WriteString(w, `[{"body":"other","user":{"login":"ann"}}]`)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if url, err := c.CommentOnce(ctx, "o", "r", 5, "k", time.Now(), "x"); err != nil || url != "there" || posts != 0 {
+		t.Fatal(url, err, posts)
 	}
 }
