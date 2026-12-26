@@ -160,30 +160,40 @@ func (c *Client) ChangeLabel(ctx context.Context, owner, repo string, ch *LabelC
 		raw, _ := json.Marshal(edit)
 		return fmt.Sprintf("changed %q: %s", from.Name, raw), c.writeLabel(ctx, http.MethodPatch, owner, repo, from.Name, edit)
 	}
-	// Merge. from is gone if this was interrupted after removing it.
-	if from != nil {
-		items, err := c.labelled(ctx, owner, repo, from.Name)
-		if err != nil {
+	// Merge. The target comes first: if GitHub refuses the new fields, nothing was moved or removed.
+	if len(edit) > 0 {
+		if err := c.writeLabel(ctx, http.MethodPatch, owner, repo, to.Name, edit); err != nil {
 			return "", err
 		}
-		for _, it := range items {
-			if slices.ContainsFunc(it.Labels, func(l *gh.Label) bool { return strings.EqualFold(l.GetName(), to.Name) }) {
-				continue
-			}
-			if _, _, err := c.writeGH.Issues.AddLabelsToIssue(ctx, owner, repo, it.GetNumber(), []string{to.Name}); err != nil {
-				return "", fmt.Errorf("move #%d to %s: %w", it.GetNumber(), to.Name, err)
+	}
+	if from != nil { // nil if this was interrupted after removing it
+		for range 2 { // moving many takes a while; look again for what got the label meanwhile
+			if err := c.moveLabel(ctx, owner, repo, from.Name, to.Name); err != nil {
+				return "", err
 			}
 		}
 		if err := c.removeLabel(ctx, owner, repo, from); err != nil {
 			return "", err
 		}
 	}
-	if len(edit) > 0 {
-		if err := c.writeLabel(ctx, http.MethodPatch, owner, repo, to.Name, edit); err != nil {
-			return "", err
+	return fmt.Sprintf("everything labelled %q is now labelled %q", ch.Name, to.Name), nil
+}
+
+// moveLabel gives everything labelled from the label to as well.
+func (c *Client) moveLabel(ctx context.Context, owner, repo, from, to string) error {
+	items, err := c.labelled(ctx, owner, repo, from)
+	if err != nil {
+		return err
+	}
+	for _, it := range items {
+		if slices.ContainsFunc(it.Labels, func(l *gh.Label) bool { return strings.EqualFold(l.GetName(), to) }) {
+			continue
+		}
+		if _, _, err := c.writeGH.Issues.AddLabelsToIssue(ctx, owner, repo, it.GetNumber(), []string{to}); err != nil {
+			return fmt.Errorf("move #%d to %s: %w", it.GetNumber(), to, err)
 		}
 	}
-	return fmt.Sprintf("everything labelled %q is now labelled %q", ch.Name, to.Name), nil
+	return nil
 }
 
 func (c *Client) writeLabel(ctx context.Context, method, owner, repo, name string, fields map[string]string) error {

@@ -18,7 +18,9 @@ type labelHub struct {
 	labels map[string]map[string]string // lowercase name -> fields
 	on     map[int][]string             // lowercase
 	writes int
-	failAt int // this write is lost, 0 for none
+	failAt int    // this write is lost, 0 for none
+	done   bool   // it was carried out and only the answer is lost
+	moving func() // before the first label is put on something
 }
 
 func (h *labelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -35,6 +37,11 @@ func (h *labelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodGet {
 		if h.writes++; h.writes == h.failAt {
+			if h.done {
+				h.failAt = 0
+				h.writes--
+				h.ServeHTTP(httptest.NewRecorder(), r)
+			}
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
@@ -87,6 +94,10 @@ func (h *labelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case one && r.Method == http.MethodPatch:
 		in := map[string]string{}
 		_ = json.NewDecoder(r.Body).Decode(&in)
+		if in["color"] == "red" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
 		l, to := h.labels[name], name
 		if in["new_name"] != "" {
 			l["name"], to = in["new_name"], strings.ToLower(in["new_name"])
@@ -114,6 +125,10 @@ func (h *labelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if _, err := fmt.Sscanf(rest, "issues/%d/labels", &number); err != nil {
 			w.WriteHeader(http.StatusTeapot)
 			return
+		}
+		if h.moving != nil {
+			h.moving()
+			h.moving = nil
 		}
 		var in []string
 		_ = json.NewDecoder(r.Body).Decode(&in)
@@ -171,8 +186,10 @@ func TestChangeLabel(t *testing.T) {
 			}},
 	} {
 		// Losing any of the writes and trying again ends the same, and so does doing it twice.
-		for failAt := range 6 {
+		for try := range 12 {
+			failAt := try / 2
 			h, c := newLabelHub(t)
+			h.done = try%2 == 1
 			before, err := c.LabelsBefore(t.Context(), "o", "r", &tc.change)
 			if err != nil || !strings.Contains(before, `"before":`+tc.before) || h.writes != 0 {
 				t.Fatalf("%s: record %s %v", name, before, err)
@@ -236,5 +253,18 @@ func TestLabelChangesSeeEachOther(t *testing.T) {
 	looked, err := c.countUses(t.Context(), "o", "r", labels)
 	if err != nil || looked != 4 || *labels[0].Uses != 4 || *labels[1].Uses != 0 {
 		t.Fatal(looked, err, h)
+	}
+}
+
+func TestAMergeLosesNothing(t *testing.T) {
+	t.Parallel()
+	h, c := newLabelHub(t)
+	as := h.String()
+	if _, err := c.ChangeLabel(t.Context(), "o", "r", &LabelChange{Name: "kind/bug", NewName: "bug", Color: "red"}); err == nil || h.String() != as {
+		t.Fatalf("refused, yet something changed: %v %s", err, h)
+	}
+	h.moving = func() { h.on[7] = []string{"kind/bug"} } // somebody uses the old label meanwhile
+	if _, err := c.ChangeLabel(t.Context(), "o", "r", &LabelChange{Name: "kind/bug", NewName: "bug"}); err != nil || !slices.Equal(h.on[7], []string{"bug"}) {
+		t.Fatal(err, h)
 	}
 }
