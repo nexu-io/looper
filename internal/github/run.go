@@ -11,10 +11,10 @@ import (
 	"time"
 )
 
-// runCode is a branch with one workflow, .github/workflows/run-code.yml, and nothing else. It gets
+// RunCode is a branch with one workflow, .github/workflows/run-code.yml, and nothing else. It gets
 // no secrets and no permissions, and what is cached there reaches no other branch.
 const (
-	runCode     = "run-code"
+	RunCode     = "run-code"
 	runCodePath = "actions/workflows/run-code.yml/dispatches"
 )
 
@@ -28,7 +28,7 @@ func (c *Client) RunCode(ctx context.Context, slug, commit, base, script string)
 	}
 	owner, repo, _ := strings.Cut(c.runIn, "/")
 	req, err := c.writeGH.NewRequest(http.MethodPost, fmt.Sprintf("repos/%s/%s", c.runIn, runCodePath), map[string]any{
-		"ref": runCode, "return_run_details": true,
+		"ref": RunCode, "return_run_details": true,
 		"inputs": map[string]string{"repository": slug, "commit": commit, "base": base, "script": script},
 	})
 	if err != nil {

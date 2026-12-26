@@ -327,6 +327,8 @@ func TestEventsThatRepeatOthers(t *testing.T) {
 		{"push", `{"ref":"refs/heads/feat/x","after":"a","sender":{"login":"ann"}`},
 		{"push", `{"ref":"refs/heads/gh-readonly-queue/main/pr-7-abc","after":"b","sender":{"login":"github-merge-queue[bot]"}`},
 		{"check_run", `{"action":"completed","sender":{"login":"ann"},"check_run":{"name":"Looper","status":"completed","conclusion":"success","app":{"slug":"looper"},"pull_requests":[]}`},
+		{"check_run", `{"action":"completed","check_run":{"name":"run","status":"completed","conclusion":"failure","check_suite":{"head_branch":"run-code"},"pull_requests":[]}`},
+		{"check_suite", `{"action":"completed","check_suite":{"status":"completed","conclusion":"failure","head_branch":"run-code","pull_requests":[]}`},
 	} {
 		if _, err := c.Receive(e.event, fmt.Sprint(i), []byte(e.body+`,"repository":{"full_name":"nexu-io/looper","default_branch":"main"}}`), time.Now()); err != nil {
 			t.Fatal(err)

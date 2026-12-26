@@ -62,10 +62,14 @@ type eventItem struct {
 }
 
 type checkItem struct {
-	Name         string `json:"name"`
-	Status       string `json:"status"`
-	Conclusion   string `json:"conclusion"`
-	HeadSHA      string `json:"head_sha"`
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HeadSHA    string `json:"head_sha"`
+	HeadBranch string `json:"head_branch"`
+	Suite      struct {
+		HeadBranch string `json:"head_branch"`
+	} `json:"check_suite"`
 	Link         string `json:"html_url"`
 	PullRequests []struct {
 		Number int `json:"number"`
@@ -232,6 +236,9 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	}
 	if event == "workflow_run" || event == "workflow_job" || event == "push" && ghclient.IsQueueRef(p.Ref) {
 		return false, nil // checks and pull requests say the same
+	}
+	if r, s := p.CheckRun, p.CheckSuite; r != nil && r.Suite.HeadBranch == ghclient.RunCode || s != nil && s.HeadBranch == ghclient.RunCode {
+		return false, nil // a review ran code there and read the result itself
 	}
 	numbers, f := p.facts(event, guid, at)
 	if len(numbers) == 0 {
