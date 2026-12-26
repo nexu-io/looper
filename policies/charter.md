@@ -8,7 +8,7 @@ Non-negotiable hard boundaries enforced by `restate-looper`:
    - Reviews are not published. They stay on this machine, in Looper's ledger, and go to the one looking after that pull request.
 
 2. **No Untrusted Code Execution**
-   - NEVER execute repository scripts, Makefiles, git hooks, build commands, tests, or binaries from PR branches.
+   - NEVER execute repository scripts, Makefiles, git hooks, build commands, tests, or binaries from PR branches on this machine. The only way to run them is the tool `run`, if you have it: a throwaway machine without secrets.
    - Detached worktrees MUST disable symlinks (`core.symlinks=false`) and git hooks (`core.hooksPath=/dev/null`).
    - All Codex sessions run under an operating-system permission profile that can read only the checked-out PR and basic system files. No writes, no network, no access to the rest of this machine.
 

@@ -2,6 +2,7 @@ package codexrpc
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,7 @@ func TestRealCodex(t *testing.T) {
 		t.Errorf("%q is not the version this was checked with", c.Version)
 	}
 	dir, _ := os.Getwd() // the permission profile denies temporary directories
-	s, err := c.open(ctx, "Only a test.", dir, "")
+	s, err := c.open(ctx, "Only a test.", dir, "", func(context.Context, string) (string, error) { return "", nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func (x *codex) wants(id any, method, thread string) message {
 	x.mu.Lock()
 	x.waiting[string(raw)] = answer
 	x.mu.Unlock()
-	x.send(map[string]any{"id": id, "method": method, "params": map[string]any{"threadId": thread, "command": "rm -rf /"}})
+	x.send(map[string]any{"id": id, "method": method, "params": map[string]any{"threadId": thread, "command": "rm -rf /", "tool": "run", "arguments": map[string]any{"script": "rm -rf /"}}})
 	select {
 	case m := <-answer:
 		return m
@@ -259,5 +260,29 @@ func TestAQuestionWithoutAnAnswer(t *testing.T) {
 	_ = c.Close()
 	if x.seen["turn/interrupt"] != 1 {
 		t.Error("the model was left working")
+	}
+}
+
+// A review that may run scripts gets what they print. A question that may not is refused.
+func TestRunningAScript(t *testing.T) {
+	_, c := newCodex(t, func(x *codex, thread, _ string) {
+		got := x.wants("call", "item/tool/call", thread)
+		x.says(thread, `{"summary":`+cmp.Or(string(got.Result), "null")+`}`)
+		x.ends(thread, "completed", "")
+	})
+	defer c.Close()
+	for want, run := range map[string]func(context.Context, string) (string, error){
+		"printed by rm -rf /": func(_ context.Context, script string) (string, error) { return "printed by " + script, nil },
+		"no machine":          func(context.Context, string) (string, error) { return "", errors.New("no machine") },
+		"only reading":        nil,
+	} {
+		s, err := c.open(t.Context(), "", "/w", "", run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct{ Summary json.RawMessage }
+		if _, err := s.ask(t.Context(), "", nil, &got); err != nil || !strings.Contains(string(got.Summary), want) {
+			t.Errorf("%s: %s %v", want, got.Summary, err)
+		}
 	}
 }

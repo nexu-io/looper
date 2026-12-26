@@ -24,6 +24,9 @@ type ReviewRequest struct {
 	BaseRef      string
 	WorktreePath string // has the whole diff in .looper.diff
 	Diff         string // at least its beginning
+
+	// Run runs a script against the commit, away from this machine. Without it reviews only read.
+	Run func(ctx context.Context, script string) (string, error) `json:"-"`
 }
 
 // ReviewFinding is one problem.
@@ -74,8 +77,8 @@ var reviewSchema = json.RawMessage(`{
   }
 }`)
 
-// reviewTimeout is far above a normal review (about a minute) and only catches a dead session.
-const reviewTimeout = 15 * time.Minute
+// reviewTimeout is far above a normal review (minutes, if it runs something) and only catches a dead session.
+const reviewTimeout = 45 * time.Minute
 
 // Review reviews a pull request in a session of its own and returns the tokens used.
 func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, model string) (*Opinion, int64, error) {
@@ -89,7 +92,7 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
-	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model)
+	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model, req.Run)
 	if err != nil {
 		return nil, 0, err
 	}

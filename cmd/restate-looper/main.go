@@ -73,6 +73,7 @@ func runServe(args []string) (err error) {
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
+	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
@@ -121,7 +122,7 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	client, err := ghclient.NewClient(ghclient.ClientConfig{
-		App: app, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","),
+		App: app, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
 	})
 	if err != nil {
 		return err
@@ -145,7 +146,7 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
-	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder)
+	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "")
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}
