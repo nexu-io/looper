@@ -119,6 +119,7 @@ func buildAppManifest(name, webhookURL string, port int, callbackURL ...string) 
 			"issues":        "write",
 			"pull_requests": "write",
 			"checks":        "write",
+			"actions":       "write", // to run failed checks again
 			"statuses":      "read",
 			"metadata":      "read",
 		},

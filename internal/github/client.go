@@ -95,6 +95,8 @@ type CommentSummary struct {
 	Body            string    `json:"body"`
 	CreatedAt       time.Time `json:"createdAt"`
 	IsReviewComment bool      `json:"isReviewComment"`
+	ReplyTo         int64     `json:"replyTo,omitempty"`
+	Resolved        bool      `json:"resolved,omitempty"`
 }
 
 // PRMetadata holds read-only pull request metadata, checks, files, and active comments.
@@ -142,13 +144,6 @@ type IssueSummary struct {
 	Comments      int       `json:"comments"`
 	CreatedAt     time.Time `json:"createdAt"`
 	UpdatedAt     time.Time `json:"updatedAt"`
-}
-
-// PublishedComment represents the response from GitHub after creating an issue/PR comment.
-type PublishedComment struct {
-	ID        int64     `json:"id"`
-	HTMLURL   string    `json:"htmlUrl"`
-	CreatedAt time.Time `json:"createdAt"`
 }
 
 // Client is a GitHub REST client backed by go-github/v68, ghinstallation/v2 (when configured),
@@ -628,30 +623,12 @@ func issueSummary(iss *gh.Issue) IssueSummary {
 	}
 }
 
-// PostComment publishes an issue or pull request comment on GitHub.
-// Strictly gated behind Shadow == false; returns ErrWriteBlocked in shadow mode.
-func (c *Client) PostComment(ctx context.Context, owner, repo string, issueNum int, body string) (*PublishedComment, error) {
-	if c.Shadow && !c.CanAct(owner+"/"+repo) {
-		return nil, fmt.Errorf("%w: PostComment on %s/%s#%d requires Shadow == false", ErrWriteBlocked, owner, repo, issueNum)
+// Login is the account Looper's comments appear under, or "" without a GitHub App.
+func (c *Client) Login() string {
+	if c.appCreds == nil || c.appCreds.Slug == "" {
+		return ""
 	}
-	if owner == "" || repo == "" || issueNum <= 0 {
-		return nil, fmt.Errorf("invalid issue coordinates: owner=%q repo=%q issue=%d", owner, repo, issueNum)
-	}
-	if strings.TrimSpace(body) == "" {
-		return nil, errors.New("comment body must not be empty")
-	}
-
-	created, _, err := c.writeGH.Issues.CreateComment(ctx, owner, repo, issueNum, &gh.IssueComment{
-		Body: gh.Ptr(body),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("post comment %s/%s#%d: %w", owner, repo, issueNum, err)
-	}
-	return &PublishedComment{
-		ID:        created.GetID(),
-		HTMLURL:   created.GetHTMLURL(),
-		CreatedAt: created.GetCreatedAt().Time,
-	}, nil
+	return c.appCreds.Slug + "[bot]"
 }
 
 func (c *Client) listPRFiles(ctx context.Context, owner, repo string, prNum int) ([]ChangedFile, error) {
@@ -745,6 +722,7 @@ func (c *Client) listActiveReviewComments(ctx context.Context, owner, repo strin
 				Body:            cm.GetBody(),
 				CreatedAt:       cm.GetCreatedAt().Time,
 				IsReviewComment: true,
+				ReplyTo:         cm.GetInReplyTo(),
 			})
 		}
 		if resp == nil || resp.NextPage == 0 {

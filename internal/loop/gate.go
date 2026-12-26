@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
 
@@ -20,11 +20,12 @@ type World interface {
 	State(ctx context.Context, m ledger.Matter) (State, error)
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
+	// Needs says what a public step needs, or that it is not allowed at all.
+	Needs(m ledger.Matter, step Step) (ghclient.Needs, error)
 	// Before describes what the step will change and GitHub will not remember, so it can be undone.
 	Before(ctx context.Context, m ledger.Matter, step Step) (string, error)
-	// Act carries out a public step. key names it, so one that was already done after since is
-	// recognised and not repeated. now is the state it was checked against.
-	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, step Step) (string, error)
+	// Act carries out a public step. now is the state it was checked against.
+	Act(ctx context.Context, m ledger.Matter, now State, step Step) (string, error)
 }
 
 // State is what a step depends on.
@@ -36,15 +37,6 @@ type State struct {
 	Base     string // the branch it goes into
 	MayMerge bool   // Looper may approve and merge into this pull request's branch
 }
-
-// publicActions are visible to everyone on GitHub.
-var publicActions = []string{"reply", "ask_human", "label", "edit", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge"}
-
-// mergeActions need permission for the target branch.
-var mergeActions = []string{"approve", "merge", "cancel_merge"}
-
-// repoActions belong to the repository alone: they need one place that sees everything.
-var repoActions = []string{"open_issue", "edit_label", "edit_milestone"}
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
 // place where Looper changes anything outside.
@@ -81,27 +73,38 @@ func notDone(format string, a ...any) ledger.Fact {
 // do is the gate. It returns the outcome as a fact. An error means there is no outcome yet: the
 // step stays open and is tried again later.
 func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact, error) {
-	if strings.HasPrefix(step.Action, "edit") {
-		// An edit is not repeated blindly: people may have changed the same thing since.
-		entries, err := l.Ledger.Entries(m)
+	needs := ghclient.Nothing
+	switch step.Action {
+	case "note":
+		return l.leaveNote(m, id, step)
+	case "review":
+		if m.Number == 0 {
+			return notDone("the repository itself has no code to review; leave a note at the pull request"), nil
+		}
+	case "github":
+		if !l.World.CanAct(m.Repo) {
+			return notDone("only recorded as a proposal"), nil
+		}
+		var err error
+		if needs, err = l.World.Needs(m, step); err != nil {
+			return notDone("%v", err), nil
+		}
+		tried, unclear, err := l.before(m, st, id)
 		if err != nil {
 			return ledger.Fact{}, err
 		}
-		if slices.ContainsFunc(entries, func(e ledger.Entry) bool { return strings.HasPrefix(e.ID, id+".act.") }) {
+		if unclear && needs != ghclient.Branch { // taking a merge back is always right to do
+			return ledger.Fact{Kind: kindMovedOn, Text: "not done: it is unclear what became of an earlier step"}, nil
+		}
+		if tried && needs != ghclient.Branch {
+			// Not repeated blindly: it may have happened, and people may have changed the same thing since.
 			return ledger.Fact{Kind: kindMovedOn, Text: "GitHub gave no answer, so it may have happened, wholly or in part. See how it is now, then decide again."}, nil
 		}
-	}
-	switch {
-	case step.Action == "note":
-		return l.leaveNote(m, id, step)
-	case step.Action != "review" && !slices.Contains(publicActions, step.Action):
+		if m.Number == 0 {
+			return l.actInPublic(m, id, State{}, step)
+		}
+	default:
 		return notDone("only recorded as a proposal"), nil
-	case slices.Contains(repoActions, step.Action) && m.Number != 0:
-		return notDone("only the repository does this; leave it a note"), nil
-	case slices.Contains(repoActions, step.Action):
-		return l.actInPublic(m, id, st.lastAt.Seen, State{}, step)
-	case m.Number == 0:
-		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}
 	now, err := l.World.State(l.ctx, m)
 	switch {
@@ -109,25 +112,31 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("could not read the current state: %v", err), nil
 	case err != nil:
 		return ledger.Fact{}, err
-	case !now.Open && (step.Action != "edit" || step.IssueChange == nil || step.IssueChange.State != "open"):
-		return notDone("it is no longer open"), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
-	}
-	if step.Action == "review" {
+	case step.Action == "review" && !now.Open:
+		return notDone("it is no longer open"), nil
+	case step.Action == "review":
 		return l.askReview(m, now)
-	}
-	if slices.Contains(mergeActions, step.Action) {
-		if !now.MayMerge {
-			return notDone("only recorded as a proposal: people merge into this branch"), nil
-		}
-		if step.Action != "cancel_merge" {
-			if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
-				return notDone("%s", missing), err
-			}
+	case needs != ghclient.Nothing && !now.MayMerge:
+		return notDone("only recorded as a proposal: people merge into this branch"), nil
+	case needs == ghclient.Reviewed:
+		if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
+			return notDone("%s", missing), err
 		}
 	}
-	return l.actInPublic(m, id, st.lastAt.Seen, now, step)
+	return l.actInPublic(m, id, now, step)
+}
+
+// before reports whether a public step was already sent, on whatever day, and whether another step
+// of the same judgment has to be looked at first.
+func (l *Loop) before(m ledger.Matter, st *state, id string) (tried, unclear bool, err error) {
+	entries, err := l.Ledger.Entries(m)
+	for _, e := range entries {
+		tried = tried || strings.HasPrefix(e.ID, id+".act.")
+		unclear = unclear || e.Kind == kindMovedOn && strings.HasPrefix(e.ID, st.lastAt.ID+".")
+	}
+	return tried, unclear, err
 }
 
 func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, error) {
@@ -155,14 +164,11 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	return ledger.Fact{Kind: "note-left", Text: "left at " + to.String()}, l.Wake(to)
 }
 
-func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, now State, step Step) (ledger.Fact, error) {
-	if !l.World.CanAct(m.Repo) {
-		return notDone("only recorded as a proposal"), nil
-	}
+func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
 	// Reserved before acting, so a crash in between cannot make room for one more. Each day it is
 	// tried on counts.
 	today := time.Now().UTC().Truncate(24 * time.Hour)
-	reservation := ledger.Fact{ID: id + ".act." + today.Format(time.DateOnly), Kind: kindActing, Text: step.Action}
+	reservation := ledger.Fact{ID: id + ".act." + today.Format(time.DateOnly), Kind: kindActing}
 	reserved, err := l.Ledger.Has(m, reservation.ID)
 	if err == nil && !reserved {
 		var before string
@@ -173,7 +179,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, now Stat
 		if err != nil {
 			return ledger.Fact{}, err
 		}
-		reservation.Text = strings.TrimSpace(step.Action + "\n" + before)
+		reservation.Text = before
 		one := func(kind string) int { return map[string]int{kindActing: 1}[kind] }
 		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, l.PublicPerDay, one)
 	}
@@ -183,14 +189,14 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, now Stat
 	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
-	outcome, err := l.World.Act(l.ctx, m, id, since, now, step)
+	outcome, err := l.World.Act(l.ctx, m, now, step)
 	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}
 	if err != nil {
 		return ledger.Fact{}, errors.Join(errUnsure, err)
 	}
-	return ledger.Fact{Kind: "did-" + strings.ReplaceAll(step.Action, "_", "-"), Text: outcome}, nil
+	return ledger.Fact{Kind: "did-" + step.Action, Text: outcome}, nil
 }
 
 // errUnsure: GitHub may still be working on it, so look for the result later instead of asking again at once.

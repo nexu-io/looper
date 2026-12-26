@@ -33,8 +33,8 @@ type fake struct {
 	actOff  bool
 	base    string
 	noMerge bool           // people merge into this branch
-	acted   []string       // action@commit
-	posted  map[string]int // by key
+	acted   []string       // path@commit
+	posted  map[string]int // matter and text -> how often
 	paid    int            // reviews that were run
 	asked   map[ledger.Matter][]string
 	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
@@ -71,13 +71,24 @@ func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
 	return "as it was before " + s.Text, f.cut()
 }
-func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, now State, s Step) (string, error) {
+func (f *fake) Needs(_ ledger.Matter, s Step) (ghclient.Needs, error) {
+	switch s.Request.Path {
+	case "merge", "approve":
+		return ghclient.Reviewed, nil
+	case "cancel":
+		return ghclient.Branch, nil
+	case "impossible":
+		return ghclient.Nothing, errors.New("no rule allows it")
+	}
+	return ghclient.Nothing, nil
+}
+func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
 	}
 	f.mu.Lock()
-	f.acted = append(f.acted, s.Action+"@"+now.Head)
-	f.posted[m.String()+" "+key] = 1 // CommentOnce recognises the key in one thread
+	f.acted = append(f.acted, s.Request.Path+"@"+now.Head)
+	f.posted[m.String()+" "+s.Text]++
 	f.mu.Unlock()
 	return "done", f.cut()
 }
@@ -191,6 +202,12 @@ func quietRepo(f *fake) {
 	}
 }
 
+// ask is a request to GitHub; say is one that posts text.
+func ask(path string) Step { return Step{Action: "github", Request: &ghclient.Request{Path: path}} }
+func say(text string) Step {
+	return Step{Action: "github", Text: text, Request: &ghclient.Request{Path: "comments"}}
+}
+
 func review(text string) Judgment { return Judgment{Steps: []Step{{Action: "review", Text: text}}} }
 
 func (f *fake) prompts(m ledger.Matter) []string {
@@ -208,8 +225,15 @@ func (f *fake) judgments() (n int) {
 	return n
 }
 func (f *fake) lookedAt() int { f.mu.Lock(); defer f.mu.Unlock(); return len(f.asked) }
-func (f *fake) public() int   { f.mu.Lock(); defer f.mu.Unlock(); return len(f.posted) }
-func (f *fake) reviews() int  { f.mu.Lock(); defer f.mu.Unlock(); return f.paid }
+func (f *fake) public() (n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, times := range f.posted {
+		n += times
+	}
+	return n
+}
+func (f *fake) reviews() int { f.mu.Lock(); defer f.mu.Unlock(); return f.paid }
 
 // The power can go at any write and around any call to the outside. Whatever the moment, after
 // a restart everything happens, and nothing public happens twice.
@@ -223,10 +247,20 @@ func TestPowerCutAnywhere(t *testing.T) {
 					switch {
 					case m == home:
 						return Judgment{Assessment: "ok"}, nil
+					case strings.Contains(prompt, "GitHub gave no answer"): // so look what is missing
+						var j Judgment
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						for _, text := range []string{"hi", "bye"} {
+							if f.posted[pr.String()+" "+text] == 0 {
+								j.Steps = append(j.Steps, say(text))
+							}
+						}
+						return j, nil
 					case strings.Contains(prompt, `"verdict": "approve"`):
 						return Judgment{Assessment: "ready"}, nil
 					}
-					return Judgment{Steps: []Step{{Action: "reply", Text: "hi"}, {Action: "note", To: "repo", Text: "look"}, {Action: "review", Text: "focus"}, {Action: "label", Labels: []string{"x"}}}}, nil
+					return Judgment{Steps: []Step{say("hi"), {Action: "note", To: "repo", Text: "look"}, {Action: "review", Text: "focus"}, say("bye")}}, nil
 				}
 				quietRepo(f)
 				f.add(nil, pr, "c1", "comment", "please look")
@@ -268,8 +302,8 @@ func TestPowerCutAnywhere(t *testing.T) {
 				_, stop := f.run()
 				pass(30 * time.Minute)
 				stop()
-				if f.public() != 2 {
-					t.Errorf("public steps: %v", f.public())
+				if f.public() != 2 || len(f.posted) != 2 {
+					t.Errorf("public steps: %v", f.posted)
 				}
 				if f.count(home, kindNote) != 1 || f.count(home, kindJudgment) != 2 {
 					t.Errorf("repository: %v", f.kinds(home))
@@ -277,7 +311,7 @@ func TestPowerCutAnywhere(t *testing.T) {
 				if f.count(pr, kindReview) != 1 || f.count(pr, kindReviewFailed) != 0 || f.reviews() > 2 {
 					t.Errorf("reviews: paid %d, %v", f.reviews(), f.kinds(pr))
 				}
-				if f.count(pr, kindJudgment) != 2 || f.count(pr, kindFailed) != 0 {
+				if n := f.count(pr, kindJudgment); n < 2 || n > 4 || f.count(pr, kindFailed) != 0 {
 					t.Errorf("pull request: %v", f.kinds(pr))
 				}
 			})
@@ -457,7 +491,7 @@ func TestNoReviewForWhatHasMovedOn(t *testing.T) {
 }
 
 func TestTheGate(t *testing.T) {
-	reply := Step{Action: "reply", Text: "hi"}
+	reply := say("hi")
 	for _, c := range []struct {
 		name   string
 		m      ledger.Matter
@@ -466,15 +500,14 @@ func TestTheGate(t *testing.T) {
 		posted int
 		want   string
 	}{
-		{"reply", pr, nil, reply, 1, "reply: done"},
+		{"reply", pr, nil, reply, 1, "github: done"},
+		{"repository", home, nil, reply, 1, "github: done"},
+		{"no rule", pr, nil, ask("impossible"), 0, "no rule allows it"},
+		{"what ended can still be tidied", pr, func(f *fake) { f.open = false }, reply, 1, "github: done"},
 		{"not allowed here", pr, func(f *fake) { f.actOff = true }, reply, 0, "proposal"},
-		{"ended", pr, func(f *fake) { f.open = false }, reply, 0, "no longer open"},
 		{"review of ended", pr, func(f *fake) { f.open = false }, Step{Action: "review"}, 0, "no longer open"},
-		{"reopening", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{State: "open"}}, 1, "edit: done"},
-		{"editing what ended", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{Title: "x"}}, 0, "no longer open"},
-		{"something else on what ended", pr, func(f *fake) { f.open = false }, Step{Action: "label", IssueChange: &ghclient.IssueChange{State: "open"}}, 0, "no longer open"},
 		{"code change", pr, nil, Step{Action: "fix"}, 0, "proposal"},
-		{"the repository has no thread", home, nil, reply, 0, "leave a note"},
+		{"the repository has no code", home, nil, Step{Action: "review"}, 0, "leave a note"},
 		{"note to an unknown number", pr, nil, Step{Action: "note", To: "99"}, 0, "nothing is known"},
 		{"note outside the repository", pr, nil, Step{Action: "note", To: "../x"}, 0, "neither"},
 		{"note to itself", pr, nil, Step{Action: "note", To: "#7"}, 0, "another matter"},
@@ -485,9 +518,7 @@ func TestTheGate(t *testing.T) {
 				if c.setup != nil {
 					c.setup(f)
 				}
-				if c.m != home {
-					quietRepo(f)
-				}
+				quietRepo(f)
 				f.judge = func(ledger.Matter, int, string) (Judgment, error) { return Judgment{Steps: []Step{c.step}}, nil }
 				l, stop := f.run()
 				defer stop()
@@ -511,7 +542,7 @@ func TestPublicStepsPerDay(t *testing.T) {
 		var slow time.Duration
 		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
 			time.Sleep(slow)
-			return Judgment{Steps: slices.Repeat([]Step{{Action: "reply"}}, 5)}, nil
+			return Judgment{Steps: slices.Repeat([]Step{say("")}, 5)}, nil
 		}
 		l, stop := f.run()
 		defer stop()
@@ -596,14 +627,14 @@ func TestACrashMakesNoRoomForMorePublicSteps(t *testing.T) {
 			if strings.Contains(prompt, "Check whether it happened") {
 				return Judgment{}, nil
 			}
-			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+			return Judgment{Steps: []Step{say("")}}, nil
 		}
 		l := f.loop()
 		l.PublicPerDay = 1
 		ctx, cancel := context.WithCancel(context.Background())
 		write := f.l.Write
 		f.l.Write = func(path string, raw []byte) error {
-			if strings.Contains(path, "_did-reply_") {
+			if strings.Contains(path, "_did-github_") {
 				cancel()
 				return errors.New("no power")
 			}
@@ -641,7 +672,7 @@ func TestAnOutageDelaysAndDropsNothing(t *testing.T) {
 		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 			if n == 1 {
 				f.setDown(true)
-				return Judgment{Steps: []Step{{Action: "review"}, {Action: "reply"}}}, nil
+				return Judgment{Steps: []Step{{Action: "review"}, say("")}}, nil
 			}
 			return Judgment{}, nil
 		}
@@ -672,7 +703,7 @@ func TestStepsBelongToTheCommitTheyWereDecidedFor(t *testing.T) {
 			f.mu.Lock()
 			f.head = "B" // pushed while the model was thinking about A
 			f.mu.Unlock()
-			return Judgment{Steps: []Step{{Action: "review"}, {Action: "reply"}}}, nil
+			return Judgment{Steps: []Step{{Action: "review"}, say("")}}, nil
 		}
 		l, stop := f.run()
 		defer stop()
@@ -712,7 +743,7 @@ func TestAStepCountsOnTheDayItHappens(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
 		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
-			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+			return Judgment{Steps: []Step{say("")}}, nil
 		}
 		l, stop := f.run()
 		defer stop()
@@ -771,7 +802,7 @@ func TestStepsLeftOverForLongAreJudgedAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
-		if _, err := f.l.Add(pr, ledger.Fact{ID: "j", Kind: kindJudgment, Quiet: true, Text: `{"steps":[{"action":"reply","text":"old"}]}`}); err != nil {
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j", Kind: kindJudgment, Quiet: true, Text: `{"steps":[{"action":"github","text":"old"}]}`}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(3 * time.Hour)
@@ -814,30 +845,19 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 	})
 }
 
-// Only the repository opens issues, once each, and nobody else does it for it.
-func TestOnlyTheRepositoryOpensIssuesAndEditsLabels(t *testing.T) {
+// How it was is on record before anything changes.
+func TestARequestCanBeUndone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
-		f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
-			if strings.Contains(prompt, `"open_issue","edit_label","edit_milestone"`) != (m == home) {
-				t.Errorf("%s was told the wrong actions", m)
-			}
-			if n > 1 {
-				return Judgment{}, nil
-			}
-			return Judgment{Steps: []Step{{Action: "open_issue", Text: "it breaks\n\noften"}, {Action: "edit_label", Text: "bug"}}}, nil
-		}
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) { return Judgment{Steps: []Step{say("new")}}, nil }
 		l, stop := f.run()
 		defer stop()
 		f.add(l, pr, "c", "comment", "")
-		f.add(l, home, "e", "own-error", "EOF")
-		pass(time.Hour)
-		if f.public() != 2 || f.count(home, "did-open-issue") != 1 || f.count(home, "did-edit-label") != 1 || f.count(pr, kindNotDone) != 2 {
-			t.Fatal(f.public(), f.kinds(home), f.kinds(pr))
-		}
-		acting, err := l.facts(home, kindActing)
-		if err != nil || len(acting) != 2 || acting[1].Text != "edit_label\nas it was before bug" {
-			t.Fatal("no record to undo it with", acting, err)
+		pass(time.Minute)
+		acting, err := l.facts(pr, kindActing)
+		if err != nil || len(acting) != 1 || acting[0].Text != "as it was before new" {
+			t.Fatal(acting, err)
 		}
 	})
 }
@@ -875,35 +895,51 @@ func TestFailuresAreReported(t *testing.T) {
 	})
 }
 
-// When GitHub does not answer, it may still be about to do it. Asking again at once could do it twice.
-func TestAnUnansweredPublicStepIsNotRepeatedAtOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFake(t)
-		quietRepo(f)
-		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
-			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
-		}
-		l, w := f.loop(), &unsure{fake: f}
-		l.World = w
-		ctx, cancel := context.WithCancel(t.Context())
-		defer func() { cancel(); l.Wait() }()
-		if err := l.Start(ctx); err != nil {
-			t.Fatal(err)
-		}
-		f.add(l, pr, "c", "comment", "")
-		pass(5 * time.Minute)
-		if w.tries.Load() != 1 {
-			t.Fatal(w.tries.Load())
-		}
-		pass(10 * time.Minute)
-		if w.tries.Load() != 2 || f.count(pr, "did-reply") != 1 {
-			t.Fatal(w.tries.Load(), f.kinds(pr))
-		}
-	})
+// GitHub may have done it, now or later, and people may have changed it since. So the model looks
+// again, not at once, and nothing is repeated blindly. Not a merge
+// either: a maintainer may have taken it out of the queue. Only taking a merge back is repeated.
+func TestAnUnansweredRequest(t *testing.T) {
+	for path, want := range map[string]struct{ first, tries, judged, movedOn int }{"comments": {1, 1, 2, 1}, "merge": {2, 1, 3, 1}, "cancel": {1, 2, 1, 0}} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFake(t)
+			quietRepo(f)
+			f.review = func() (*codexrpc.Opinion, error) {
+				return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper"}, nil
+			}
+			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+				switch {
+				case n < want.first:
+					return review(""), nil
+				case n == want.first:
+					return Judgment{Steps: []Step{ask(path)}}, nil
+				}
+				return Judgment{}, nil
+			}
+			l, w := f.loop(), &unsure{fake: f}
+			l.World = w
+			ctx, cancel := context.WithCancel(t.Context())
+			defer func() { cancel(); l.Wait() }()
+			if err := l.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.add(l, pr, "c", "comment", "")
+			pass(5 * time.Minute)
+			if w.tries.Load() != 1 || len(f.prompts(pr)) != want.first {
+				t.Fatal(path, "asked again at once", f.kinds(pr))
+			}
+			f.mu.Lock()
+			f.open = false // whatever has become of it
+			f.mu.Unlock()
+			pass(time.Hour)
+			if int(w.tries.Load()) != want.tries || len(f.prompts(pr)) != want.judged || f.count(pr, kindMovedOn) != want.movedOn {
+				t.Fatal(path, w.tries.Load(), f.kinds(pr))
+			}
+		})
+	}
 }
 
-// Somebody may have undone an edit while GitHub gave no answer, so the model looks again instead.
-func TestAnUnansweredEditIsJudgedAgain(t *testing.T) {
+// An approval after an update without an answer could be for the commit before it.
+func TestNothingFollowsAnUnclearStep(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
@@ -911,7 +947,7 @@ func TestAnUnansweredEditIsJudgedAgain(t *testing.T) {
 			if n > 1 {
 				return Judgment{}, nil
 			}
-			return Judgment{Steps: []Step{{Action: "edit", IssueChange: &ghclient.IssueChange{State: "completed"}}}}, nil
+			return Judgment{Steps: []Step{ask("update"), say("updated")}}, nil
 		}
 		l, w := f.loop(), &unsure{fake: f}
 		l.World = w
@@ -921,12 +957,8 @@ func TestAnUnansweredEditIsJudgedAgain(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.add(l, pr, "c", "comment", "")
-		pass(5 * time.Minute)
-		f.mu.Lock()
-		f.open = false // it did happen
-		f.mu.Unlock()
 		pass(time.Hour)
-		if w.tries.Load() != 1 || f.count(pr, kindMovedOn) != 1 || len(f.prompts(pr)) != 2 {
+		if w.tries.Load() != 1 || f.count(pr, kindMovedOn) != 2 || len(f.prompts(pr)) != 2 {
 			t.Fatal(w.tries.Load(), f.kinds(pr))
 		}
 	})
@@ -937,9 +969,9 @@ type unsure struct {
 	tries atomic.Int32
 }
 
-func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, s Step) (string, error) {
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
 	if u.tries.Add(1) == 1 {
 		return "", errors.New("timeout")
 	}
-	return u.fake.Act(ctx, m, key, since, now, s)
+	return u.fake.Act(ctx, m, now, s)
 }

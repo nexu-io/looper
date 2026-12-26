@@ -20,7 +20,8 @@ type Present struct {
 	Now    any               // shown as JSON
 	Head   string            // the current commit of a pull request
 
-	MayMerge bool // as in State
+	Requests []string // what may be done to it on GitHub
+
 }
 
 const (
@@ -72,10 +73,8 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 	if m.Number != 0 {
 		acts = append(acts, "review")
 	}
-	for _, a := range publicActions {
-		if l.World.CanAct(m.Repo) && slices.Contains(repoActions, a) == (m.Number == 0) && (present.MayMerge || !slices.Contains(mergeActions, a)) {
-			acts = append(acts, a)
-		}
+	if len(present.Requests) > 0 {
+		acts = append(acts, "github")
 	}
 	now, err := json.Marshal(map[string]any{"you": present.You, "people": present.People, "actionsThatHappen": acts, "github": present.Now})
 	if err != nil {
@@ -87,6 +86,9 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 		fmt.Fprintf(&b, "(%d facts, older ones, CI progress or bookkeeping, are only in the folder.)\n\n", left)
 	}
 	fmt.Fprintf(&b, "%s\n# Now\n\nIt is %s. Facts marked NEW arrived since your last judgment.\n\n%s\n", strings.Join(shown, "\n"), time.Now().UTC().Format(time.RFC3339), now)
+	if len(present.Requests) > 0 {
+		fmt.Fprintf(&b, "\n# Requests you can make\n\n%s\n", strings.Join(present.Requests, "\n"))
+	}
 	return b.String(), present.Head, nil
 }
 

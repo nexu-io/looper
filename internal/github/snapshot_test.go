@@ -20,6 +20,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
 		"/repos/o/r/pulls/7/comments":      `[]`,
 		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[]}`,
+		"/repos/o/r/issues/7":              `{"assignees":[{"login":"ann"}],"locked":true}`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
 		"/repos/o/r/milestones":            `[{"title":"v2","number":3,"state":"open"}]`,
 		"/repos/o/r/pulls":                 "[" + strings.Join([]string{merged, pr("8", "next", "o/r", "feat"), pr("9", "base-work", "o/r", "main"), pr("10", "base-work", "fork/r", "main")}, ",") + "]",

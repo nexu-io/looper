@@ -1,15 +1,12 @@
 package github
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
-	"strings"
 
 	gh "github.com/google/go-github/v68/github"
 )
@@ -38,24 +35,6 @@ func graphQLRepo(ctx context.Context) string {
 
 // ErrRefused is an answer that asking again will not change.
 var ErrRefused = errors.New("refused")
-
-// allowedGraphQL reads the body of a request and puts it back.
-func allowedGraphQL(req *http.Request) bool {
-	if req.Body == nil {
-		return false
-	}
-	raw, err := io.ReadAll(req.Body)
-	_ = req.Body.Close()
-	req.Body = io.NopCloser(bytes.NewReader(raw))
-	var in struct{ Query string }
-	return err == nil && json.Unmarshal(raw, &in) == nil &&
-		slices.Contains([]string{queryMerge, mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query)
-}
-
-// MayMerge reports whether Looper may approve and merge pull requests into this branch.
-func (c *Client) MayMerge(slug, branch string) bool {
-	return c.CanAct(slug) && slices.Contains(c.mergeInto, strings.ToLower(slug)+":"+branch)
-}
 
 func (c *Client) graphQL(ctx context.Context, slug, query string, vars map[string]any, out any) error {
 	req, err := c.writeGH.NewRequest(http.MethodPost, "graphql", map[string]any{"query": query, "variables": vars})
@@ -88,117 +67,146 @@ type mergePR struct {
 	AutoMergeRequest, MergeQueueEntry       *struct{}
 }
 
-// mergeable reads the pull request again right before a change and checks that Looper may make it.
-func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, head, base string) (*mergePR, error) {
+// pending reads what GitHub knows about merging this pull request, right now.
+func (p *call) pending(ctx context.Context) (*mergePR, error) {
 	var out struct {
 		Repository struct{ PullRequest *mergePR }
 	}
-	if err := c.graphQL(ctx, owner+"/"+repo, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
-		return nil, err
+	if err := p.graphQL(ctx, p.owner+"/"+p.repo, queryMerge, map[string]any{"owner": p.owner, "repo": p.repo, "number": p.number}, &out); err != nil {
+		return nil, fmt.Errorf("find out whether a merge is pending: %w", err)
 	}
-	pr := out.Repository.PullRequest
+	if out.Repository.PullRequest == nil {
+		return nil, fmt.Errorf("%w: no pull request #%d", ErrRefused, p.number)
+	}
+	return out.Repository.PullRequest, nil
+}
+
+// notPending refuses to change what a pull request merges while GitHub may merge it by itself.
+func (p *call) notPending(ctx context.Context) error {
+	pr, err := p.pending(ctx)
+	if err == nil && (pr.AutoMergeRequest != nil || pr.MergeQueueEntry != nil) {
+		return fmt.Errorf("%w: #%d is waiting to be merged; cancel that first", ErrRefused, p.number)
+	}
+	return err
+}
+
+// mergeable checks right before a change that Looper may make it and that nothing has moved.
+func (p *call) mergeable(ctx context.Context) (*mergePR, error) {
+	pr, err := p.pending(ctx)
 	switch {
-	case pr == nil:
-		return nil, fmt.Errorf("%w: no pull request #%d", ErrRefused, number)
-	case !c.MayMerge(owner+"/"+repo, pr.BaseRefName):
+	case err != nil:
+		return nil, err
+	case !p.MayMerge(p.owner+"/"+p.repo, pr.BaseRefName):
 		return nil, fmt.Errorf("%w: merging into %s", ErrWriteBlocked, pr.BaseRefName)
-	case pr.HeadRefOid != head || pr.BaseRefName != base:
+	case pr.HeadRefOid != p.head || pr.BaseRefName != p.base:
 		return nil, fmt.Errorf("%w: it is now %s into %s", ErrRefused, pr.HeadRefOid, pr.BaseRefName)
 	}
 	return pr, nil
 }
 
-// Approve approves one commit, once.
-func (c *Client) Approve(ctx context.Context, owner, repo string, number int, head, base, body string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
+func (p *call) isOpen(ctx context.Context) (*mergePR, error) {
+	pr, err := p.mergeable(ctx)
+	if err == nil && pr.State != "OPEN" {
+		return nil, fmt.Errorf("%w: it is no longer open", ErrRefused)
+	}
+	return pr, err
+}
+
+// approve approves one commit, once, and sets the check that a protected branch wants to see.
+func (p *call) approve(ctx context.Context) (string, error) {
+	if _, err := p.isOpen(ctx); err != nil {
+		return "", err
+	}
+	for page := 1; ; page++ {
+		var given []struct {
+			State  string
+			Commit string `json:"commit_id"`
+			User   struct{ Login string }
+		}
+		if err := p.read(ctx, p.expand(fmt.Sprintf("pulls/{n}/reviews?per_page=100&page=%d", page)), &given); err != nil {
+			return "", err
+		}
+		for _, r := range given {
+			if r.User.Login == p.Login() && r.State == "APPROVED" && r.Commit == p.head {
+				return "", p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true)
+			}
+		}
+		if len(given) < 100 {
+			break
+		}
+	}
+	made, err := p.send(ctx)
 	if err != nil {
 		return "", err
 	}
-	if pr.State != "OPEN" {
-		return "", fmt.Errorf("%w: it is no longer open", ErrRefused)
-	}
-	opts := &gh.ListOptions{PerPage: 100}
-	for {
-		page, resp, err := c.writeGH.PullRequests.ListReviews(ctx, owner, repo, number, opts)
-		if err != nil {
-			return "", fmt.Errorf("check for an earlier approval: %w", err)
-		}
-		for _, r := range page {
-			if r.GetUser().GetLogin() == c.Login() && r.GetState() == "APPROVED" && r.GetCommitID() == head {
-				return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
-			}
-		}
-		if resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
-	}
-	r, _, err := c.writeGH.PullRequests.CreateReview(ctx, owner, repo, number, &gh.PullRequestReviewRequest{
-		CommitID: &head, Event: gh.Ptr("APPROVE"), Body: gh.Ptr(strings.TrimSpace(body)),
-	})
-	if err != nil {
-		return "", fmt.Errorf("approve: %w", err)
-	}
-	return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
+	return made, p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true)
 }
 
-// Merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
+// merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
 // is told to merge it once everything the branch requires is there. It never merges directly, so
 // a branch that requires nothing gets nothing.
-func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head, base string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
+func (p *call) merge(ctx context.Context) (string, error) {
+	const queued, later = "in the merge queue", "GitHub merges it once the branch's requirements are met"
+	pr, err := p.mergeable(ctx)
 	switch {
 	case err != nil:
 		return "", err
 	case pr.State == "MERGED":
 		return "merged", nil
 	case pr.MergeQueueEntry != nil:
-		return "in the merge queue", nil
+		return queued, nil
 	case pr.AutoMergeRequest != nil:
-		return "GitHub merges it once the branch's requirements are met", nil
+		return later, nil
 	}
-	vars := map[string]any{"id": pr.ID, "head": head}
+	slug, vars := p.owner+"/"+p.repo, map[string]any{"id": pr.ID, "head": p.head}
 	var notReady error
 	if pr.IsMergeQueueEnabled {
-		if notReady = c.graphQL(ctx, owner+"/"+repo, mutEnqueue, vars, nil); notReady == nil {
-			return "in the merge queue", nil
+		if notReady = p.graphQL(ctx, slug, mutEnqueue, vars, nil); notReady == nil {
+			return queued, nil
 		} else if !errors.Is(notReady, ErrRefused) {
 			return "", notReady
 		}
 		// The queue may have refused because the pull request changed.
-		if _, err := c.mergeable(ctx, owner, repo, number, head, base); err != nil {
+		if _, err := p.mergeable(ctx); err != nil {
 			return "", err
 		}
 	}
-	if err := c.graphQL(ctx, owner+"/"+repo, mutAutoMerge, vars, nil); err != nil {
+	if err := p.graphQL(ctx, slug, mutAutoMerge, vars, nil); err != nil {
 		if notReady != nil {
 			err = fmt.Errorf("%w (the queue said: %v)", err, notReady)
 		}
 		return "", err
 	}
-	return "GitHub merges it once the branch's requirements are met", nil
+	return later, nil
 }
 
-// CancelMerge undoes Merge as long as the pull request is not merged.
-func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int, head, base string) (string, error) {
-	pr, err := c.mergeable(ctx, owner, repo, number, head, base)
+// cancelMerge undoes merge as long as the pull request is not merged.
+func (p *call) cancelMerge(ctx context.Context) (string, error) {
+	pr, err := p.isOpen(ctx)
 	if err != nil {
 		return "", err
 	}
-	if pr.State != "OPEN" {
-		return "", fmt.Errorf("%w: it is no longer open", ErrRefused)
-	}
 	// The check goes first and each part is tried whatever the others say: any of them can stop it.
-	vars := map[string]any{"id": pr.ID}
-	errs := []error{c.setCheck(ctx, owner, repo, base, head, false)}
+	slug, vars := p.owner+"/"+p.repo, map[string]any{"id": pr.ID}
+	errs := []error{p.setCheck(ctx, p.owner, p.repo, p.base, p.head, false)}
 	if pr.AutoMergeRequest != nil {
-		errs = append(errs, c.graphQL(ctx, owner+"/"+repo, mutNoAuto, vars, nil))
+		errs = append(errs, p.graphQL(ctx, slug, mutNoAuto, vars, nil))
 	}
 	if pr.MergeQueueEntry != nil {
-		errs = append(errs, c.graphQL(ctx, owner+"/"+repo, mutDequeue, vars, nil))
+		errs = append(errs, p.graphQL(ctx, slug, mutDequeue, vars, nil))
 	}
-	if err := errors.Join(errs...); err != nil {
-		return "", err
+	for _, err := range errs {
+		if err != nil && !Final(err) { // a part that was refused must not end the tries for this one
+			return "", err
+		}
 	}
-	return "it will not be merged until it is approved again", nil
+	return "it will not be merged until it is approved again", errors.Join(errs...)
+}
+
+// Final reports whether asking again cannot help. Rate limits have their own error types.
+func Final(err error) bool {
+	var refused *gh.ErrorResponse
+	return errors.Is(err, ErrWriteBlocked) || errors.Is(err, ErrRefused) || errors.As(err, &refused) && slices.Contains([]int{
+		http.StatusForbidden, http.StatusNotFound, http.StatusNotAcceptable, http.StatusGone, http.StatusUnprocessableEntity,
+	}, refused.Response.StatusCode)
 }

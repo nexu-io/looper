@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	gh "github.com/google/go-github/v68/github"
 )
 
 func generateTestRSAKeyPEM(t *testing.T) string {
@@ -264,14 +266,18 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 	}
 
 	// Write methods MUST fail closed with ErrWriteBlocked when Shadow == true.
-	if _, err := shadowClient.PostComment(context.Background(), "nexu-io", "looper", 715, "Triage plan"); !errors.Is(err, ErrWriteBlocked) {
-		t.Fatalf("expected ErrWriteBlocked from PostComment in shadow mode, got %v", err)
+	post := func(c *Client) error {
+		_, _, err := c.writeGH.Issues.CreateComment(context.Background(), "nexu-io", "looper", 715, &gh.IssueComment{Body: gh.Ptr("Triage plan")})
+		return err
+	}
+	if err := post(shadowClient); !errors.Is(err, ErrWriteBlocked) {
+		t.Fatalf("expected ErrWriteBlocked in shadow mode, got %v", err)
 	}
 	if commentPosts.Load() != 0 {
 		t.Fatalf("expected no write HTTP calls in shadow mode, got %d", commentPosts.Load())
 	}
 
-	// 2. Explicit Shadow == false client: PostComment succeeds via GitHub App auth.
+	// 2. Explicit Shadow == false client: a write succeeds via GitHub App auth.
 	writeClient, err := NewClient(context.Background(), ClientConfig{
 		AppCredsPath: credsPath,
 		Shadow:       BoolPtr(false),
@@ -285,12 +291,8 @@ func TestClientGitHubAppAuthListOpenIssuesAndShadowWriteGate(t *testing.T) {
 		t.Fatalf("expected writeClient.Shadow == false")
 	}
 
-	cm, err := writeClient.PostComment(context.Background(), "nexu-io", "looper", 715, "RSI triage complete.")
-	if err != nil {
-		t.Fatalf("PostComment(Shadow=false): %v", err)
-	}
-	if cm.ID != 55502 {
-		t.Fatalf("unexpected PublishedComment: %+v", cm)
+	if err := post(writeClient); err != nil {
+		t.Fatalf("post(Shadow=false): %v", err)
 	}
 	if commentPosts.Load() != 1 {
 		t.Fatalf("expected 1 comment POST, got %d", commentPosts.Load())

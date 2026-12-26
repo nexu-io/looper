@@ -74,7 +74,7 @@ func runServe(args []string) (err error) {
 	workDir := fs.String("work-dir", ".restate-looper", "Local working directory for mirrors, worktrees, and shadow artifacts")
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
-	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments, change labels and open issues, even in shadow mode")
+	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go, even in shadow mode")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")

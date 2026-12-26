@@ -3,7 +3,6 @@ package github
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 
@@ -14,8 +13,6 @@ import (
 // so nothing gets into the branch without Looper's approval, whoever presses the button. It names
 // the branch because an approval for one branch says nothing about another.
 func CheckName(branch string) string { return "Looper: into " + branch }
-
-var checkPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/check-runs$`)
 
 // queueRef is the branch GitHub makes to test a pull request in the merge queue.
 var queueRef = regexp.MustCompile(`^refs/heads/gh-readonly-queue/(.+)/pr-[0-9]+-[0-9a-f]+$`)
@@ -45,11 +42,6 @@ func (c *Client) Queued(ctx context.Context, slug, ref, sha, sender string) erro
 	}
 	owner, repo, _ := strings.Cut(slug, "/")
 	return c.setCheck(ctx, owner, repo, m[1], sha, true)
-}
-
-func (t *actGuardTransport) mayCheck(req *http.Request) bool {
-	m := checkPath.FindStringSubmatch(req.URL.EscapedPath())
-	return m != nil && req.Method == http.MethodPost && t.mayMergeIn(m[1])
 }
 
 // IsQueueRef reports whether a push was only the merge queue at work.

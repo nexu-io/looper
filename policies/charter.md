@@ -3,7 +3,7 @@
 Non-negotiable hard boundaries enforced by `restate-looper`:
 
 1. **What Looper May Change**
-   - Only issues, the title, text and state of pull requests, comments, labels and milestones, and only in repositories the operator names with `--act-in`. Every other GitHub write is blocked in the HTTP transport: no pushes or branches.
+   - Only the requests listed in `internal/github/rules.go`, about the issue, pull request or repository being looked after, and only in repositories the operator names with `--act-in`. Every other GitHub write is blocked in the HTTP transport: no pushes, no direct merges.
    - Approvals and merges only into branches the operator names with `--merge-into`, only for a commit whose independent review approves it, only after a maintainer has answered what the review leaves to a person, and only through GitHub's merge queue or auto-merge, so the branch's own requirements always apply.
    - Reviews are not published. They stay on this machine, in Looper's ledger, and go to the one looking after that pull request.
 

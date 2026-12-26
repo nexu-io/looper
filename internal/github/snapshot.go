@@ -43,6 +43,7 @@ type PRState struct {
 // IssueView is an issue now.
 type IssueView struct {
 	IssueSummary
+	Setup
 	RepoLabels []Label     `json:"repositoryLabels"`
 	Milestones []Milestone `json:"repositoryMilestones"`
 }
@@ -50,10 +51,28 @@ type IssueView struct {
 // PRView is a pull request now.
 type PRView struct {
 	PRState
+	Setup
 	State      string        `json:"state"` // open, closed or merged
 	RepoLabels []Label       `json:"repositoryLabels"`
 	Milestones []Milestone   `json:"repositoryMilestones"`
 	Neighbours []PRNeighbour `json:"otherOpenPullRequests"`
+}
+
+// Setup is what people arranged around an issue or pull request.
+type Setup struct {
+	Assignees          []string `json:"assignees,omitempty"`
+	RequestedReviewers []string `json:"requestedReviewers,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	Locked             bool     `json:"locked,omitempty"`
+	SubIssues          []Ref    `json:"subIssues,omitempty"`
+	BlockedBy          []Ref    `json:"blockedBy,omitempty"`
+}
+
+// Ref is another issue.
+type Ref struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
 }
 
 // PRNeighbour states facts about another open pull request. Whether they conflict is a judgment.
@@ -177,6 +196,18 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	if v.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
+	if v.Setup, err = c.setup(ctx, owner, repo, number, true); err != nil {
+		return nil, err
+	}
+	if c.CanAct(owner+"/"+repo) && len(v.Comments) > 0 {
+		threads, err := c.threads(ctx, owner, repo, number)
+		if err != nil {
+			return nil, err
+		}
+		for i, cm := range v.Comments {
+			v.Comments[i].Resolved = threads[cm.ID].IsResolved || threads[cm.ReplyTo].IsResolved
+		}
+	}
 	mine := map[string]bool{}
 	for _, f := range m.Files {
 		mine[f.Filename] = true
@@ -219,8 +250,51 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
-	v.Milestones, err = c.milestones(ctx, c.gh, owner, repo)
+	if v.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
+		return nil, err
+	}
+	v.Setup, err = c.setup(ctx, owner, repo, number, false)
 	return v, err
+}
+
+func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull bool) (s Setup, err error) {
+	get := func(path string, out any) error {
+		req, err := c.gh.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/%s", owner, repo, path), nil)
+		if err != nil {
+			return err
+		}
+		if _, err := c.gh.Do(ctx, req, out); err != nil {
+			return fmt.Errorf("get %s: %w", path, err)
+		}
+		return nil
+	}
+	type user struct{ Login string }
+	var it struct {
+		Assignees []user
+		Locked    bool
+		Type      struct{ Name string }
+		Reviewers []user                  `json:"requested_reviewers"`
+		Teams     []struct{ Slug string } `json:"requested_teams"`
+	}
+	if err := get(fmt.Sprintf("issues/%d", number), &it); err != nil {
+		return s, err
+	}
+	if pull {
+		err = get(fmt.Sprintf("pulls/%d", number), &it)
+	} else if err = get(fmt.Sprintf("issues/%d/sub_issues", number), &s.SubIssues); err == nil {
+		err = get(fmt.Sprintf("issues/%d/dependencies/blocked_by", number), &s.BlockedBy)
+	}
+	s.Locked, s.Type = it.Locked, it.Type.Name
+	for _, u := range it.Assignees {
+		s.Assignees = append(s.Assignees, u.Login)
+	}
+	for _, u := range it.Reviewers {
+		s.RequestedReviewers = append(s.RequestedReviewers, u.Login)
+	}
+	for _, t := range it.Teams {
+		s.RequestedReviewers = append(s.RequestedReviewers, owner+"/"+t.Slug)
+	}
+	return s, err
 }
 
 // OpenState says whether an issue or pull request is open, and a pull request's current commit and target branch.

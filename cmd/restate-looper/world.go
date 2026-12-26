@@ -6,14 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-
-	gh "github.com/google/go-github/v68/github"
 
 	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
@@ -38,7 +35,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		raw, _ := os.ReadFile(filepath.Join(w.workDir, "goals", owner+"__"+repo+".md"))
 		p.Goals = string(raw)
 	}
-	pull := false
+	pull, mayMerge := false, false
 	if m.Number != 0 {
 		if _, pull, _, _, err = w.OpenState(ctx, owner, repo, m.Number); err != nil {
 			return p, err
@@ -59,13 +56,17 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		if err != nil {
 			return p, err
 		}
-		p.Now, p.Head, p.MayMerge, who = v, v.HeadSHA, w.MayMerge(m.Repo, v.Base), append(who, v.Author)
+		p.Now, p.Head, who = v, v.HeadSHA, append(who, v.Author)
+		mayMerge = w.MayMerge(m.Repo, v.Base)
 	default:
 		v, err := w.ViewIssue(ctx, owner, repo, m.Number)
 		if err != nil {
 			return p, err
 		}
 		p.Now, who = v, append(who, v.Author)
+	}
+	if w.CanAct(m.Repo) {
+		p.Requests = ghclient.Requests(m.Number, pull, mayMerge)
 	}
 	for _, login := range who {
 		if _, done := p.People[login]; done || login == "" {
@@ -85,79 +86,35 @@ func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err er
 	return s, final(err)
 }
 
-var refusals = []int{http.StatusForbidden, http.StatusNotFound, http.StatusNotAcceptable, http.StatusGone, http.StatusUnprocessableEntity}
-
-// final marks what GitHub refused for good. Rate limits have their own error types.
+// final marks what asking again cannot change.
 func final(err error) error {
-	var refused *gh.ErrorResponse
-	if errors.Is(err, ghclient.ErrWriteBlocked) || errors.Is(err, ghclient.ErrUnknownLabel) || errors.Is(err, ghclient.ErrRefused) ||
-		errors.As(err, &refused) && slices.Contains(refusals, refused.Response.StatusCode) {
+	if ghclient.Final(err) {
 		return errors.Join(loop.ErrFinal, err)
 	}
 	return err
 }
 
-func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (before string, err error) {
-	owner, repo, _ := strings.Cut(m.Repo, "/")
-	missing := fmt.Errorf("%w: the change is missing", loop.ErrFinal)
-	switch step.Action {
-	case "edit_label":
-		if step.LabelChange == nil {
-			return "", missing
-		}
-		before, err = w.LabelsBefore(ctx, owner, repo, step.LabelChange)
-	case "edit_milestone":
-		if step.MilestoneChange == nil {
-			return "", missing
-		}
-		before, err = w.MilestoneBefore(ctx, owner, repo, step.MilestoneChange)
-	case "edit":
-		if step.IssueChange == nil {
-			return "", missing
-		}
-		before, err = w.IssueBefore(ctx, owner, repo, m.Number, step.IssueChange)
-	}
+func (w world) Needs(m ledger.Matter, step loop.Step) (ghclient.Needs, error) {
+	return w.RequestNeeds(m.Repo, m.Number, request(step))
+}
+
+func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (string, error) {
+	before, err := w.RequestBefore(ctx, m.Repo, m.Number, request(step))
 	return before, final(err)
 }
 
-func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now loop.State, step loop.Step) (string, error) {
-	owner, repo, _ := strings.Cut(m.Repo, "/")
-	switch step.Action {
-	case "approve":
-		url, err := w.Approve(ctx, owner, repo, m.Number, now.Head, now.Base, step.Text)
-		return url, final(err)
-	case "merge":
-		how, err := w.Merge(ctx, owner, repo, m.Number, now.Head, now.Base)
-		return how, final(err)
-	case "cancel_merge":
-		how, err := w.CancelMerge(ctx, owner, repo, m.Number, now.Head, now.Base)
-		return how, final(err)
+func (w world) Act(ctx context.Context, m ledger.Matter, now loop.State, step loop.Step) (string, error) {
+	did, err := w.Request(ctx, m.Repo, m.Number, now.Head, now.Base, request(step))
+	return did, final(err)
+}
+
+func request(step loop.Step) *ghclient.Request {
+	if step.Request == nil {
+		return nil
 	}
-	if step.Action == "label" {
-		if err := w.ChangeLabels(ctx, owner, repo, m.Number, step.Labels); err != nil {
-			return "", final(err)
-		}
-		return strings.Join(step.Labels, ", "), nil
-	}
-	if step.Action == "edit_label" {
-		did, err := w.ChangeLabel(ctx, owner, repo, step.LabelChange)
-		return did, final(err)
-	}
-	if step.Action == "edit_milestone" {
-		did, err := w.ChangeMilestone(ctx, owner, repo, step.MilestoneChange)
-		return did, final(err)
-	}
-	if step.Action == "edit" {
-		did, err := w.ChangeIssue(ctx, owner, repo, m.Number, step.IssueChange)
-		return did, final(err)
-	}
-	if step.Action == "open_issue" {
-		title, body, _ := strings.Cut(strings.TrimSpace(step.Text), "\n")
-		url, err := w.OpenIssueOnce(ctx, owner, repo, key, since, strings.TrimLeft(title, "# "), body)
-		return url + "\n" + step.Text, final(err)
-	}
-	url, err := w.CommentOnce(ctx, owner, repo, m.Number, key, since, step.Text)
-	return url + "\n" + step.Text, final(err)
+	r := *step.Request
+	r.Text = step.Text
+	return &r
 }
 
 func (w world) FetchPRMetadata(ctx context.Context, owner, repo string, number int) (*ghclient.PRMetadata, error) {
@@ -178,20 +135,13 @@ var judgmentSchema = func() json.RawMessage {
 	text := map[string]any{"type": "string"}
 	list := func(of any) map[string]any { return map[string]any{"type": "array", "items": of} }
 	enum := func(of ...string) map[string]any { return map[string]any{"type": "string", "enum": of} }
-	yes := map[string]any{"type": "boolean"}
-	orNull := func(props map[string]any) map[string]any {
-		return map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(props)}}
-	}
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "edit", "ask_human", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge", "fix"),
-			"to":     text, "why": text, "text": text, "labels": list(text),
-			"labelChange": orNull(map[string]any{"name": text, "newName": text, "description": text, "color": text, "remove": yes}),
-			"milestoneChange": orNull(map[string]any{
-				"title": text, "newTitle": text, "description": text, "dueOn": text, "state": enum("", "open", "closed"), "remove": yes,
-			}),
-			"issueChange": orNull(map[string]any{"title": text, "body": text, "state": enum("", "open", "completed", "not_planned"), "milestone": text}),
+			"action": enum("note", "review", "github", "fix"), "to": text, "why": text, "text": text,
+			"request": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
+				"method": enum("POST", "PUT", "PATCH", "DELETE"), "path": text, "fields": text,
+			})}},
 		})),
 	}))
 	if err != nil {
