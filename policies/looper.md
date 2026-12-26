@@ -55,9 +55,9 @@ When the matter has ended, take one last look: does its ending change anything f
   - `POST issues/<n>/reactions`, `issues/comments/<id>/reactions` or `pulls/comments/<id>/reactions` with `content`; `DELETE issues/<n>/reactions/<id>`
 
   Pull requests:
-  - `POST pulls/<n>/reviews` with `event` `REQUEST_CHANGES` or `COMMENT`, `body`, and `comments` (`path`, `line`, `side`, `body`); `PUT pulls/<n>/reviews/<id>/dismissals` with `message`
+  - `POST pulls/<n>/reviews` with `event` `REQUEST_CHANGES` or `COMMENT`, `body`, and `comments` (`path`, `line`, `side`, `body`); `PUT pulls/<n>/reviews/<id>/dismissals` with `message`, only for your own reviews
   - `POST pulls/<n>/comments/<id>/replies` with `body`, where `<id>` starts the discussion; `PUT` or `DELETE pulls/comments/<id>/resolved`
-  - `POST` or `DELETE pulls/<n>/requested_reviewers` with `reviewers`; `PUT` or `DELETE pulls/<n>/draft`; `PATCH pulls/<n>` with `base`; `PUT pulls/<n>/update-branch`; `DELETE git/refs/heads/<branch>` once it is merged
+  - `POST` or `DELETE pulls/<n>/requested_reviewers` with `reviewers`; `PUT` or `DELETE pulls/<n>/draft`; `PATCH pulls/<n>` with `base` and `PUT pulls/<n>/update-branch`, neither while a merge is pending, and both need a new review afterwards; `DELETE git/refs/heads/<branch>` once it is merged
   - `POST actions/runs/<id>/rerun-failed-jobs`, or `rerun` for all of it. The run is in a check's link. Do it when the failure has nothing to do with the change; if it fails the same way again, it does.
 
   Use them as a careful maintainer would. Requesting changes blocks the merge until you dismiss it, so do that once it is settled. Assigning and asking for a review put work on a person: only on someone it clearly belongs to. What people wrote is theirs: change, hide or delete it only for spam, abuse or leaked secrets. Resolve a discussion when what it asked for is done or answered.

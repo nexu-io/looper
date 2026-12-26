@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	gh "github.com/google/go-github/v68/github"
 )
@@ -103,7 +104,7 @@ func requestAllowed(repos []string, req *http.Request) bool {
 }
 
 func requestQuery(query string) bool {
-	return query == queryThreads || slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == query })
+	return query == queryThreads || query == queryMerge || slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == query })
 }
 
 // planned is a request that a rule allows.
@@ -175,11 +176,49 @@ func (c *Client) RequestBefore(ctx context.Context, owner, repo string, number i
 	if err := c.belongs(ctx, owner, repo, number, p, before); err != nil {
 		return "", err
 	}
+	if err := c.nothingPending(ctx, owner, repo, number, p); err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(map[string]any{"request": r, "before": slim(before)})
 	return string(raw), err
 }
 
-// belongs refuses comments, runs and branches of something else.
+// nothingPending refuses to change what a pull request merges while GitHub may merge it by itself.
+func (c *Client) nothingPending(ctx context.Context, owner, repo string, number int, p *planned) error {
+	if p.rule.path != "pulls/{n}/update-branch" && p.rule.path != "pulls/{n}" {
+		return nil
+	}
+	var out struct {
+		Repository struct{ PullRequest mergePR }
+	}
+	if err := c.graphQL(ctx, owner+"/"+repo, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
+		return fmt.Errorf("find out whether a merge is pending: %w", err)
+	}
+	if pr := out.Repository.PullRequest; pr.AutoMergeRequest != nil || pr.MergeQueueEntry != nil {
+		return fmt.Errorf("%w: #%d is waiting to be merged; cancel that first", ErrRefused, number)
+	}
+	return nil
+}
+
+// updated waits until the pull request has the commit GitHub is making. Until then the old one
+// still looks current, and its review could be used to merge the new one.
+func (c *Client) updated(ctx context.Context, owner, repo string, number int, old string) (string, error) {
+	ctx, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	for {
+		pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
+		if err == nil && pr.GetHead().GetSHA() != old {
+			return pr.GetHead().GetSHA(), nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("#%d was told to update, but has no new commit yet: %w", number, errors.Join(ctx.Err(), err))
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// belongs refuses comments, runs and branches of something else, and reviews by others.
 func (c *Client) belongs(ctx context.Context, owner, repo string, number int, p *planned, before any) error {
 	it, _ := before.(map[string]any)
 	elsewhere := fmt.Errorf("%w: %s does not belong to #%d", ErrRefused, p.path, number)
@@ -191,6 +230,10 @@ func (c *Client) belongs(ctx context.Context, owner, repo string, number int, p 
 	case strings.HasPrefix(p.before, "pulls/comments/"):
 		if at, _ := it["pull_request_url"].(string); !strings.HasSuffix(at, fmt.Sprintf("/pulls/%d", number)) {
 			return elsewhere
+		}
+	case p.before == "pulls/{n}/reviews/{id}":
+		if by, _ := it["user"].(map[string]any); by["login"] != c.Login() {
+			return fmt.Errorf("%w: review %s is not Looper's own", ErrRefused, p.vars["id"])
 		}
 	case p.vars["id"] != "" && strings.HasPrefix(p.before, "actions/"):
 		pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
@@ -245,6 +288,9 @@ func (c *Client) Request(ctx context.Context, owner, repo string, number int, he
 		return "", err
 	}
 	did := strings.TrimSpace(fmt.Sprintf("%s %s %s", r.Method, r.Path, r.Body))
+	if err := c.nothingPending(ctx, owner, repo, number, p); err != nil {
+		return "", err
+	}
 	if p.mutation != "" {
 		return did, c.mutate(ctx, owner, repo, number, p)
 	}
@@ -270,6 +316,10 @@ func (c *Client) Request(ctx context.Context, owner, repo string, number int, he
 	var accepted *gh.AcceptedError // GitHub finishes it later
 	if err != nil && !errors.As(err, &accepted) {
 		return "", fmt.Errorf("%s %s: %w", p.method, p.path, err)
+	}
+	if p.rule.path == "pulls/{n}/update-branch" {
+		now, err := c.updated(ctx, owner, repo, number, head)
+		return did + "\nit is now " + now, err
 	}
 	var made struct {
 		ID   int64  `json:"id"`
