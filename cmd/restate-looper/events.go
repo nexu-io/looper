@@ -27,6 +27,7 @@ type channel struct {
 	ledger *ledger.Ledger
 	self   string          // our own account; its actions are recorded but wake nobody
 	repos  map[string]bool // lowercase owner/repo
+	runIn  string          // lowercase owner/repo where reviews run code, on a branch of its own
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error // told about every push
 }
@@ -237,7 +238,7 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	if event == "workflow_run" || event == "workflow_job" || event == "push" && ghclient.IsQueueRef(p.Ref) {
 		return false, nil // checks and pull requests say the same
 	}
-	if r, s := p.CheckRun, p.CheckSuite; r != nil && r.Suite.HeadBranch == ghclient.RunCode || s != nil && s.HeadBranch == ghclient.RunCode {
+	if r, s := p.CheckRun, p.CheckSuite; repo == c.runIn && (r != nil && r.Suite.HeadBranch == ghclient.RunCode || s != nil && s.HeadBranch == ghclient.RunCode) {
 		return false, nil // a review ran code there and read the result itself
 	}
 	numbers, f := p.facts(event, guid, at)

@@ -312,6 +312,26 @@ func TestCatchUpReadsOldReviews(t *testing.T) {
 	}
 }
 
+// The checks of code a review ran are passed over where reviews run code, and nowhere else.
+func TestChecksOfCodeAReviewRan(t *testing.T) {
+	t.Parallel()
+	for runIn, want := range map[string]int{slug: 0, "nexu-io/other": 2, "": 2} {
+		c, woken := newTestChannel(t)
+		c.runIn = runIn
+		for event, check := range map[string]string{
+			"check_run":   `{"status":"completed","conclusion":"failure","check_suite":{"head_branch":"run-code"},"pull_requests":[{"number":7}]}`,
+			"check_suite": `{"status":"completed","conclusion":"failure","head_branch":"run-code","pull_requests":[{"number":7}]}`,
+		} {
+			if _, err := c.Receive(event, event, fmt.Appendf(nil, `{"action":"completed",%q:%s,"repository":{"full_name":%q}}`, event, check, slug), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := len(factsOf(t, c, 7)); got != want || len(*woken) != want {
+			t.Errorf("run in %q: %d facts, woken %v, want %d", runIn, got, *woken, want)
+		}
+	}
+}
+
 // What checks and pull requests already say wakes nobody, and the queue's own branches are passed on.
 func TestEventsThatRepeatOthers(t *testing.T) {
 	t.Parallel()
@@ -327,8 +347,6 @@ func TestEventsThatRepeatOthers(t *testing.T) {
 		{"push", `{"ref":"refs/heads/feat/x","after":"a","sender":{"login":"ann"}`},
 		{"push", `{"ref":"refs/heads/gh-readonly-queue/main/pr-7-abc","after":"b","sender":{"login":"github-merge-queue[bot]"}`},
 		{"check_run", `{"action":"completed","sender":{"login":"ann"},"check_run":{"name":"Looper","status":"completed","conclusion":"success","app":{"slug":"looper"},"pull_requests":[]}`},
-		{"check_run", `{"action":"completed","check_run":{"name":"run","status":"completed","conclusion":"failure","check_suite":{"head_branch":"run-code"},"pull_requests":[]}`},
-		{"check_suite", `{"action":"completed","check_suite":{"status":"completed","conclusion":"failure","head_branch":"run-code","pull_requests":[]}`},
 	} {
 		if _, err := c.Receive(e.event, fmt.Sprint(i), []byte(e.body+`,"repository":{"full_name":"nexu-io/looper","default_branch":"main"}}`), time.Now()); err != nil {
 			t.Fatal(err)
