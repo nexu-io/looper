@@ -1,0 +1,61 @@
+package github
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
+	t.Parallel()
+	pr := func(number, head, headRepo, base string) string {
+		return `{"number":` + number + `,"title":"T` + number + `","state":"open","head":{"ref":"` + head + `","sha":"s` + number + `","repo":{"full_name":"` + headRepo + `"}},"base":{"ref":"` + base + `","repo":{"full_name":"o/r"}}}`
+	}
+	merged := strings.Replace(pr("7", "feat", "o/r", "base-work"), `"state":"open"`, `"state":"closed","merged":true,"labels":[{"name":"bug"}]`, 1)
+	replies := map[string]string{
+		"/repos/o/r/pulls/7":               merged,
+		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
+		"/repos/o/r/pulls/7/comments":      `[]`,
+		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[]}`,
+		"/repos/o/r/issues/comments":       `[{"issue_url":"https://x/repos/o/r/issues/7","body":"hi","user":{"login":"ann"}},{"issue_url":"https://x/repos/o/r/issues/8","body":"other","user":{"login":"ann"}}]`,
+		"/repos/o/r/labels":                `[{"name":"bug"}]`,
+		"/repos/o/r/pulls":                 "[" + strings.Join([]string{merged, pr("8", "next", "o/r", "feat"), pr("9", "base-work", "o/r", "main"), pr("10", "base-work", "fork/r", "main")}, ",") + "]",
+		"/repos/o/r/pulls/8/files":         `[{"filename":"b.go"},{"filename":"c.go"}]`,
+		"/repos/o/r/pulls/9/files":         `[]`,
+		"/repos/o/r/pulls/10/files":        `[]`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := replies[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	c, err := NewClient(context.Background(), ClientConfig{BaseURL: srv.URL, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.ViewPR(context.Background(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != "merged" || len(v.Labels) != 1 || len(v.Conversation) != 1 || v.Conversation[0].Body != "hi" || len(v.Neighbours) != 3 {
+		t.Fatalf("view: %+v", v)
+	}
+	next, below, fork := v.Neighbours[0], v.Neighbours[1], v.Neighbours[2]
+	if !next.OnTopOfThis || next.BelowThis || len(next.SharedFiles) != 1 || next.SharedFiles[0] != "b.go" {
+		t.Errorf("stacked pull request: %+v", next)
+	}
+	if !below.BelowThis || below.OnTopOfThis {
+		t.Errorf("pull request below: %+v", below)
+	}
+	if fork.BelowThis || fork.OnTopOfThis {
+		t.Errorf("a fork's branch with the same name is not a stack: %+v", fork)
+	}
+}

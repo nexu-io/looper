@@ -4,10 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/restatedev/sdk-go/server"
 )
@@ -92,76 +89,11 @@ func TestRateLimiterTokenBucketMath(t *testing.T) {
 	})
 }
 
-func TestItemLedgerNoOpAndShadowArtifact(t *testing.T) {
-	t.Parallel()
-
-	if key := BuildEntityKey("nexu-io", "looper", 719); key != "github:nexu-io/looper:pr#719" {
-		t.Fatalf("unexpected entity key: %q", key)
-	}
-
-	state := ItemState{
-		EntityKey:       "github:nexu-io/looper:pr#719",
-		LastReviewedSHA: "sha-1",
-		PolicyHash:      "pol-v1",
-		LastReview:      &ReviewSummary{Verdict: "comment_shadow"},
-	}
-	if !ShouldSkipNoOp(state, "sha-1", "pol-v1") {
-		t.Fatalf("expected no-op skip for matching HeadSHA and PolicyHash")
-	}
-	if ShouldSkipNoOp(state, "sha-2", "pol-v1") {
-		t.Fatalf("must not skip when HeadSHA changed")
-	}
-	if ShouldSkipNoOp(state, "sha-1", "pol-v2") {
-		t.Fatalf("must not skip when PolicyHash changed")
-	}
-
-	shadowDir := filepath.Join(t.TempDir(), ".restate-looper", "shadow")
-	writtenPath, err := WriteShadowArtifact(shadowDir, ShadowArtifact{
-		SchemaVersion: "1.0",
-		ShadowMode:    true,
-		EntityKey:     "github:nexu-io/looper:pr#719",
-		DeliveryID:    "gh-delivery-pr719-1",
-		Owner:         "nexu-io",
-		Repo:          "looper",
-		PRNumber:      719,
-		HeadSHA:       "sha-1",
-		PolicyHash:    "pol-v1",
-		Review: &ReviewSummary{
-			Verdict:  "comment_shadow",
-			Summary:  "Looks clean.",
-			Executor: "dry-run",
-		},
-		WrittenAt: time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatalf("WriteShadowArtifact: %v", err)
-	}
-	wantPath := filepath.Join(shadowDir, "nexu-io__looper", "pr-719", "review.json")
-	if writtenPath != wantPath {
-		t.Fatalf("expected shadow artifact path %q, got %q", wantPath, writtenPath)
-	}
-	raw, err := os.ReadFile(writtenPath)
-	if err != nil {
-		t.Fatalf("read shadow artifact: %v", err)
-	}
-	var decoded ShadowArtifact
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatalf("unmarshal shadow artifact: %v", err)
-	}
-	if !decoded.ShadowMode || decoded.PRNumber != 719 || decoded.Review == nil || decoded.Review.Verdict != "comment_shadow" {
-		t.Fatalf("unexpected decoded shadow artifact: %+v", decoded)
-	}
-}
-
 func TestRestateServerRegistrationAndDiscovery(t *testing.T) {
 	t.Parallel()
 
-	ledger := NewItemLedger(ItemLedgerConfig{
-		ShadowDir: t.TempDir(),
-	})
-	limiter := NewRateLimiter()
-
-	srv := BindObjects(server.NewRestate(), ledger, limiter)
+	srv := server.NewRestate()
+	BindMatters(srv, Matter{Dir: t.TempDir()}, NewRateLimiter())
 	handler, err := srv.Handler()
 	if err != nil {
 		t.Fatalf("srv.Handler(): %v", err)
@@ -201,14 +133,14 @@ func TestRestateServerRegistrationAndDiscovery(t *testing.T) {
 		svcMap[svc.Name] = hMap
 	}
 
-	if svcTy["ItemLedger"] != "VIRTUAL_OBJECT" {
-		t.Fatalf("expected ItemLedger VIRTUAL_OBJECT, got %q (manifest=%s)", svcTy["ItemLedger"], rec.Body.String())
+	for _, name := range []string{"Steward", "Matter"} {
+		if svcTy[name] != "VIRTUAL_OBJECT" || svcMap[name]["OnEvent"] != "EXCLUSIVE" || svcMap[name]["Think"] != "EXCLUSIVE" || svcMap[name]["GetState"] != "SHARED" {
+			t.Fatalf("%s is registered as %q with %v", name, svcTy[name], svcMap[name])
+		}
 	}
-	if svcMap["ItemLedger"]["OnGitHubEvent"] != "EXCLUSIVE" {
-		t.Fatalf("expected ItemLedger.OnGitHubEvent EXCLUSIVE, got %q", svcMap["ItemLedger"]["OnGitHubEvent"])
-	}
-	if svcMap["ItemLedger"]["GetState"] != "SHARED" {
-		t.Fatalf("expected ItemLedger.GetState SHARED, got %q", svcMap["ItemLedger"]["GetState"])
+	// A pull request reads the brief while the repository may be thinking.
+	if svcMap["Steward"]["Brief"] != "SHARED" {
+		t.Fatalf("Steward.Brief is %q", svcMap["Steward"]["Brief"])
 	}
 
 	if svcTy["RateLimiter"] != "VIRTUAL_OBJECT" {

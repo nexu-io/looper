@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -65,6 +66,8 @@ type eventItem struct {
 	Title  string `json:"title"`
 	Body   string `json:"body"`
 	State  string `json:"state"`
+	// Set on an issue event when the issue is really a pull request.
+	PullRequest *struct{} `json:"pull_request"`
 }
 
 type checkItem struct {
@@ -95,6 +98,7 @@ func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signa
 	for _, c := range []*checkItem{p.CheckRun, p.CheckSuite} {
 		if c != nil {
 			sig.Text = strings.TrimSpace(strings.Join([]string{c.Name, c.Status, c.Conclusion}, " "))
+			sig.Kind = ciKind(event, c)
 			if len(c.PullRequests) > 0 {
 				sig.Number = c.PullRequests[0].Number
 			}
@@ -106,7 +110,31 @@ func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signa
 	return sig
 }
 
-// Forward queues the event for the repo's steward (/send returns at once, well inside
+// ciKind sorts CI events into progress and results. A suite passes once; its runs pass one by one.
+func ciKind(event string, c *checkItem) string {
+	switch {
+	case c.Status != "completed":
+		return "ci_progress"
+	case !slices.Contains([]string{"success", "neutral", "skipped"}, c.Conclusion):
+		return "ci_failed"
+	case event == "check_suite":
+		return "ci_passed"
+	default:
+		return "ci_progress"
+	}
+}
+
+// matterOf returns the Restate object that looks after this event: a pull request's own
+// matter, or the repository for everything else.
+func matterOf(repo string, p eventPayload, number int) string {
+	onPull := p.PullRequest != nil || (p.Issue != nil && p.Issue.PullRequest != nil) || ((p.CheckRun != nil || p.CheckSuite != nil) && number > 0)
+	if onPull {
+		return "Matter/" + url.PathEscape(restateobj.PullKey(repo, number))
+	}
+	return "Steward/" + url.PathEscape(repo)
+}
+
+// Forward queues the event for the matter it belongs to (/send returns at once, well inside
 // GitHub's 10s webhook timeout). The model, not this code, decides what matters.
 func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body []byte, at time.Time) (forwardOutcome, error) {
 	var p eventPayload
@@ -120,11 +148,12 @@ func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body [
 	if f.self != "" && p.Sender.Login == f.self {
 		return forwardIgnored, nil
 	}
-	raw, err := json.Marshal(toSignal(event, guid, p, at))
+	sig := toSignal(event, guid, p, at)
+	raw, err := json.Marshal(sig)
 	if err != nil {
 		return 0, err
 	}
-	target := fmt.Sprintf("%s/Steward/%s/OnEvent/send", f.ingress, url.PathEscape(repo))
+	target := fmt.Sprintf("%s/%s/OnEvent/send", f.ingress, matterOf(repo, p, sig.Number))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
 	if err != nil {
 		return 0, err

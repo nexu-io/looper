@@ -27,11 +27,9 @@ import (
 	"restate-looper/internal/restateobj"
 )
 
-func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
+func TestE2EPullRequestIsReviewedOncePerCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-
-	restateBin := requireRestateServerBin(t)
 
 	// 1. Create a real local bare git repo with refs/pull/719/head so MirrorManager tests real git worktree creation.
 	remoteBareDir, headSHA := createFakePRRemoteRepo(t, 719)
@@ -96,7 +94,7 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 					"patch":     "@@ -2410,1 +2410,1 @@\n-gh api --slurp\n+gh api --slurp --jq '.[]'",
 				},
 			})
-		case "/repos/nexu-io/looper/pulls/719/comments":
+		case "/repos/nexu-io/looper/pulls/719/comments", "/repos/nexu-io/looper/issues/comments", "/repos/nexu-io/looper/labels", "/repos/nexu-io/looper/pulls":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `[]`)
 		case fmt.Sprintf("/repos/nexu-io/looper/commits/%s/check-runs", headSHA):
@@ -136,131 +134,57 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 		t.Fatalf("ghclient.NewMirrorManager: %v", err)
 	}
 
-	var reviewExecCalls atomic.Int64
+	var reviewExecCalls, blocked atomic.Int64
 	shadowDir := filepath.Join(workDir, "shadow")
-	ledger := restateobj.NewItemLedger(restateobj.ItemLedgerConfig{
-		Observer:        gh,
-		Worktrees:       mirrors,
-		ShadowMode:      true,
-		PolicyHash:      "policy-e2e-v1",
-		ShadowDir:       shadowDir,
-		RateLimitBucket: "llm-global",
-		RateLimitRequest: restateobj.AcquireReq{
-			Tokens:        1,
-			Capacity:      10,
-			RefillPerHour: 60,
+	env := startRestateEnv(t, ctx, restateobj.Matter{
+		Dir: t.TempDir(), Batch: 50 * time.Millisecond, LimitBucket: "llm-global",
+		PullRequest: gh.ViewPR,
+		Decide: func(context.Context, restateobj.View) (restateobj.Decision, int64, error) {
+			return restateobj.Decision{Steps: []restateobj.Step{{Action: "review"}}}, 1, nil
 		},
-		ReviewFn: func(rctx context.Context, in restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
-			reviewExecCalls.Add(1)
-			if in.WorktreePath == "" {
-				return nil, fmt.Errorf("expected materialized worktree path")
-			}
-			if _, err := os.Stat(filepath.Join(in.WorktreePath, "README.md")); err != nil {
-				return nil, fmt.Errorf("expected README.md inside read-only worktree: %w", err)
-			}
-			rep, err := codexExec.ReviewPR(rctx, codexrpc.ReviewRequest{
-				Repo:         in.Owner + "/" + in.Repo,
-				PRNumber:     in.PRNumber,
-				Title:        in.Title,
-				Body:         in.Body,
-				Author:       in.Author,
-				HeadSHA:      in.HeadSHA,
-				BaseRef:      in.BaseRef,
-				WorktreePath: in.WorktreePath,
-				Diff:         in.Diff,
-				ChangedFiles: in.ChangedFiles,
-				PoliciesDir:  "policies",
-			})
-			if err != nil {
-				return nil, err
-			}
-			findings := make([]restateobj.ReviewFinding, 0, len(rep.Findings))
-			for _, f := range rep.Findings {
-				findings = append(findings, restateobj.ReviewFinding{
-					Severity:   f.Severity,
-					File:       f.File,
-					Line:       f.Line,
-					Title:      f.Title,
-					Detail:     f.Detail,
-					Suggestion: f.Suggestion,
-				})
-			}
-			return &restateobj.ReviewSummary{
-				Verdict:          rep.Verdict,
-				Summary:          rep.Summary,
-				Findings:         findings,
-				Executor:         rep.Executor,
-				InputTokens:      rep.InputTokens,
-				OutputTokens:     rep.OutputTokens,
-				BlockedApprovals: len(rep.BlockedApprovals),
-				CodexVersion:     rep.ProtocolVersion,
-				GeneratedAt:      rep.GeneratedAt,
-			}, nil
+		Reviewer: restateobj.Reviewer{
+			Observer: gh, Worktrees: mirrors, PolicyHash: "p", Dir: shadowDir,
+			Limit: &restateobj.AcquireReq{Tokens: 1, Capacity: 10, RefillPerHour: 60},
+			Review: func(rctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+				reviewExecCalls.Add(1)
+				if _, err := os.Stat(filepath.Join(req.WorktreePath, "README.md")); err != nil {
+					return nil, fmt.Errorf("expected README.md inside read-only worktree: %w", err)
+				}
+				rep, err := codexExec.ReviewPR(rctx, req)
+				if err == nil {
+					blocked.Add(int64(len(rep.BlockedApprovals)))
+				}
+				return rep, err
+			},
 		},
 	})
-	limiter := restateobj.NewRateLimiter()
+	defer env.stop()
+	ingressURL := env.ingress
+	c := client{t, ctx, ingressURL, "Matter/" + url.PathEscape(restateobj.PullKey("nexu-io/looper", 719))}
 
-	// 4. Start real Restate sdk-go service endpoint + real local restate-server binary.
-	ingressURL, stopEnv := startRestateTestEnv(t, ctx, restateBin, ledger, limiter)
-	defer stopEnv()
-
-	entityKey := restateobj.BuildEntityKey("nexu-io", "looper", 719)
-	escapedKey := url.PathEscape(entityKey)
-
-	ev1 := restateobj.GitHubEvent{
-		DeliveryID: "gh-delivery-pr719-1",
-		EventType:  "pull_request",
-		Action:     "synchronize",
-		Owner:      "nexu-io",
-		Repo:       "looper",
-		PRNumber:   719,
-		PolicyHash: "policy-e2e-v1",
+	// Two decisions both want a review of the same commit: the push, then the review result.
+	c.send(restateobj.Signal{DeliveryID: "push", Event: "pull_request", Action: "synchronize"})
+	st := c.waitTurn(2)
+	if reviewExecCalls.Load() != 1 || st.Journal[1].Decision.Steps[0].Outcome != "skipped: this commit was already sent for review" {
+		t.Fatalf("%d reviews, second decision %+v", reviewExecCalls.Load(), st.Journal[1].Decision)
 	}
-
-	// (A) First delivery -> full durable execution through Restate + RateLimiter + Mock CodexReviewExecutor.
-	var res1 restateobj.HandleResult
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escapedKey), "gh-delivery-pr719-1", ev1, &res1)
-	if res1.Status != "reviewed" || res1.Skipped {
-		t.Fatalf("first delivery: expected reviewed, got %+v", res1)
+	if r := st.Review; r.LastSHA != headSHA || r.Last == nil || r.Last.Verdict != "request_changes_advisory" || len(r.Last.Findings) != 1 {
+		t.Fatalf("unexpected review state: %+v", r)
 	}
-	if res1.Review == nil || res1.Review.Verdict != "request_changes_advisory" || len(res1.Review.Findings) != 1 {
-		t.Fatalf("unexpected review summary: %+v", res1.Review)
-	}
-	if res1.Review.BlockedApprovals != 2 { // one in each of the two turns
-		t.Fatalf("expected 2 fail-closed blocked approvals, got %d", res1.Review.BlockedApprovals)
-	}
-	if reviewExecCalls.Load() != 1 {
-		t.Fatalf("expected reviewExecCalls=1, got %d", reviewExecCalls.Load())
+	if blocked.Load() != 2 { // one in each of the two turns
+		t.Fatalf("expected 2 fail-closed blocked approvals, got %d", blocked.Load())
 	}
 	if _, err := os.Stat(filepath.Join(shadowDir, "nexu-io__looper", "pr-719", "review.json")); err != nil {
-		t.Fatalf("expected shadow artifact on disk: %v", err)
-	}
-
-	// (B) Second delivery with EXACT SAME idempotency-key -> Restate native idempotency dedupe!
-	hitsBeforeReplay := ghMetaHits.Load()
-	var res2 restateobj.HandleResult
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escapedKey), "gh-delivery-pr719-1", ev1, &res2)
-	if res2.Status != "reviewed" || res2.HeadSHA != headSHA {
-		t.Fatalf("idempotent replay: unexpected result %+v", res2)
-	}
-	if reviewExecCalls.Load() != 1 || ghMetaHits.Load() != hitsBeforeReplay {
-		t.Fatalf("Restate native idempotency dedupe failed: reviewCalls=%d ghMetaHits=%d (before=%d)",
-			reviewExecCalls.Load(), ghMetaHits.Load(), hitsBeforeReplay)
-	}
-
-	// (C) Third delivery with DIFFERENT idempotency-key on same headSHA -> ItemLedger state-hash no-op skip + GitHub ETag 304!
-	ev2 := ev1
-	ev2.DeliveryID = "gh-delivery-pr719-2"
-	var res3 restateobj.HandleResult
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escapedKey), "gh-delivery-pr719-2", ev2, &res3)
-	if !res3.Skipped || res3.Status != "skipped_noop" || res3.Reason != "head_sha_already_reviewed" {
-		t.Fatalf("expected skipped_noop on same headSHA, got %+v", res3)
-	}
-	if reviewExecCalls.Load() != 1 {
-		t.Fatalf("expected reviewExecCalls to remain 1 on no-op skip, got %d", reviewExecCalls.Load())
+		t.Fatalf("expected the review on disk: %v", err)
 	}
 	if gh304Hits.Load() < 1 {
-		t.Fatalf("expected GitHub ETag 304 cache revalidation on second observation, got 304 hits=%d", gh304Hits.Load())
+		t.Fatal("repeated reads did not use the GitHub ETag cache")
+	}
+	hits := ghMetaHits.Load()
+	c.send(restateobj.Signal{DeliveryID: "push", Event: "pull_request", Action: "synchronize"}) // redelivered
+	time.Sleep(500 * time.Millisecond)
+	if ghMetaHits.Load() != hits || c.state().Turn != 2 {
+		t.Fatal("a redelivered event ran again")
 	}
 
 	// (E) RateLimiter Virtual Object burst test + GetBucket + Reset + durable Sleep wait!
@@ -294,102 +218,52 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 	if !f1.Allowed || !f2.Allowed || f2.WaitedMs <= 0 {
 		t.Fatalf("expected fast bucket durable Sleep wait to succeed, got f1=%+v f2=%+v", f1, f2)
 	}
-
-	// (F) Shared concurrent read ItemLedger/GetState returns complete durable state & audit log.
-	var state restateobj.ItemState
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/GetState", ingressURL, escapedKey), "", nil, &state)
-	if state.LastReviewedSHA != headSHA || state.LastReview == nil || len(state.AuditLog) != 2 {
-		t.Fatalf("unexpected durable ItemState: %+v", state)
-	}
-}
-
-func TestE2ERealCodexHandshakeThroughRestate(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	restateBin := requireRestateServerBin(t)
-	codexBin := codexrpc.DefaultCodexBinary()
-	if _, err := os.Stat(codexBin); err != nil {
-		t.Skipf("codex binary not installed at %s: %v", codexBin, err)
-	}
-
-	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/nexu-io/looper/pulls/719":
-			if strings.Contains(r.Header.Get("Accept"), "diff") {
-				_, _ = io.WriteString(w, "diff --git a/a.go b/a.go\n+package a\n")
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"number": 719, "title": "handshake test", "state": "open", "changed_files": 1,
-				"user": map[string]any{"login": "dev"},
-				"head": map[string]any{"ref": "b", "sha": "sha719handshake"},
-				"base": map[string]any{"ref": "main"},
-			})
-		case "/repos/nexu-io/looper/pulls/719/files":
-			_, _ = io.WriteString(w, `[{"filename":"a.go","status":"modified","additions":1,"deletions":0,"changes":1}]`)
-		case "/repos/nexu-io/looper/pulls/719/comments":
-			_, _ = io.WriteString(w, `[]`)
-		case "/repos/nexu-io/looper/commits/sha719handshake/check-runs":
-			_, _ = io.WriteString(w, `{"total_count":0,"check_runs":[]}`)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer ghMock.Close()
-
-	gh, err := ghclient.NewClient(ctx, ghclient.ClientConfig{BaseURL: ghMock.URL, DisableGHCLI: true})
-	if err != nil {
-		t.Fatalf("ghclient.NewClient: %v", err)
-	}
-
-	dryExec := &codexrpc.DryRunExecutor{ProbeCodexBinary: true, CodexBinary: codexBin}
-	ledger := restateobj.NewItemLedger(restateobj.ItemLedgerConfig{
-		Observer:   gh,
-		PolicyHash: "dry-run-handshake",
-		ShadowDir:  filepath.Join(t.TempDir(), "shadow"),
-		ReviewFn: func(rctx context.Context, in restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
-			rep, err := dryExec.ReviewPR(rctx, codexrpc.ReviewRequest{
-				Repo:         in.Owner + "/" + in.Repo,
-				PRNumber:     in.PRNumber,
-				Title:        in.Title,
-				HeadSHA:      in.HeadSHA,
-				Diff:         in.Diff,
-				ChangedFiles: in.ChangedFiles,
-			})
-			if err != nil {
-				return nil, err
-			}
-			return &restateobj.ReviewSummary{
-				Verdict:      rep.Verdict,
-				Summary:      rep.Summary,
-				Executor:     rep.Executor,
-				CodexVersion: rep.ProtocolVersion,
-				GeneratedAt:  rep.GeneratedAt,
-			}, nil
-		},
-	})
-
-	ingressURL, stopEnv := startRestateTestEnv(t, ctx, restateBin, ledger, restateobj.NewRateLimiter())
-	defer stopEnv()
-
-	escapedKey := url.PathEscape(restateobj.BuildEntityKey("nexu-io", "looper", 719))
-	var res restateobj.HandleResult
-	mustPostJSON(t, ctx, fmt.Sprintf("%s/ItemLedger/%s/OnGitHubEvent", ingressURL, escapedKey), "gh-handshake-1", restateobj.GitHubEvent{
-		DeliveryID: "gh-handshake-1",
-		EventType:  "pull_request",
-		Action:     "opened",
-		Owner:      "nexu-io",
-		Repo:       "looper",
-		PRNumber:   719,
-		PolicyHash: "dry-run-handshake",
-	}, &res)
-	if res.Status != "reviewed" || res.Review == nil || !strings.Contains(res.Review.CodexVersion, codexrpc.PinnedCodexVersion) {
-		t.Fatalf("expected live codex %s handshake via Restate, got %+v", codexrpc.PinnedCodexVersion, res)
-	}
 }
 
 // --- Test harness helpers ---
+
+// client talks to one matter.
+type client struct {
+	t       *testing.T
+	ctx     context.Context
+	ingress string
+	object  string // service/key
+}
+
+func (c client) send(sig restateobj.Signal) {
+	c.t.Helper()
+	mustPostJSON(c.t, c.ctx, c.ingress+"/"+c.object+"/OnEvent", sig.DeliveryID, sig, nil)
+}
+
+func (c client) state() (st restateobj.MatterState) {
+	c.t.Helper()
+	mustPostJSON(c.t, c.ctx, c.ingress+"/"+c.object+"/GetState", "", nil, &st)
+	return st
+}
+
+func (c client) waitFor(what string, ok func(restateobj.MatterState) bool) restateobj.MatterState {
+	c.t.Helper()
+	for c.ctx.Err() == nil {
+		if st := c.state(); ok(st) {
+			return st
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("%s: %s never happened", c.object, what)
+	return restateobj.MatterState{}
+}
+
+func (c client) waitTurn(n int) restateobj.MatterState {
+	c.t.Helper()
+	return c.waitFor(fmt.Sprintf("turn %d", n), func(st restateobj.MatterState) bool { return st.Turn >= n })
+}
+
+func outcomes(st restateobj.MatterState) (out []string) {
+	for _, s := range st.Journal[len(st.Journal)-1].Decision.Steps {
+		out = append(out, s.Outcome)
+	}
+	return out
+}
 
 func requireRestateServerBin(t *testing.T) string {
 	t.Helper()
@@ -405,12 +279,10 @@ func requireRestateServerBin(t *testing.T) string {
 	return ""
 }
 
-func serveObjects(t *testing.T, addr string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) context.CancelFunc {
+func serveMatters(t *testing.T, addr string, m restateobj.Matter) context.CancelFunc {
 	t.Helper()
-	srv := restateobj.BindObjects(server.NewRestate(), ledger, limiter)
-	for _, st := range stewards {
-		restateobj.BindSteward(srv, st)
-	}
+	srv := server.NewRestate()
+	restateobj.BindMatters(srv, m, restateobj.NewRateLimiter())
 	handler, err := srv.Handler()
 	if err != nil {
 		t.Fatal(err)
@@ -424,20 +296,15 @@ func serveObjects(t *testing.T, addr string, ledger *restateobj.ItemLedger, limi
 	return func() { _ = h.Close() }
 }
 
-func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) (string, func()) {
-	t.Helper()
-	env := startRestateEnv(t, ctx, restateBin, ledger, limiter, stewards...)
-	return env.ingress, env.stop
-}
-
 type restateEnv struct {
 	ingress, admin, service string
 	stopService             context.CancelFunc
 	stop                    func()
 }
 
-func startRestateEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) restateEnv {
+func startRestateEnv(t *testing.T, ctx context.Context, m restateobj.Matter) restateEnv {
 	t.Helper()
+	restateBin := requireRestateServerBin(t)
 
 	svcPort := freePort(t)
 	adminPort := freePort(t)
@@ -445,7 +312,7 @@ func startRestateEnv(t *testing.T, ctx context.Context, restateBin string, ledge
 	fabricPort := freePort(t)
 
 	svcAddr := fmt.Sprintf("127.0.0.1:%d", svcPort)
-	svcCancel := serveObjects(t, svcAddr, ledger, limiter, stewards...)
+	svcCancel := serveMatters(t, svcAddr, m)
 
 	baseDir := t.TempDir()
 	cmd := exec.Command(restateBin,

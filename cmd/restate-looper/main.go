@@ -17,7 +17,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -88,7 +87,6 @@ func runServe(args []string) error {
 	workDir := fs.String("work-dir", ".restate-looper", "Local working directory for mirrors, worktrees, and shadow artifacts")
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
-	liveCodex := fs.Bool("live-codex", true, "Use live shared codex app-server turn/start (false = zero-token dry-run + live handshake probe)")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments and change labels, even in shadow mode")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
@@ -110,21 +108,15 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	policyHash := computePolicyHash(*policiesDir, *liveCodex)
+	policyHash := computePolicyHash(*policiesDir)
 	rt, err := buildRuntime(ctx, runtimeConfig{
 		AppCreds:       appCreds,
 		ReferenceRepo:  *referenceRepo,
 		WorkDir:        *workDir,
-		PoliciesDir:    *policiesDir,
-		PolicyHash:     policyHash,
 		ShadowMode:     *shadow,
 		ActIn:          strings.Split(*actIn, ","),
 		ReservedLabels: strings.Split(*reservedLabels, ","),
-		LiveCodex:      *liveCodex,
-		Model:          *model,
 		CodexBin:       *codexBin,
-		RLCapacity:     *rlCapacity,
-		RLRefill:       *rlRefill,
 	})
 	if err != nil {
 		return err
@@ -137,14 +129,10 @@ func runServe(args []string) error {
 	for _, slug := range strings.Split(*repos, ",") {
 		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
 	}
-	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	if rt.CodexClient != nil {
-		steward := newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash)
-		steward.Manages = func(repo string) bool { return forwarder.repos[strings.ToLower(repo)] }
-		restateobj.BindSteward(restateSrv, steward)
-	} else {
-		return errors.New("serve needs --live-codex=true: the model decides what to do")
-	}
+	restateSrv := server.NewRestate()
+	matter := newMatter(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash)
+	matter.Manages = func(repo string) bool { return forwarder.repos[strings.ToLower(repo)] }
+	restateobj.BindMatters(restateSrv, matter, restateobj.NewRateLimiter())
 	webhookHandler := newWebhookHandler(forwarder, effectiveSecret)
 	webhookHTTP := &http.Server{
 		Addr:              *webhookListen,
@@ -163,8 +151,8 @@ func runServe(args []string) error {
 
 	errCh := make(chan error, 2)
 	go func() {
-		fmt.Printf("[serve] Restate service endpoint listening on %s (ItemLedger, RateLimiter; auth=%s shadow=%v live-codex=%v policy=%s)\n",
-			*listenAddr, rt.GHClient.AuthMode(), *shadow, *liveCodex, policyHash)
+		fmt.Printf("[serve] Restate service endpoint listening on %s (auth=%s shadow=%v policy=%s)\n",
+			*listenAddr, rt.GHClient.AuthMode(), *shadow, policyHash)
 		if credsFile != "" {
 			fmt.Printf("[serve] loaded GitHub App credentials from %s (%s)\n", credsFile, appCreds.RedactedSummary())
 		}
@@ -243,27 +231,16 @@ type runtimeConfig struct {
 	AppCreds       *ghclient.AppCredentials
 	ReferenceRepo  string
 	WorkDir        string
-	PoliciesDir    string
-	PolicyHash     string
 	ShadowMode     bool
 	ActIn          []string
 	ReservedLabels []string
-	LiveCodex      bool
-	Model          string
 	CodexBin       string
-	RLCapacity     float64
-	RLRefill       float64
 }
 
 type appRuntime struct {
 	GHClient    *ghclient.Client
 	Mirrors     *ghclient.MirrorManager
-	Ledger      *restateobj.ItemLedger
-	Limiter     *restateobj.RateLimiter
 	CodexClient *codexrpc.AppServerClient
-
-	reportMu   sync.Mutex
-	lastReport *codexrpc.ReviewReport
 }
 
 func (r *appRuntime) Close() {
@@ -312,125 +289,13 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 	rt := &appRuntime{
 		GHClient: gh,
 		Mirrors:  mirrors,
-		Limiter:  restateobj.NewRateLimiter(),
 	}
 
-	var executor codexrpc.ReviewExecutor
-	if cfg.LiveCodex {
-		client, err := codexrpc.StartAppServer(ctx, codexrpc.ClientOptions{
-			Binary: cfg.CodexBin,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("start shared codex app-server: %w", err)
-		}
-		rt.CodexClient = client
-		executor = &codexrpc.CodexReviewExecutor{
-			Client:      client,
-			PoliciesDir: cfg.PoliciesDir,
-			Model:       cfg.Model,
-		}
-	} else {
-		executor = &codexrpc.DryRunExecutor{
-			ProbeCodexBinary: true,
-			CodexBinary:      cfg.CodexBin,
-		}
-	}
-
-	reviewFn := func(rctx context.Context, in restateobj.ReviewInput) (*restateobj.ReviewSummary, error) {
-		role, err := gh.Permission(rctx, in.Owner, in.Repo, in.Author)
-		if err != nil {
-			role = "" // the reviewer then treats the author as unknown
-		}
-		rep, err := executor.ReviewPR(rctx, codexrpc.ReviewRequest{
-			AuthorRole:   role,
-			Repo:         fmt.Sprintf("%s/%s", in.Owner, in.Repo),
-			PRNumber:     in.PRNumber,
-			Title:        in.Title,
-			Body:         in.Body,
-			Author:       in.Author,
-			HeadSHA:      in.HeadSHA,
-			BaseRef:      in.BaseRef,
-			WorktreePath: in.WorktreePath,
-			Diff:         in.Diff,
-			Instructions: in.Instructions,
-			Previous:     previousReview(in.Previous),
-			PreviousSHA:  in.PreviousSHA,
-			ChangedFiles: in.ChangedFiles,
-			PoliciesDir:  cfg.PoliciesDir,
-			Model:        cfg.Model,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return mapReportToSummary(rep, cfg.Model), nil
-	}
-
-	rt.Ledger = restateobj.NewItemLedger(restateobj.ItemLedgerConfig{
-		Observer:        gh,
-		Worktrees:       mirrors,
-		ReviewFn:        reviewFn,
-		ShadowMode:      cfg.ShadowMode,
-		PolicyHash:      cfg.PolicyHash,
-		ShadowDir:       filepath.Join(absWorkDir, "shadow"),
-		RateLimitBucket: modelBucket,
-		RateLimitRequest: restateobj.AcquireReq{
-			Tokens:        reviewTurns,
-			Capacity:      cfg.RLCapacity,
-			RefillPerHour: cfg.RLRefill,
-			MaxWaitMs:     0,
-		},
-	})
-
-	return rt, nil
-}
-
-// reviewTurns is what one review can cost: the review, then the maintainer's second look.
-const reviewTurns = 2
-
-// previousReview keeps only what the reviewer said, not run metadata.
-func previousReview(r *restateobj.ReviewSummary) string {
-	if r == nil {
-		return ""
-	}
-	raw, err := json.MarshalIndent(map[string]any{
-		"verdict": r.Verdict, "summary": r.Summary, "findings": r.Findings, "enough": r.Enough, "enoughWhy": r.EnoughWhy,
-		"decider": r.Decider, "deciderWhy": r.DeciderWhy,
-	}, "", "  ")
+	rt.CodexClient, err = codexrpc.StartAppServer(ctx, codexrpc.ClientOptions{Binary: cfg.CodexBin})
 	if err != nil {
-		return ""
+		return nil, fmt.Errorf("start shared codex app-server: %w", err)
 	}
-	return string(raw)
-}
-
-func mapReportToSummary(rep *codexrpc.ReviewReport, model string) *restateobj.ReviewSummary {
-	findings := make([]restateobj.ReviewFinding, 0, len(rep.Findings))
-	for _, f := range rep.Findings {
-		findings = append(findings, restateobj.ReviewFinding{
-			Severity:   f.Severity,
-			Blocking:   f.Blocking,
-			File:       f.File,
-			Line:       f.Line,
-			Title:      f.Title,
-			Detail:     f.Detail,
-			Suggestion: f.Suggestion,
-		})
-	}
-	return &restateobj.ReviewSummary{
-		Verdict:          rep.Verdict,
-		Summary:          rep.Summary,
-		Enough:           rep.Enough,
-		EnoughWhy:        rep.EnoughWhy,
-		Decider:          rep.Decider,
-		DeciderWhy:       rep.DeciderWhy,
-		Findings:         findings,
-		Executor:         rep.Executor,
-		Model:            model,
-		InputTokens:      rep.InputTokens,
-		OutputTokens:     rep.OutputTokens,
-		BlockedApprovals: len(rep.BlockedApprovals),
-		CodexVersion:     rep.ProtocolVersion,
-		GeneratedAt:      rep.GeneratedAt,
-	}
+	return rt, nil
 }
 
 // --- Thin GitHub Webhook HTTP Ingress ---
@@ -574,13 +439,8 @@ func registerRestateDeployment(ctx context.Context, adminURL, serviceURI string)
 
 // --- Small utilities ---
 
-func computePolicyHash(policiesDir string, liveCodex bool) string {
+func computePolicyHash(policiesDir string) string {
 	h := sha256.New()
-	if liveCodex {
-		_, _ = h.Write([]byte("mode:live-codex\n"))
-	} else {
-		_, _ = h.Write([]byte("mode:dry-run\n"))
-	}
 	for _, name := range []string{"charter.md", "policy.md", "review.md", "settle.md"} {
 		data, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err == nil {

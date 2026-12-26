@@ -877,14 +877,12 @@ func formatCommandField(raw json.RawMessage) string {
 	return string(raw)
 }
 
-// CodexReviewExecutor wraps one shared AppServerClient to implement ReviewExecutor.
+// CodexReviewExecutor wraps one shared AppServerClient to review pull requests.
 type CodexReviewExecutor struct {
 	Client      *AppServerClient
 	PoliciesDir string
 	Model       string
 }
-
-var _ ReviewExecutor = (*CodexReviewExecutor)(nil)
 
 // reviewTimeout is far above a normal review (about a minute) and only catches a dead session.
 const reviewTimeout = 15 * time.Minute

@@ -7,15 +7,19 @@ A GitHub App that maintains repositories. The model decides what needs doing; co
 ```
 GitHub App events (delivery pull, or /webhooks/github push)
         │  deduplicated by X-GitHub-Delivery
+        ├──────────────── everything else ───────────────┐
+        ▼ events of a pull request                       ▼
+Matter/<owner/repo#n>    one per pull request    Steward/<owner/repo>    one per repository
+        │  handles what concerns only itself             │  decides what matters most
+        ├── latest state (no model call) ───────────────►│
+        ├── a report, or its ending (wakes it) ─────────►│
+        │◄── the brief, read on every wake-up ───────────┤
+        │◄── follow: a note that wakes it ───────────────┤
         ▼
-Steward/<owner/repo>          one per repository; the model picks the next steps
-        │  review_pr
-        ▼
-ItemLedger/<PR>               one per PR; at most one successful review per commit and policy
-        ├─ observe the PR on GitHub
-        ├─ RateLimiter        shared model quota
-        └─ review             read-only checkout, model review, then a second look as the maintainer
+Review                   independent: sees the code and its own last review, not the matter's memory
 ```
+
+Both are the same loop, a *matter*: wake up, look, let the model decide, act, wait. A repository never ends; a pull request's matter ends with it. All model calls share one `RateLimiter` quota.
 
 ## Components & Pinned Versions
 
@@ -25,16 +29,16 @@ ItemLedger/<PR>               one per PR; at most one successful review per comm
 - **Codex Runtime**: `codex-cli 0.177.3` (`codex app-server` JSON-RPC 2.0 NDJSON over stdio, Go stdlib-only client)
 - **Packages**:
   - `internal/github/`: GitHub REST client with ETag `304` caching, `ghinstallation/v2` GitHub App installation auth (`~/.restate-looper/secrets/github-app.json` or `--app-creds`), `ListOpenIssues`, write methods (`PostReview`, `PostComment`) strictly gated behind `Shadow == false`, plus `--reference-if-able` bare mirror & hookless/symlink-free detached worktree materializer.
-  - `internal/restateobj/`: `ItemLedger` Virtual Object, `RateLimiter` (durable token bucket) and `Steward` Virtual Objects.
-  - `internal/codexrpc/`: 1-method `ReviewExecutor` interface, `DryRunExecutor` (checks the pipeline, never judges a change), `AppServerClient` (concurrent multi-thread demux + fail-closed bidirectional approval rejection), and `CodexReviewExecutor`.
-  - `policies/`: what the model is told; `steward.md` and `review.md` are the main ones.
+  - `internal/restateobj/`: the matter loop (`matter.go`), reviews (`review.go`) and `RateLimiter`, a durable token bucket.
+  - `internal/codexrpc/`: `AppServerClient` (concurrent multi-thread demux + fail-closed bidirectional approval rejection), and `CodexReviewExecutor`.
+  - `policies/`: what the model is told; `steward.md` (repository), `pull-request.md`, `common.md` (both) and `review.md`.
   - `cmd/restate-looper/`: the `setup-app` and `serve` commands.
   - `.github/workflows/ci.yml`: GitHub Actions CI (`gofmt -l .`, `go vet ./...`, `go test -count=1 -race ./internal/... ./cmd/...`).
 
 ## Safety Boundaries
 
 - **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked`, except comments and labels in repositories named by `--act-in`. Bare mirrors hard-disable push (`no_push`).
-- **Comments and labels (`--act-in owner/repo`)**: Off by default, and it refuses to start without GitHub App credentials, so Looper never speaks as a person. In the listed repositories the steward may post comments and change existing labels, at most 30 steps a day per repository. `--reserved-labels` names prefixes it must leave alone. The write client blocks every other request. Looper ignores events it caused itself.
+- **Comments and labels (`--act-in owner/repo`)**: Off by default, and it refuses to start without GitHub App credentials, so Looper never speaks as a person. In the listed repositories Looper may post comments and change existing labels, at most 30 at once and 30 a day per repository, however many pull requests it has. `--reserved-labels` names prefixes it must leave alone. The write client blocks every other request. Looper ignores events it caused itself.
 - **Secret Hygiene**: `setup-app` saves GitHub App credentials with `0700` directory and `0600` file permissions and never prints or logs `pem`, `webhook_secret`, or `client_secret`.
 - **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only the checkout and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
 - **Reference Repo Untouched**: `--reference-repo` is passed strictly to `git clone --bare --reference-if-able` and never mutated.
@@ -62,7 +66,7 @@ Whenever `~/.restate-looper/secrets/github-app.json` exists (or `--app-creds` is
 
 ```bash
 ./bin/restate-server --listen-mode tcp &
-go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true --live-codex=true
+go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true
 ```
 
 `serve` registers itself with Restate on startup.
@@ -71,10 +75,10 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true --live-co
 
 Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-listen`. Both paths use the delivery GUID as the Restate idempotency key, so running both does not run an event twice.
 
-**Who decides what to do.** Every event goes to the `Steward`, one durable object per repository. It gathers events for 20s, shows the model the open work, its own memory and its recent decisions, and the model picks the next steps and when to wake up again. `policies/steward.md` describes the job; a `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`).
+**Who decides what to do.** An event goes to the matter it belongs to. The matter gathers events for 20s, shows the model the current facts, its own memory and its recent decisions, and the model picks the next steps and when to wake up again. CI results wake it only if it said it was waiting for them; everything else always does. A pull request reports to the repository only when other work might have to change; its ending is always reported. A `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`).
 
 **When a review is finished.** The reviewer answers "would merging this now leave the repository better?", sees its own previous review, and then looks again as the maintainer (`policies/settle.md`) to decide which findings are worth holding the merge for. It says when it has seen `enough`; no round limit is involved.
 
 **Run Looper with its own `CODEX_HOME`.** Otherwise your personal Codex instructions, plugins and MCP servers become part of its judgment. Set `project_doc_max_bytes = 0` there so files in a reviewed repository are not read as instructions.
 
-Code keeps only the hard limits: steps must target an open item, `review_pr` starts by itself, comments and labels happen only with `--act-in`, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
+Code keeps only the hard limits. A pull request's matter acts only on itself; the repository acts on open issues and only sends notes to pull requests. One commit is reviewed once per review policy. Comments and labels happen only with `--act-in`; other steps are recorded as proposals. Each matter takes at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.

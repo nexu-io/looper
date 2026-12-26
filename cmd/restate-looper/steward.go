@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,38 +15,65 @@ import (
 	"restate-looper/internal/restateobj"
 )
 
-var decisionSchema = json.RawMessage(`{
-  "type": "object", "additionalProperties": false,
-  "required": ["assessment", "steps", "nextCheckMinutes", "memory"],
-  "properties": {
-    "assessment": {"type": "string"},
-    "steps": {"type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["action", "number", "why", "instructions", "labels"],
-      "properties": {
-        "action": {"type": "string", "enum": ["review_pr", "reply", "label", "close", "fix", "ask_human"]},
-        "number": {"type": "integer"},
-        "why": {"type": "string"},
-        "instructions": {"type": "string"},
-        "labels": {"type": "array", "items": {"type": "string"}}
-      }}},
-    "nextCheckMinutes": {"type": "integer"},
-    "memory": {"type": "string"}
-  }
-}`)
+// decisionSchema is the shape of an answer. A repository and a pull request can take
+// different steps, and only a pull request reports upwards.
+func decisionSchema(pull bool) json.RawMessage {
+	actions := []string{"follow", "reply", "label", "close", "fix", "ask_human"}
+	if pull {
+		actions[0] = "review"
+	}
+	object := func(props map[string]any) map[string]any {
+		return map[string]any{"type": "object", "additionalProperties": false, "properties": props, "required": slices.Sorted(maps.Keys(props))}
+	}
+	text, number := map[string]any{"type": "string"}, map[string]any{"type": "integer"}
+	list := func(of any) map[string]any { return map[string]any{"type": "array", "items": of} }
+	step := map[string]any{"action": map[string]any{"type": "string", "enum": actions}, "why": text, "instructions": text, "labels": list(text)}
+	answer := map[string]any{
+		"assessment": text, "nextCheckMinutes": number, "memory": text,
+		"waitingFor": list(map[string]any{"type": "string", "enum": []string{"ci_passed", "ci_failed"}}),
+	}
+	if pull {
+		report := object(map[string]any{"decisionWanted": text, "facts": text, "sources": list(text)})
+		answer["report"] = map[string]any{"anyOf": []any{report, map[string]any{"type": "null"}}}
+	} else {
+		step["number"] = number
+		answer["focus"] = text
+	}
+	answer["steps"] = list(object(step))
+	raw, err := json.Marshal(object(answer))
+	if err != nil {
+		panic(err) // built from literals
+	}
+	return raw
+}
 
 // modelBucket is the quota shared by every model call.
 const modelBucket = "llm-global"
 
-func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restateobj.AcquireReq, policyHash string) *restateobj.Steward {
-	dir := filepath.Join(workDir, "steward")
-	return &restateobj.Steward{
-		PolicyHash:  policyHash,
+// reviewTurns is what one review can cost: the review, then the maintainer's second look.
+const reviewTurns = 2
+
+func newMatter(rt *appRuntime, policiesDir, model, workDir string, limit restateobj.AcquireReq, policyHash string) restateobj.Matter {
+	reviewLimit := limit
+	reviewLimit.Tokens = reviewTurns
+	executor := &codexrpc.CodexReviewExecutor{Client: rt.CodexClient, PoliciesDir: policiesDir, Model: model}
+	return restateobj.Matter{
+		Reviewer: restateobj.Reviewer{
+			Observer: rt.GHClient, Worktrees: rt.Mirrors, PolicyHash: policyHash, Limit: &reviewLimit,
+			Dir: filepath.Join(workDir, "shadow"),
+			Review: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+				owner, repo, _ := strings.Cut(req.Repo, "/")
+				// On an error the role stays empty and the reviewer treats the author as unknown.
+				req.AuthorRole, _ = rt.GHClient.Permission(ctx, owner, repo, req.Author)
+				return executor.ReviewPR(ctx, req)
+			},
+		},
 		LimitBucket: modelBucket,
 		Limit:       &limit,
-		Snapshot:    rt.GHClient.SnapshotRepo,
+		Repository:  rt.GHClient.SnapshotRepo,
+		PullRequest: rt.GHClient.ViewPR,
 		Permission:  rt.GHClient.Permission,
-		Dir:         dir,
+		Dir:         filepath.Join(workDir, "steward"),
 		Login:       rt.GHClient.Login(),
 		CanAct:      rt.GHClient.CanAct,
 		Act: func(ctx context.Context, owner, repo, key string, step restateobj.Step) (string, error) {
@@ -60,15 +89,25 @@ func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restat
 			}
 			return "posted: " + url, nil
 		},
-		Decide: func(ctx context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
+		Decide: func(ctx context.Context, in restateobj.View) (restateobj.Decision, int64, error) {
 			var d restateobj.Decision
-			// Read each time, so editing the policy takes effect without a restart.
-			policy, err := os.ReadFile(filepath.Join(policiesDir, "steward.md"))
-			if err != nil {
-				return d, 0, err
+			role, goals, what := "steward.md", (*string)(nil), in.Repo
+			if in.PullRequest != nil {
+				role, goals, what = "pull-request.md", &in.Brief.Goals, restateobj.PullKey(in.Repo, in.PullRequest.Number)
+			} else {
+				goals = &in.Repository.Goals
 			}
-			if in.Snapshot.Goals == "" {
-				in.Snapshot.Goals = localGoals(workDir, in.Repo)
+			if *goals == "" {
+				*goals = localGoals(workDir, in.Repo)
+			}
+			// Read each time, so editing the policy takes effect without a restart.
+			var policy []byte
+			for _, name := range []string{role, "common.md"} {
+				part, err := os.ReadFile(filepath.Join(policiesDir, name))
+				if err != nil {
+					return d, 0, err
+				}
+				policy = append(append(policy, part...), '\n')
 			}
 			raw, err := json.Marshal(in)
 			if err != nil {
@@ -80,7 +119,7 @@ func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restat
 			if err != nil {
 				return d, 0, err
 			}
-			cwd, err := os.MkdirTemp(absWorkDir, "steward-cwd-")
+			cwd, err := os.MkdirTemp(absWorkDir, "decide-cwd-")
 			if err != nil {
 				return d, 0, err
 			}
@@ -89,14 +128,14 @@ func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restat
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer cancel()
 			tokens, err := rt.CodexClient.AskJSON(ctx, codexrpc.AskRequest{
-				Instructions: string(policy), Cwd: cwd, Model: model, Schema: decisionSchema,
-				Prompt: "Decide what this repository needs now. Current situation as JSON:\n" + string(raw),
+				Instructions: string(policy), Cwd: cwd, Model: model, Schema: decisionSchema(in.PullRequest != nil),
+				Prompt: "Decide what is needed now. Current situation as JSON:\n" + string(raw),
 			}, &d)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[steward] %s: decision failed: %v\n", in.Repo, err)
+				fmt.Fprintf(os.Stderr, "[matter] %s: decision failed: %v\n", what, err)
 				return d, tokens, err
 			}
-			fmt.Printf("[steward] %s: %d signals -> %d steps in %s, %d tokens\n", in.Repo, len(in.Signals), len(d.Steps), time.Since(start).Round(time.Second), tokens)
+			fmt.Printf("[matter] %s: %d signals -> %d steps in %s, %d tokens\n", what, len(in.Signals), len(d.Steps), time.Since(start).Round(time.Second), tokens)
 			return d, tokens, nil
 		},
 	}

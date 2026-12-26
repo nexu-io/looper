@@ -126,3 +126,28 @@ func TestToSignalKeepsTheNewestWords(t *testing.T) {
 		t.Fatalf("check signal: %+v", s)
 	}
 }
+
+func TestEventsGoToTheMatterTheyBelongTo(t *testing.T) {
+	t.Parallel()
+	const pull, repo = "Matter/o%2Fr%239", "Steward/o%2Fr"
+	for _, c := range []struct{ event, payload, target, kind string }{
+		{"pull_request", `{"pull_request":{"number":9}}`, pull, ""},
+		{"issue_comment", `{"issue":{"number":9,"pull_request":{"url":"x"}},"comment":{"body":"hi"}}`, pull, ""},
+		{"issue_comment", `{"issue":{"number":9},"comment":{"body":"hi"}}`, repo, ""},
+		{"push", `{}`, repo, ""},
+		{"check_run", `{"check_run":{"status":"in_progress","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
+		{"check_run", `{"check_run":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
+		{"check_run", `{"check_run":{"status":"completed","conclusion":"failure","pull_requests":[{"number":9}]}}`, pull, "ci_failed"},
+		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_passed"},
+		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"timed_out"}}`, repo, "ci_failed"},
+	} {
+		var p eventPayload
+		if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
+			t.Fatal(err)
+		}
+		s := toSignal(c.event, "g", p, time.Now())
+		if got := matterOf("o/r", p, s.Number); got != c.target || s.Kind != c.kind {
+			t.Errorf("%s %s went to %s as %q", c.event, c.payload, got, s.Kind)
+		}
+	}
+}

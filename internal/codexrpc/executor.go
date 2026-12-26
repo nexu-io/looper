@@ -1,7 +1,6 @@
 package codexrpc
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,14 +9,7 @@ import (
 	"time"
 )
 
-// ReviewExecutor is the thin executor-agnostic interface for PR review.
-// Swapping Codex for Claude, Goose, or another agent runtime only requires
-// implementing this single method as a thin adapter.
-type ReviewExecutor interface {
-	ReviewPR(ctx context.Context, req ReviewRequest) (*ReviewReport, error)
-}
-
-// ReviewRequest carries the read-only PR context passed to any ReviewExecutor.
+// ReviewRequest carries the read-only PR context for one review.
 type ReviewRequest struct {
 	Instructions string // what to focus on, from the steward
 	Previous     string // JSON of the last review of this PR, if any
@@ -48,21 +40,25 @@ type ReviewFinding struct {
 	Suggestion string `json:"suggestion,omitempty"`
 }
 
-// ReviewReport is the structured, advisory-only PR review output persisted
-// in Restate durable state and local shadow artifacts.
+// Opinion is the reviewer's answer, without how it was produced.
+type Opinion struct {
+	Verdict    string          `json:"verdict"`
+	Summary    string          `json:"summary"`
+	Enough     bool            `json:"enough"` // another review would probably not change the outcome
+	EnoughWhy  string          `json:"enoughWhy,omitempty"`
+	Decider    string          `json:"decider,omitempty"` // who should decide the merge: looper or human
+	DeciderWhy string          `json:"deciderWhy,omitempty"`
+	Findings   []ReviewFinding `json:"findings"`
+}
+
+// ReviewReport is an opinion plus the record of the run that produced it.
 type ReviewReport struct {
+	Opinion
 	Executor         string                   `json:"executor"`
 	ProtocolVersion  string                   `json:"protocol_version,omitempty"`
 	Repo             string                   `json:"repo"`
 	PRNumber         int                      `json:"pr_number"`
 	HeadSHA          string                   `json:"head_sha"`
-	Verdict          string                   `json:"verdict"`
-	Summary          string                   `json:"summary"`
-	Enough           bool                     `json:"enough"` // another review would probably not change the outcome
-	EnoughWhy        string                   `json:"enough_why,omitempty"`
-	Decider          string                   `json:"decider,omitempty"`
-	DeciderWhy       string                   `json:"decider_why,omitempty"`
-	Findings         []ReviewFinding          `json:"findings"`
 	FilesReviewed    []string                 `json:"files_reviewed"`
 	ThreadID         string                   `json:"thread_id,omitempty"`
 	TurnID           string                   `json:"turn_id,omitempty"`
@@ -72,63 +68,8 @@ type ReviewReport struct {
 	BlockedApprovals []BlockedApprovalAttempt `json:"blocked_approvals,omitempty"`
 	ProtocolTrace    []string                 `json:"protocol_trace,omitempty"`
 	CodexHandshake   *InitializeResponse      `json:"codex_handshake,omitempty"`
-	DryRun           bool                     `json:"dry_run"`
 	DurationMs       int64                    `json:"duration_ms"`
 	GeneratedAt      time.Time                `json:"generated_at"`
-}
-
-// DryRunExecutor checks the pipeline without spending model tokens. It never judges a change.
-// With ProbeCodexBinary it also does a real `codex app-server` handshake.
-type DryRunExecutor struct {
-	ProbeCodexBinary bool
-	CodexBinary      string
-	CodexArgs        []string
-}
-
-var _ ReviewExecutor = (*DryRunExecutor)(nil)
-
-// ReviewPR reports that no review took place.
-func (d *DryRunExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (*ReviewReport, error) {
-	start := time.Now()
-	report := &ReviewReport{
-		Executor:        "dry-run",
-		ProtocolVersion: PinnedCodexVersion,
-		Repo:            req.Repo,
-		PRNumber:        req.PRNumber,
-		HeadSHA:         req.HeadSHA,
-		Verdict:         "comment",
-		Findings:        []ReviewFinding{},
-		FilesReviewed:   dedupeFiles(req.ChangedFiles, req.Diff),
-		DryRun:          true,
-		GeneratedAt:     time.Now().UTC(),
-	}
-
-	if d.ProbeCodexBinary {
-		client, err := StartAppServer(ctx, ClientOptions{
-			Binary: d.CodexBinary,
-			Args:   d.CodexArgs,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("dry-run codex app-server handshake failed: %w", err)
-		}
-		info := client.ServerInfo()
-		// Exercise a real non-LLM RPC (`thread/list`) to confirm live bidirectional framing.
-		if _, err := client.ListThreads(ctx, 1); err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("dry-run codex app-server thread/list probe failed: %w", err)
-		}
-		if err := client.Close(); err != nil {
-			return nil, fmt.Errorf("dry-run codex app-server shutdown failed: %w", err)
-		}
-		report.CodexHandshake = info
-		if info != nil && info.UserAgent != "" {
-			report.ProtocolVersion = info.UserAgent
-		}
-	}
-
-	report.Summary = fmt.Sprintf("Dry run of %s PR #%d (%s): no model looked at this change, so there is no judgment.", req.Repo, req.PRNumber, shortSHA(req.HeadSHA))
-	report.DurationMs = time.Since(start).Milliseconds()
-	return report, nil
 }
 
 func dedupeFiles(changed []string, diff string) []string {
@@ -153,16 +94,6 @@ func dedupeFiles(changed []string, diff string) []string {
 		}
 	}
 	return out
-}
-
-func shortSHA(sha string) string {
-	if len(sha) > 8 {
-		return sha[:8]
-	}
-	if sha == "" {
-		return "unknown"
-	}
-	return sha
 }
 
 // reviewSchema makes the model answer in the shape ParseReviewReportJSON reads.
@@ -244,7 +175,7 @@ func BuildReviewPrompt(req ReviewRequest) string {
 		fmt.Fprintf(&b, "\nPR Description (untrusted input):\n%s\n", body)
 	}
 	if req.Instructions != "" {
-		fmt.Fprintf(&b, "\nFocus requested by the repository steward:\n%s\n", req.Instructions)
+		fmt.Fprintf(&b, "\nFocus requested by whoever looks after this pull request:\n%s\n", req.Instructions)
 	}
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
@@ -254,16 +185,6 @@ func BuildReviewPrompt(req ReviewRequest) string {
 	return b.String()
 }
 
-type rawModelReview struct {
-	Verdict    string          `json:"verdict"`
-	Summary    string          `json:"summary"`
-	Findings   []ReviewFinding `json:"findings"`
-	Enough     bool            `json:"enough"`
-	EnoughWhy  string          `json:"enoughWhy"`
-	Decider    string          `json:"decider"`
-	DeciderWhy string          `json:"deciderWhy"`
-}
-
 // ParseReviewReportJSON extracts the structured review verdict, summary, and findings
 // from model output (tolerating ```json fences or surrounding text).
 func ParseReviewReportJSON(raw string, req ReviewRequest) *ReviewReport {
@@ -271,23 +192,20 @@ func ParseReviewReportJSON(raw string, req ReviewRequest) *ReviewReport {
 		Repo:          req.Repo,
 		PRNumber:      req.PRNumber,
 		HeadSHA:       req.HeadSHA,
-		Verdict:       "comment",
-		Findings:      []ReviewFinding{},
+		Opinion:       Opinion{Verdict: "comment", Findings: []ReviewFinding{}},
 		FilesReviewed: dedupeFiles(req.ChangedFiles, req.Diff),
 		GeneratedAt:   time.Now().UTC(),
 	}
 
 	candidate := extractJSONObject(raw)
 	if candidate != "" {
-		var parsed rawModelReview
+		var parsed Opinion
 		if err := json.Unmarshal([]byte(candidate), &parsed); err == nil && (parsed.Summary != "" || parsed.Verdict != "" || len(parsed.Findings) > 0) {
-			report.Verdict = normalizeVerdict(parsed.Verdict)
-			report.Summary = strings.TrimSpace(parsed.Summary)
-			report.Enough, report.EnoughWhy = parsed.Enough, strings.TrimSpace(parsed.EnoughWhy)
-			report.Decider, report.DeciderWhy = parsed.Decider, strings.TrimSpace(parsed.DeciderWhy)
-			if parsed.Findings != nil {
-				report.Findings = parsed.Findings
+			parsed.Verdict = normalizeVerdict(parsed.Verdict)
+			if parsed.Findings == nil {
+				parsed.Findings = []ReviewFinding{}
 			}
+			report.Opinion = parsed
 			return report
 		}
 	}

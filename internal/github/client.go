@@ -101,8 +101,11 @@ type PRMetadata struct {
 	Title              string            `json:"title"`
 	Body               string            `json:"body"`
 	State              string            `json:"state"`
+	Merged             bool              `json:"merged"`
+	Labels             []string          `json:"labels,omitempty"`
 	HTMLURL            string            `json:"htmlUrl"`
 	HeadRefName        string            `json:"headRefName"`
+	HeadRepo           string            `json:"headRepo,omitempty"` // full name; empty if deleted
 	HeadRefOID         string            `json:"headRefOid"`
 	BaseRefName        string            `json:"baseRefName"`
 	Author             string            `json:"author"`
@@ -518,6 +521,8 @@ func (c *Client) FetchPRMetadata(ctx context.Context, owner, repo string, prNum 
 		Title:          pr.GetTitle(),
 		Body:           pr.GetBody(),
 		State:          pr.GetState(),
+		Merged:         pr.GetMerged(),
+		HeadRepo:       pr.GetHead().GetRepo().GetFullName(),
 		HTMLURL:        pr.GetHTMLURL(),
 		HeadRefName:    pr.GetHead().GetRef(),
 		HeadRefOID:     pr.GetHead().GetSHA(),
@@ -534,6 +539,10 @@ func (c *Client) FetchPRMetadata(ctx context.Context, owner, repo string, prNum 
 	if resp != nil && resp.Response != nil {
 		meta.ETag = resp.Header.Get("ETag")
 		meta.FromCache = resp.Header.Get(httpcache.XFromCache) == "1"
+	}
+
+	for _, l := range pr.Labels {
+		meta.Labels = append(meta.Labels, l.GetName())
 	}
 
 	files, err := c.listPRFiles(ctx, owner, repo, prNum)

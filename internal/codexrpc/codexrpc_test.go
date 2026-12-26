@@ -87,36 +87,6 @@ func TestRealCodexAppServerHandshake(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
-
-	// Verify DryRunExecutor with live codex binary probe (still ZERO LLM tokens!).
-	dry := &DryRunExecutor{
-		ProbeCodexBinary: true,
-		CodexBinary:      bin,
-	}
-	report, err := dry.ReviewPR(ctx, ReviewRequest{
-		Repo:     "nexu-io/looper",
-		PRNumber: 719,
-		Title:    "Test dry-run shadow review",
-		HeadSHA:  "deadbeef12345678",
-		BaseRef:  "main",
-		ChangedFiles: []string{
-			".github/workflows/ci.yml",
-			"internal/foo.go",
-		},
-		Diff: "+++ b/.github/workflows/ci.yml\n+name: ci\n+++ b/internal/foo.go\n+// TODO: tighten timeout\n+func Foo() {}\n",
-	})
-	if err != nil {
-		t.Fatalf("DryRunExecutor.ReviewPR failed: %v", err)
-	}
-	if !report.DryRun || report.TotalTokens != 0 {
-		t.Fatalf("expected DryRun=true and TotalTokens=0, got %+v", report)
-	}
-	if report.CodexHandshake == nil || !strings.Contains(report.CodexHandshake.UserAgent, PinnedCodexVersion) {
-		t.Fatalf("expected CodexHandshake with %s, got %+v", PinnedCodexVersion, report.CodexHandshake)
-	}
-	if report.Verdict != "comment" || len(report.Findings) != 0 {
-		t.Fatalf("a dry run must not judge the change, got %+v", report)
-	}
 }
 
 // mockAppServer simulates codex-cli 0.177.3 app-server over stdio pipes,
