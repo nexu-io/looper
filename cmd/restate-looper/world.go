@@ -108,6 +108,11 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 	return url + "\n" + step.Text, final(err)
 }
 
+func (w world) FetchPRMetadata(ctx context.Context, owner, repo string, number int) (*ghclient.PRMetadata, error) {
+	meta, err := w.Client.FetchPRMetadata(ctx, owner, repo, number)
+	return meta, final(err)
+}
+
 func (w world) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
 	diff, err := w.Client.FetchPRDiff(ctx, owner, repo, number)
 	return diff, final(err)
