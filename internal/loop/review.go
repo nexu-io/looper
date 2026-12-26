@@ -98,31 +98,36 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
 }
 
+// reviewOf finds the last independent review of this commit, or nil.
+func (l *Loop) reviewOf(m ledger.Matter, now State) (f ledger.Fact, o *codexrpc.Opinion, err error) {
+	reviews, err := l.facts(m, kindReview)
+	for _, f := range slices.Backward(reviews) {
+		if f.Commit == l.Review.covers(now.Head, now.Base) {
+			err := json.Unmarshal([]byte(f.Text), &o)
+			return f, o, err
+		}
+	}
+	return f, nil, err
+}
+
 // reviewMissing says what the independent review of this commit lacks for approving or merging it.
 func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
-	reviews, err := l.facts(m, kindReview)
+	f, o, err := l.reviewOf(m, now)
 	if err != nil {
 		return "", err
 	}
-	for _, f := range slices.Backward(reviews) {
-		if f.Commit != l.Review.covers(now.Head, now.Base) {
-			continue
-		}
-		var o codexrpc.Opinion
-		if err := json.Unmarshal([]byte(f.Text), &o); err != nil {
-			return "", err
-		}
-		if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
-			return "the independent review does not approve this commit", nil
-		}
-		if o.Decider != "looper" {
-			if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
-				return "the independent review leaves this to a person, and none with write access has approved this commit on GitHub or, as its author, answered in a comment since", err
-			}
-		}
-		return "", nil
+	if o == nil {
+		return "this commit has no independent review yet", nil
 	}
-	return "this commit has no independent review yet", nil
+	if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
+		return "the independent review does not approve this commit", nil
+	}
+	if o.Decider != "looper" {
+		if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
+			return "the independent review leaves this to a person, and none with write access has approved this commit on GitHub or, as its author, answered in a comment since", err
+		}
+	}
+	return "", nil
 }
 
 // failed reports whether a requested review ended without an opinion.

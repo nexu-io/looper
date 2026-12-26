@@ -39,6 +39,7 @@ type Needs int
 
 const (
 	Nothing  Needs = iota
+	Harmless       // an independent review of this commit found it safe to run
 	Branch         // Looper may merge into the target branch
 	Reviewed       // and an independent review approves this commit
 )
@@ -98,6 +99,7 @@ func init() {
 		{on: "pull", method: "DELETE", path: aLine + "/hidden", before: aLine, check: (*call).ofThis, mutation: mutShow},
 		{on: "pull", method: "POST", path: "actions/runs/{id}/rerun", before: "actions/runs/{id}", check: (*call).ownRun, about: "the run is in a check's link"},
 		{on: "pull", method: "POST", path: "actions/runs/{id}/rerun-failed-jobs", before: "actions/runs/{id}", check: (*call).ownRun},
+		{on: "pull", method: "POST", path: "actions/runs/{id}/approve", before: "actions/runs/{id}", check: (*call).ownRun, needs: Harmless, about: "lets a check run that waits with action_required"},
 		{on: "pull", method: "DELETE", path: "git/refs/heads/{branch}", before: "git/ref/heads/{branch}", check: (*call).leftOver, about: "this pull request's branch, once it is merged"},
 
 		{on: "repo", method: "POST", path: "issues", fields: "title body"},
@@ -139,7 +141,7 @@ func Requests(number int, pull, merge bool) (out []string) {
 		kind = "pull"
 	}
 	for _, r := range rules {
-		if r.on != kind && (r.on != "both" || number == 0) || r.needs != Nothing && !merge {
+		if r.on != kind && (r.on != "both" || number == 0) || r.needs >= Branch && !merge {
 			continue
 		}
 		s := r.method + " " + strings.ReplaceAll(r.path, "{n}", fmt.Sprint(number))

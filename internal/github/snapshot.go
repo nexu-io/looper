@@ -281,6 +281,20 @@ func (c *Client) observe(ctx context.Context, owner, repo string, number int) (*
 	for _, r := range runs {
 		p.Checks = append(p.Checks, CheckRunSummary{r.GetName(), r.GetStatus(), r.GetConclusion(), r.GetHTMLURL(), r.GetDetailsURL()})
 	}
+	// GitHub makes no check for a run from a fork until somebody allows it.
+	held, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.WorkflowRun, *gh.Response, error) {
+		res, resp, err := c.gh.Actions.ListRepositoryWorkflowRuns(ctx, owner, repo, &gh.ListWorkflowRunsOptions{Event: "pull_request", Status: "action_required", HeadSHA: p.HeadSHA, ListOptions: at})
+		if err != nil {
+			return nil, resp, err
+		}
+		return res.WorkflowRuns, resp, nil
+	})
+	if err != nil && !Final(err) {
+		return nil, fmt.Errorf("list the waiting runs of #%d: %w", number, err)
+	}
+	for _, r := range held {
+		p.Checks = append(p.Checks, CheckRunSummary{Name: r.GetName(), Status: r.GetStatus(), Conclusion: r.GetConclusion(), HTMLURL: r.GetHTMLURL()})
+	}
 	comments, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.PullRequestComment, *gh.Response, error) {
 		return c.gh.PullRequests.ListComments(ctx, owner, repo, number, &gh.PullRequestListCommentsOptions{ListOptions: at})
 	})

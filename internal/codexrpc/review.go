@@ -45,12 +45,14 @@ type Opinion struct {
 	EnoughWhy  string          `json:"enoughWhy,omitempty"`
 	Decider    string          `json:"decider,omitempty"` // who should decide the merge: looper or human
 	DeciderWhy string          `json:"deciderWhy,omitempty"`
+	SafeToRun  bool            `json:"safeToRun"` // whether CI may run it; not whether it is good
+	SafeWhy    string          `json:"safeToRunWhy,omitempty"`
 	Findings   []ReviewFinding `json:"findings"`
 }
 
 var reviewSchema = json.RawMessage(`{
   "type": "object", "additionalProperties": false,
-  "required": ["summary", "findings", "verdict", "enough", "enoughWhy", "decider", "deciderWhy"],
+  "required": ["summary", "findings", "verdict", "enough", "enoughWhy", "decider", "deciderWhy", "safeToRun", "safeToRunWhy"],
   "properties": {
     "summary": {"type": "string"},
     "findings": {"type": "array", "items": {
@@ -66,7 +68,9 @@ var reviewSchema = json.RawMessage(`{
     "enough": {"type": "boolean"},
     "enoughWhy": {"type": "string"},
     "decider": {"type": "string", "enum": ["looper", "human"]},
-    "deciderWhy": {"type": "string"}
+    "deciderWhy": {"type": "string"},
+    "safeToRun": {"type": "boolean"},
+    "safeToRunWhy": {"type": "string"}
   }
 }`)
 

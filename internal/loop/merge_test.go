@@ -13,13 +13,15 @@ import (
 	"restate-looper/internal/ledger"
 )
 
-// Merging rests on an independent review of exactly this commit.
+// Merging, and running a stranger's code, rest on an independent review of exactly this commit.
 func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 	good := codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper", Findings: []codexrpc.ReviewFinding{{Severity: "low"}}}
 	blocked, person, unsure := good, good, good
 	blocked.Findings = []codexrpc.ReviewFinding{{Blocking: true}}
 	person.Decider = "human"
 	unsure.Verdict = "comment"
+	harmless := blocked
+	harmless.SafeToRun = true
 	for _, c := range []struct {
 		name    string
 		opinion codexrpc.Opinion
@@ -39,6 +41,9 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 		{"new review policy", good, func(f *fake) { f.policy = "2" }, "merge", nil, "no independent review"},
 		{"new target branch", good, func(f *fake) { f.base = "v3" }, "merge", nil, "no independent review"},
 		{"other branch", good, func(f *fake) { f.noMerge = true }, "merge", nil, "people merge"},
+		{"CI may run what is not good yet, for any branch", harmless, func(f *fake) { f.noMerge = true }, "run", []string{"run@A"}, "github: done"},
+		{"CI may not run what looks harmful", good, func(f *fake) { f.agreed = "A" }, "run", nil, "safe to run"},
+		{"CI may not run a new commit", harmless, func(f *fake) { f.head = "B" }, "run", nil, "safe to run"},
 		{"taking it back needs no review", blocked, nil, "cancel", []string{"cancel@A"}, "done"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
