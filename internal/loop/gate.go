@@ -20,6 +20,8 @@ type World interface {
 	State(ctx context.Context, m ledger.Matter) (State, error)
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
+	// Before describes what the step will change and GitHub will not remember, so it can be undone.
+	Before(ctx context.Context, m ledger.Matter, step Step) (string, error)
 	// Act carries out a public step. key names it, so one that was already done after since is
 	// recognised and not repeated. now is the state it was checked against.
 	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now State, step Step) (string, error)
@@ -36,13 +38,13 @@ type State struct {
 }
 
 // publicActions are visible to everyone on GitHub.
-var publicActions = []string{"reply", "ask_human", "label", openIssue, "approve", "merge", "cancel_merge"}
+var publicActions = []string{"reply", "ask_human", "label", "open_issue", "edit_label", "approve", "merge", "cancel_merge"}
 
 // mergeActions need permission for the target branch.
 var mergeActions = []string{"approve", "merge", "cancel_merge"}
 
-// openIssue belongs to the repository alone: one place that sees everything opens no duplicates.
-const openIssue = "open_issue"
+// repoActions belong to the repository alone: they need one place that sees everything.
+var repoActions = []string{"open_issue", "edit_label"}
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
 // place where Looper changes anything outside.
@@ -84,9 +86,9 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return l.leaveNote(m, id, step)
 	case step.Action != "review" && !slices.Contains(publicActions, step.Action):
 		return notDone("only recorded as a proposal"), nil
-	case step.Action == openIssue && m.Number != 0:
-		return notDone("only the repository opens issues; leave it a note"), nil
-	case step.Action == openIssue:
+	case slices.Contains(repoActions, step.Action) && m.Number != 0:
+		return notDone("only the repository does this; leave it a note"), nil
+	case slices.Contains(repoActions, step.Action):
 		return l.actInPublic(m, id, st.lastAt.Seen, State{}, step)
 	case m.Number == 0:
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
@@ -153,6 +155,15 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, now Stat
 	reservation := ledger.Fact{ID: id + ".act." + today.Format(time.DateOnly), Kind: kindActing, Text: step.Action}
 	reserved, err := l.Ledger.Has(m, reservation.ID)
 	if err == nil && !reserved {
+		var before string
+		before, err = l.World.Before(l.ctx, m, step)
+		if errors.Is(err, ErrFinal) {
+			return notDone("failed: %v", err), nil
+		}
+		if err != nil {
+			return ledger.Fact{}, err
+		}
+		reservation.Text = strings.TrimSpace(step.Action + "\n" + before)
 		one := func(kind string) int { return map[string]int{kindActing: 1}[kind] }
 		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, l.PublicPerDay, one)
 	}

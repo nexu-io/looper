@@ -2,7 +2,6 @@ package github
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -16,11 +15,13 @@ import (
 
 // Comments, labels and new issues are the only writes ActIn allows. MergeInto adds reviews and the
 // queries in merge.go.
-var (
-	addPath    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues(/[0-9]+/(comments|labels))?$`)
-	removePath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/[0-9]+/labels/[^/]+$`)
-	reviewPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls/[0-9]+/reviews$`)
-)
+var allowedWrites = map[string]*regexp.Regexp{
+	http.MethodPost:   regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(labels|issues|issues/[0-9]+/(comments|labels))$`),
+	http.MethodPatch:  regexp.MustCompile(`^/repos/([^/]+/[^/]+)/labels/[^/]+$`),
+	http.MethodDelete: regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(issues/[0-9]+/)?labels/[^/]+$`),
+}
+
+var reviewPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls/[0-9]+/reviews$`)
 
 // actGuardTransport lets those through for the listed repos and blocks every other write.
 type actGuardTransport struct {
@@ -30,23 +31,21 @@ type actGuardTransport struct {
 }
 
 func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	var m []string
-	switch req.Method {
-	case http.MethodGet, http.MethodHead:
+	if req.Method == http.MethodGet || req.Method == http.MethodHead {
 		return t.next.RoundTrip(req)
-	case http.MethodPost:
-		path := req.URL.EscapedPath()
+	}
+	path := req.URL.EscapedPath()
+	if req.Method == http.MethodPost {
 		if path == graphQLPath && t.mayMergeIn(graphQLRepo(req.Context())) && allowedGraphQL(req) {
 			return t.next.RoundTrip(req)
 		}
-		if m = addPath.FindStringSubmatch(path); m == nil {
-			m = reviewPath.FindStringSubmatch(path)
-			if m != nil && !t.mayMergeIn(m[1]) {
-				m = nil
-			}
+		if m := reviewPath.FindStringSubmatch(path); m != nil && t.mayMergeIn(m[1]) {
+			return t.next.RoundTrip(req)
 		}
-	case http.MethodDelete:
-		m = removePath.FindStringSubmatch(req.URL.EscapedPath())
+	}
+	var m []string
+	if allowed := allowedWrites[req.Method]; allowed != nil {
+		m = allowed.FindStringSubmatch(path)
 	}
 	if m == nil || !slices.Contains(t.repos, strings.ToLower(m[1])) {
 		return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
@@ -129,16 +128,13 @@ func (c *Client) OpenIssueOnce(ctx context.Context, owner, repo, key string, sin
 	return is.GetHTMLURL(), nil
 }
 
-// ErrUnknownLabel is returned for labels the repository does not have or Looper may not touch.
-var ErrUnknownLabel = errors.New("no such label in this repository")
-
 // ChangeLabels adds each label, or removes it when it starts with "-". GitHub would silently
 // create an unknown label, so those are refused.
 func (c *Client) ChangeLabels(ctx context.Context, owner, repo string, number int, labels []string) error {
 	if !c.CanAct(owner + "/" + repo) {
 		return fmt.Errorf("%w: labels in %s/%s", ErrWriteBlocked, owner, repo)
 	}
-	known, err := c.labels(ctx, owner, repo)
+	known, err := c.labels(ctx, c.writeGH, owner, repo)
 	if err != nil {
 		return err
 	}
@@ -166,32 +162,4 @@ func (c *Client) ChangeLabels(ctx context.Context, owner, repo string, number in
 		}
 	}
 	return nil
-}
-
-// Label is a label that exists in the repository.
-type Label struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-}
-
-// labels lists what Looper may use. Reserved labels, such as those that start other automation, are left out.
-func (c *Client) labels(ctx context.Context, owner, repo string) ([]Label, error) {
-	var out []Label
-	opts := &gh.ListOptions{PerPage: 100}
-	for {
-		page, resp, err := c.gh.Issues.ListLabels(ctx, owner, repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list labels: %w", err)
-		}
-		for _, l := range page {
-			reserved := slices.ContainsFunc(c.reservedLabels, func(prefix string) bool { return strings.HasPrefix(l.GetName(), prefix) })
-			if !reserved {
-				out = append(out, Label{l.GetName(), l.GetDescription()})
-			}
-		}
-		if resp.NextPage == 0 {
-			return out, nil
-		}
-		opts.Page = resp.NextPage
-	}
 }

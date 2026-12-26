@@ -68,6 +68,9 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
+func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
+	return "as it was before " + s.Text, f.cut()
+}
 func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, now State, s Step) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
@@ -809,25 +812,29 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 }
 
 // Only the repository opens issues, once each, and nobody else does it for it.
-func TestOnlyTheRepositoryOpensIssues(t *testing.T) {
+func TestOnlyTheRepositoryOpensIssuesAndEditsLabels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
-			if strings.Contains(prompt, `"open_issue"`) != (m == home) {
+			if strings.Contains(prompt, `"open_issue","edit_label"`) != (m == home) {
 				t.Errorf("%s was told the wrong actions", m)
 			}
 			if n > 1 {
 				return Judgment{}, nil
 			}
-			return Judgment{Steps: []Step{{Action: "open_issue", Text: "it breaks\n\noften"}}}, nil
+			return Judgment{Steps: []Step{{Action: "open_issue", Text: "it breaks\n\noften"}, {Action: "edit_label", Text: "bug"}}}, nil
 		}
 		l, stop := f.run()
 		defer stop()
 		f.add(l, pr, "c", "comment", "")
 		f.add(l, home, "e", "own-error", "EOF")
 		pass(time.Hour)
-		if f.public() != 1 || f.count(home, "did-open-issue") != 1 || f.count(pr, kindNotDone) != 1 {
+		if f.public() != 2 || f.count(home, "did-open-issue") != 1 || f.count(home, "did-edit-label") != 1 || f.count(pr, kindNotDone) != 2 {
 			t.Fatal(f.public(), f.kinds(home), f.kinds(pr))
+		}
+		acting, err := l.facts(home, kindActing)
+		if err != nil || len(acting) != 2 || acting[1].Text != "edit_label\nas it was before bug" {
+			t.Fatal("no record to undo it with", acting, err)
 		}
 	})
 }

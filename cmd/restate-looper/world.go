@@ -97,6 +97,18 @@ func final(err error) error {
 	return err
 }
 
+func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (string, error) {
+	if step.Action != "edit_label" {
+		return "", nil
+	}
+	if step.LabelChange == nil {
+		return "", fmt.Errorf("%w: labelChange is missing", loop.ErrFinal)
+	}
+	owner, repo, _ := strings.Cut(m.Repo, "/")
+	before, err := w.LabelsBefore(ctx, owner, repo, step.LabelChange)
+	return before, final(err)
+}
+
 func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, now loop.State, step loop.Step) (string, error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	switch step.Action {
@@ -115,6 +127,10 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 			return "", final(err)
 		}
 		return strings.Join(step.Labels, ", "), nil
+	}
+	if step.Action == "edit_label" {
+		did, err := w.ChangeLabel(ctx, owner, repo, step.LabelChange)
+		return did, final(err)
 	}
 	if step.Action == "open_issue" {
 		title, body, _ := strings.Cut(strings.TrimSpace(step.Text), "\n")
@@ -146,8 +162,11 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "approve", "merge", "cancel_merge", "close", "fix"),
+			"action": enum("note", "review", "reply", "label", "ask_human", "open_issue", "edit_label", "approve", "merge", "cancel_merge", "close", "fix"),
 			"to":     text, "why": text, "text": text, "labels": list(text),
+			"labelChange": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
+				"name": text, "newName": text, "description": text, "color": text, "remove": map[string]any{"type": "boolean"},
+			})}},
 		})),
 	}))
 	if err != nil {
