@@ -28,7 +28,9 @@ type Step struct {
 	Text   string   `json:"text"`
 	Labels []string `json:"labels,omitempty"` // for label; a leading "-" removes
 
-	LabelChange *ghclient.LabelChange `json:"labelChange,omitempty"` // for edit_label
+	LabelChange     *ghclient.LabelChange     `json:"labelChange,omitempty"`     // for edit_label
+	MilestoneChange *ghclient.MilestoneChange `json:"milestoneChange,omitempty"` // for edit_milestone
+	IssueChange     *ghclient.IssueChange     `json:"issueChange,omitempty"`     // for edit
 }
 
 // Judgment is the model's answer each time it looks at a matter.
@@ -49,7 +51,7 @@ const (
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
 	kindNotDone      = "not-done"
-	kindMovedOn      = "moved-on" // not done because of a new commit; the matter is judged again
+	kindMovedOn      = "moved-on" // overtaken by events or unanswered; the matter is judged again
 	kindReviewAsked  = "review-asked"
 	kindReviewRun    = "review-run" // written before paying for it
 	kindReview       = "review"

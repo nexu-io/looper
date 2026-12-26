@@ -38,13 +38,13 @@ type State struct {
 }
 
 // publicActions are visible to everyone on GitHub.
-var publicActions = []string{"reply", "ask_human", "label", "open_issue", "edit_label", "approve", "merge", "cancel_merge"}
+var publicActions = []string{"reply", "ask_human", "label", "edit", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge"}
 
 // mergeActions need permission for the target branch.
 var mergeActions = []string{"approve", "merge", "cancel_merge"}
 
 // repoActions belong to the repository alone: they need one place that sees everything.
-var repoActions = []string{"open_issue", "edit_label"}
+var repoActions = []string{"open_issue", "edit_label", "edit_milestone"}
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
 // place where Looper changes anything outside.
@@ -81,6 +81,16 @@ func notDone(format string, a ...any) ledger.Fact {
 // do is the gate. It returns the outcome as a fact. An error means there is no outcome yet: the
 // step stays open and is tried again later.
 func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact, error) {
+	if strings.HasPrefix(step.Action, "edit") {
+		// An edit is not repeated blindly: people may have changed the same thing since.
+		entries, err := l.Ledger.Entries(m)
+		if err != nil {
+			return ledger.Fact{}, err
+		}
+		if slices.ContainsFunc(entries, func(e ledger.Entry) bool { return strings.HasPrefix(e.ID, id+".act.") }) {
+			return ledger.Fact{Kind: kindMovedOn, Text: "GitHub gave no answer, so it may have happened, wholly or in part. See how it is now, then decide again."}, nil
+		}
+	}
 	switch {
 	case step.Action == "note":
 		return l.leaveNote(m, id, step)
@@ -99,7 +109,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("could not read the current state: %v", err), nil
 	case err != nil:
 		return ledger.Fact{}, err
-	case !now.Open:
+	case !now.Open && (step.Action != "edit" || step.IssueChange == nil || step.IssueChange.State != "open"):
 		return notDone("it is no longer open"), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil

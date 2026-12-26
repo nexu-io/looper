@@ -18,7 +18,8 @@ type RepoSnapshot struct {
 	OpenIssues    []IssueSummary `json:"openIssues"`
 	Labels        []Label        `json:"labels"`              // every label that exists here
 	LabelUseFrom  int            `json:"labelUseCountedOver"` // the most recently updated issues and pull requests, closed ones too
-	Truncated     bool           `json:"truncated"`           // more open items exist than listed
+	Milestones    []Milestone    `json:"milestones"`
+	Truncated     bool           `json:"truncated"` // more open items exist than listed
 	TakenAt       time.Time      `json:"takenAt"`
 }
 
@@ -35,13 +36,15 @@ type PRState struct {
 	Files          []string          `json:"files"`
 	Checks         []CheckRunSummary `json:"checks"`
 	Labels         []string          `json:"labels,omitempty"`
+	Milestone      string            `json:"milestone,omitempty"`
 	Comments       []CommentSummary  `json:"commentsOnCode"`
 }
 
 // IssueView is an issue now.
 type IssueView struct {
 	IssueSummary
-	RepoLabels []Label `json:"repositoryLabels"`
+	RepoLabels []Label     `json:"repositoryLabels"`
+	Milestones []Milestone `json:"repositoryMilestones"`
 }
 
 // PRView is a pull request now.
@@ -49,6 +52,7 @@ type PRView struct {
 	PRState
 	State      string        `json:"state"` // open, closed or merged
 	RepoLabels []Label       `json:"repositoryLabels"`
+	Milestones []Milestone   `json:"repositoryMilestones"`
 	Neighbours []PRNeighbour `json:"otherOpenPullRequests"`
 }
 
@@ -97,6 +101,9 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 	if s.Labels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
+	if s.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
+		return nil, err
+	}
 	if s.LabelUseFrom, err = c.countUses(ctx, owner, repo, s.Labels); err != nil {
 		return nil, err
 	}
@@ -142,7 +149,7 @@ func prState(m *PRMetadata) PRState {
 	p := PRState{
 		Number: m.Number, Title: m.Title, Author: m.Author, Draft: m.IsDraft,
 		Base: m.BaseRefName, HeadBranch: m.HeadRefName, HeadSHA: m.HeadRefOID, MergeableState: m.MergeableState,
-		Checks: m.CheckRuns, Labels: m.Labels,
+		Checks: m.CheckRuns, Labels: m.Labels, Milestone: m.Milestone,
 	}
 	for _, f := range m.Files[:min(len(m.Files), snapshotFiles)] {
 		p.Files = append(p.Files, f.Filename)
@@ -165,6 +172,9 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		v.State = "merged"
 	}
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
+		return nil, err
+	}
+	if v.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
 	mine := map[string]bool{}
@@ -206,7 +216,10 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	}
 	v := &IssueView{IssueSummary: issueSummary(it)}
 	v.Body = "" // the ledger has it
-	v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo)
+	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
+		return nil, err
+	}
+	v.Milestones, err = c.milestones(ctx, c.gh, owner, repo)
 	return v, err
 }
 

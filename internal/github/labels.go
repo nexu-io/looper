@@ -121,11 +121,7 @@ func (c *Client) LabelsBefore(ctx context.Context, owner, repo string, ch *Label
 		if err != nil {
 			return "", err
 		}
-		b := before{Label: *l, On: []int{}}
-		for _, it := range items {
-			b.On = append(b.On, it.GetNumber())
-		}
-		out = append(out, b)
+		out = append(out, before{*l, numbers(items)})
 	}
 	raw, err := json.Marshal(map[string]any{"change": ch, "before": out})
 	return string(raw), err
@@ -201,40 +197,19 @@ func (c *Client) writeLabel(ctx context.Context, method, owner, repo, name strin
 	if name != "" {
 		path += "/" + url.PathEscape(name)
 	}
-	req, err := c.writeGH.NewRequest(method, path, fields)
-	if err != nil {
-		return err
-	}
-	if _, err := c.writeGH.Do(ctx, req, nil); err != nil {
-		return fmt.Errorf("write label: %w", err)
-	}
-	return nil
+	return c.write(ctx, method, path, fields)
 }
 
 func (c *Client) removeLabel(ctx context.Context, owner, repo string, l *Label) error {
 	if l == nil {
 		return nil // already gone
 	}
-	resp, err := c.writeGH.Issues.DeleteLabel(ctx, owner, repo, url.PathEscape(l.Name))
-	if err != nil && (resp == nil || resp.StatusCode != http.StatusNotFound) {
-		return fmt.Errorf("remove label %s: %w", l.Name, err)
-	}
-	return nil
+	return c.writeLabel(ctx, http.MethodDelete, owner, repo, l.Name, nil)
 }
 
-// labelled lists every issue and pull request that has the label, closed ones too.
-func (c *Client) labelled(ctx context.Context, owner, repo, name string) (out []*gh.Issue, err error) {
-	opts := &gh.IssueListByRepoOptions{State: "all", Labels: []string{name}, ListOptions: gh.ListOptions{PerPage: 100}}
-	for page := 1; page > 0; {
-		opts.Page = page
-		items, resp, err := c.writeGH.Issues.ListByRepo(ctx, owner, repo, opts)
-		if err != nil {
-			return nil, fmt.Errorf("list what is labelled %s: %w", name, err)
-		}
-		out = append(out, items...)
-		page = resp.NextPage
-	}
-	return out, nil
+// labelled lists every issue and pull request that has the label.
+func (c *Client) labelled(ctx context.Context, owner, repo, name string) ([]*gh.Issue, error) {
+	return c.issues(ctx, owner, repo, &gh.IssueListByRepoOptions{Labels: []string{name}})
 }
 
 // countUses says how many of the most recently updated issues and pull requests have each label,

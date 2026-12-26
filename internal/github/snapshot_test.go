@@ -21,6 +21,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7/comments":      `[]`,
 		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[]}`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
+		"/repos/o/r/milestones":            `[{"title":"v2","number":3,"state":"open"}]`,
 		"/repos/o/r/pulls":                 "[" + strings.Join([]string{merged, pr("8", "next", "o/r", "feat"), pr("9", "base-work", "o/r", "main"), pr("10", "base-work", "fork/r", "main")}, ",") + "]",
 		"/repos/o/r/pulls/8/files":         `[{"filename":"b.go"},{"filename":"c.go"}]`,
 		"/repos/o/r/pulls/9/files":         `[]`,
@@ -44,7 +45,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.State != "merged" || len(v.Labels) != 1 || len(v.Neighbours) != 3 {
+	if v.State != "merged" || len(v.Labels) != 1 || len(v.Milestones) != 1 || len(v.Neighbours) != 3 {
 		t.Fatalf("view: %+v", v)
 	}
 	next, below, fork := v.Neighbours[0], v.Neighbours[1], v.Neighbours[2]

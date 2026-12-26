@@ -13,12 +13,12 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// Comments, labels and new issues are the only writes ActIn allows. MergeInto adds reviews and the
+// Issues, comments, labels and milestones are the only writes ActIn allows. MergeInto adds reviews and the
 // queries in merge.go.
 var allowedWrites = map[string]*regexp.Regexp{
-	http.MethodPost:   regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(labels|issues|issues/[0-9]+/(comments|labels))$`),
-	http.MethodPatch:  regexp.MustCompile(`^/repos/([^/]+/[^/]+)/labels/[^/]+$`),
-	http.MethodDelete: regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(issues/[0-9]+/)?labels/[^/]+$`),
+	http.MethodPost:   regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(labels|milestones|issues|issues/[0-9]+/(comments|labels))$`),
+	http.MethodPatch:  regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(labels/[^/]+|(issues|milestones)/[0-9]+)$`),
+	http.MethodDelete: regexp.MustCompile(`^/repos/([^/]+/[^/]+)/((issues/[0-9]+/)?labels/[^/]+|milestones/[0-9]+)$`),
 }
 
 var reviewPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls/[0-9]+/reviews$`)
