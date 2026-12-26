@@ -18,7 +18,7 @@ channel ──► ledger ──► wake ──► model ──► gate ──►
 - **Gate** (`internal/loop/gate.go`): the only place that changes anything outside. It checks the current state, permission and limits, acts, and records the outcome. The model never holds a key.
 - **Review** (`internal/loop/review.go`): a second model, which does not see what the first one thinks, judges the code of one commit.
 - **Channel** (`cmd/restate-looper/events.go`): turns what GitHub reports into facts, without a model. The first start reads the repository's whole history quietly; once a day it reads what changed, in case an event was missed. Review summaries are only known from events, because GitHub cannot list them for a whole repository.
-- **Own errors** (`cmd/restate-looper/own_errors.go`): when the instance looks after Looper's own repository, its failures and crashes are facts there too. The same error is kept once an hour and wakes the repository when it is new that day.
+- **Own errors** (`cmd/restate-looper/own_errors.go`): when the instance looks after Looper's own repository, its failures and crashes are facts there too, without the names of other repositories or the home directory. The same error is kept once an hour and wakes the repository when it is new that day.
 
 **After a crash** Looper reads the ledger again: steps without an outcome are carried out (or judged again if more than an hour has passed), requested reviews without a result are run, and alarms are set. Comments carry a hidden key, so one that was posted but not recorded is not posted twice. `TestPowerCutAnywhere` stops the process at every write and every call to the outside.
 

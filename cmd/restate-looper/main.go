@@ -97,14 +97,14 @@ func runServe(args []string) (err error) {
 	for _, slug := range strings.Split(*repos, ",") {
 		ch.repos[strings.ToLower(strings.TrimSpace(slug))] = true
 	}
-	if err := ch.watchForCrash(filepath.Join(*workDir, "crash")); err != nil {
-		return err
-	}
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			ch.report(fmt.Errorf("could not start: %w", err))
 		}
 	}()
+	if err := ch.watchForCrash(filepath.Join(*workDir, "crash")); err != nil {
+		return err
+	}
 
 	appCredsExplicit := flagWasExplicitlySet(fs, "app-creds")
 	appCreds, credsFile, err := ghclient.ResolveAppCredentials(*appCredsPath, appCredsExplicit)

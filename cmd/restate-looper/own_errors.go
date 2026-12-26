@@ -35,7 +35,8 @@ func (c *channel) recordOwn(err error) error {
 	if !c.repos[ownRepo] {
 		return nil
 	}
-	first, _, _ := strings.Cut(err.Error(), "\n")
+	text := c.withoutNames(err.Error())
+	first, _, _ := strings.Cut(text, "\n")
 	same := fmt.Sprintf("own-error-%x-", sha256.Sum256([]byte(changing.ReplaceAllString(first, "#"))))[:23]
 	entries, lerr := c.ledger.Entries(home)
 	if lerr != nil {
@@ -44,11 +45,26 @@ func (c *channel) recordOwn(err error) error {
 	known := slices.ContainsFunc(entries, func(e ledger.Entry) bool {
 		return strings.HasPrefix(e.ID, same) && now.Sub(e.Seen) < 24*time.Hour
 	})
-	isNew, lerr := c.ledger.Add(home, ledger.Fact{ID: same + now.Format("-2006010215"), Kind: "own-error", Source: "looper", By: "looper", At: now, Quiet: known, Text: err.Error()})
+	isNew, lerr := c.ledger.Add(home, ledger.Fact{ID: same + now.Format("-2006010215"), Kind: "own-error", Source: "looper", By: "looper", At: now, Quiet: known, Text: text})
 	if lerr != nil || !isNew || known || c.wake == nil {
 		return lerr
 	}
 	return c.wake(home)
+}
+
+// withoutNames takes out other repositories and the home directory. What is recorded for this
+// repository can end up in a public issue; the log keeps the full text.
+func (c *channel) withoutNames(text string) string {
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		text = strings.ReplaceAll(text, home, "~")
+	}
+	for slug := range c.repos {
+		if slug != ownRepo {
+			name := strings.ReplaceAll(regexp.QuoteMeta(slug), "/", "(/|__)") // __ in local paths
+			text = regexp.MustCompile(`(?i)`+name).ReplaceAllString(text, "another-repository")
+		}
+	}
+	return text
 }
 
 // watchForCrash reports a crash of the previous process and keeps the last words of this one.
@@ -58,6 +74,7 @@ func (c *channel) watchForCrash(path string) error {
 		return err
 	}
 	if len(raw) > 0 { // emptied only once it is recorded
+		fmt.Fprintf(os.Stderr, "[error] the previous process crashed:\n%s\n", raw)
 		if err := c.recordOwn(fmt.Errorf("the previous process crashed: %s", strings.ToValidUTF8(string(raw[:min(len(raw), 4000)]), ""))); err != nil {
 			return err
 		}

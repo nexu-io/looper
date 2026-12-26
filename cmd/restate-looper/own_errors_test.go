@@ -69,3 +69,18 @@ func TestAFailedStartIsReported(t *testing.T) {
 		t.Fatal(found, err)
 	}
 }
+
+// Other repositories may be private, and what is recorded here can become a public issue.
+func TestOwnErrorsDoNotNameOtherRepositories(t *testing.T) {
+	c, _ := newTestChannel(t)
+	c.repos["acme/secret.plan"] = true
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.report(errors.New("review of acme/secret.plan#3: open " + home + "/data/worktrees/Acme__Secret.Plan/x: no such file; see nexu-io/looper#1"))
+	text := factsOf(t, c, 0)[0].Text
+	if strings.Contains(strings.ToLower(text), "secret") || strings.Contains(text, home) || !strings.Contains(text, "nexu-io/looper#1") {
+		t.Fatal(text)
+	}
+}
