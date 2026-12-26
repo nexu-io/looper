@@ -43,7 +43,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		}
 		if r.Method == http.MethodGet {
 			if strings.HasSuffix(r.URL.Path, "/labels") {
-				_, _ = io.WriteString(w, `[{"name":"bug"},{"name":"a/b c"}]`)
+				_, _ = io.WriteString(w, `[{"name":"bug"},{"name":"a/b c"},{"name":"dispatch/implement"}]`)
 				return
 			}
 			out := []map[string]any{}
@@ -65,7 +65,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 	}))
 	defer srv.Close()
 	ctx := context.Background()
-	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/R", ""}, DisableGHCLI: true})
+	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/R", ""}, ReservedLabels: []string{"dispatch/", ""}, DisableGHCLI: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,8 +77,10 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", "-a/b c"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"made-up"}); err == nil {
-		t.Fatal("an unknown label would have been created")
+	for _, l := range []string{"made-up", "dispatch/implement", "-dispatch/implement"} {
+		if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", l}); err == nil {
+			t.Fatalf("label %q was accepted", l)
+		}
 	}
 	want := []string{"POST /repos/o/r/issues/5/comments", "POST /repos/o/r/issues/5/labels", "DELETE /repos/o/r/issues/5/labels/a%2Fb%20c"}
 	if !slices.Equal(writes, want) {

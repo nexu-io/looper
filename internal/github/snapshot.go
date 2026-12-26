@@ -34,7 +34,9 @@ type PRState struct {
 	MergeableState string            `json:"mergeableState"`
 	Files          []string          `json:"files"`
 	Checks         []CheckRunSummary `json:"checks"`
-	Comments       []CommentSummary  `json:"comments"`
+	Labels         []string          `json:"labels,omitempty"`
+	Comments       []CommentSummary  `json:"comments"` // on lines of code
+	Conversation   []CommentSummary  `json:"conversation,omitempty"`
 }
 
 const (
@@ -88,10 +90,7 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 	for _, it := range items {
 		if !it.IsPullRequest {
 			it.Body = clip(it.Body, snapshotBody)
-			it.Recent = comments[it.Number]
-			if n := len(it.Recent); n > snapshotComment {
-				it.Recent = it.Recent[n-snapshotComment:]
-			}
+			it.Recent = lastComments(comments[it.Number])
 			s.OpenIssues = append(s.OpenIssues, it)
 			continue
 		}
@@ -106,6 +105,7 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		p := PRState{
 			Number: m.Number, Title: m.Title, Body: clip(m.Body, snapshotBody), Author: m.Author, Draft: m.IsDraft,
 			Base: m.BaseRefName, HeadSHA: m.HeadRefOID, MergeableState: m.MergeableState, Checks: m.CheckRuns,
+			Labels: it.Labels, Conversation: lastComments(comments[it.Number]),
 		}
 		for i, f := range m.Files {
 			if i == snapshotFiles {
@@ -113,17 +113,17 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 			}
 			p.Files = append(p.Files, f.Filename)
 		}
-		cs := m.UnresolvedComments
-		if len(cs) > snapshotComment {
-			cs = cs[len(cs)-snapshotComment:]
-		}
-		for _, cm := range cs {
+		for _, cm := range lastComments(m.UnresolvedComments) {
 			cm.Body = clip(cm.Body, snapshotBody)
 			p.Comments = append(p.Comments, cm)
 		}
 		s.OpenPRs = append(s.OpenPRs, p)
 	}
 	return s, nil
+}
+
+func lastComments(cs []CommentSummary) []CommentSummary {
+	return cs[max(0, len(cs)-snapshotComment):]
 }
 
 const permissionTTL = time.Hour

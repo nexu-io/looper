@@ -205,14 +205,15 @@ func TestE2EStewardActsInPublic(t *testing.T) {
 	defer cancel()
 	var mu sync.Mutex
 	var acted []string
-	var fail atomic.Bool
+	var fail, off, offMidway atomic.Bool
 	steward := &restateobj.Steward{
 		Dir: t.TempDir(), Batch: 50 * time.Millisecond, Login: "bot[bot]",
-		CanAct: func(repo string) bool { return repo == "o/r" },
+		CanAct: func(repo string) bool { return repo == "o/r" && !off.Load() },
 		Snapshot: func(context.Context, string, string) (*ghclient.RepoSnapshot, error) {
 			return &ghclient.RepoSnapshot{OpenIssues: []ghclient.IssueSummary{{Number: 5}}}, nil
 		},
 		Decide: func(_ context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
+			off.Store(offMidway.Load())
 			return restateobj.Decision{Steps: []restateobj.Step{
 				{Action: "reply", Number: 5}, {Action: "label", Number: 5}, {Action: "close", Number: 5}, {Action: "reply", Number: 99}, {Action: "reply"},
 			}}, 1, nil
@@ -263,7 +264,13 @@ func TestE2EStewardActsInPublic(t *testing.T) {
 		t.Fatalf("a failed action must be visible to the model: %q", got)
 	}
 	fail.Store(false)
-	for turn := 3; turn <= 16; turn++ {
+	offMidway.Store(true)
+	if got := outcomes("r", "4", 3); !strings.HasPrefix(got[0], "not done: ") {
+		t.Fatalf("acted after permission was withdrawn: %q", got)
+	}
+	offMidway.Store(false)
+	off.Store(false)
+	for turn := 4; turn <= 16; turn++ {
 		outcomes("r", fmt.Sprint("n", turn), turn)
 	}
 	if got := outcomes("r", "last", 17); !strings.HasPrefix(got[0], "not done: daily limit") {

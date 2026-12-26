@@ -283,6 +283,9 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 			st.Posted++
 			key := fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action)
 			outcome, err := restate.Run(ctx, func(rc restate.RunContext) (string, error) {
+				if s.CanAct == nil || !s.CanAct(repoKey) { // withdrawn since the decision
+					return "not done: public actions were turned off", nil
+				}
 				return s.Act(rc, owner, repo, key, *step)
 			}, restate.WithName("act"), restate.WithMaxRetryAttempts(3))
 			if err != nil {
@@ -347,7 +350,7 @@ func (s *Steward) people(ctx context.Context, owner, repo string, sigs []Signal,
 	}
 	for _, p := range snap.OpenPRs {
 		add(p.Author)
-		for _, c := range p.Comments {
+		for _, c := range append(slices.Clone(p.Comments), p.Conversation...) {
 			add(c.Author)
 		}
 	}

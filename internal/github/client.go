@@ -41,6 +41,8 @@ type ClientConfig struct {
 	Shadow *bool
 	// ActIn lists owner/repo where comments and labels are allowed even in shadow mode.
 	ActIn []string
+	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
+	ReservedLabels []string
 	// BaseURL optionally overrides the GitHub REST API base URL (e.g., for httptest servers).
 	BaseURL string
 	// BaseTransport optionally overrides the underlying http.RoundTripper.
@@ -174,18 +176,19 @@ type PublishedComment struct {
 // and gregjones/httpcache for automatic ETag / 304 Not Modified revalidation.
 // By default Shadow is true (strictly read-only); write methods require Shadow == false.
 type Client struct {
-	permissions sync.Map // owner/repo/login -> cachedPermission
-	Shadow      bool
-	gh          *gh.Client
-	diffGH      *gh.Client
-	writeGH     *gh.Client
-	maxFiles    int
-	stats       *clientMetrics
-	appAuth     *AppAuthTransport
-	appCreds    *AppCredentials
-	token       string
-	authMode    string
-	actIn       []string
+	permissions    sync.Map // owner/repo/login -> cachedPermission
+	Shadow         bool
+	gh             *gh.Client
+	diffGH         *gh.Client
+	writeGH        *gh.Client
+	maxFiles       int
+	stats          *clientMetrics
+	appAuth        *AppAuthTransport
+	appCreds       *AppCredentials
+	token          string
+	authMode       string
+	actIn          []string
+	reservedLabels []string
 }
 
 type clientMetrics struct {
@@ -352,6 +355,12 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 			actIn = append(actIn, slug)
 		}
 	}
+	var reserved []string
+	for _, prefix := range cfg.ReservedLabels {
+		if prefix = strings.TrimSpace(prefix); prefix != "" {
+			reserved = append(reserved, prefix)
+		}
+	}
 	if len(actIn) > 0 && (appCreds == nil || appCreds.Slug == "") {
 		// Any other token belongs to a person, and Looper must never speak as one.
 		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
@@ -436,17 +445,18 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	}
 
 	return &Client{
-		Shadow:   shadow,
-		actIn:    actIn,
-		gh:       metaClient,
-		diffGH:   diffClient,
-		writeGH:  writeClient,
-		maxFiles: maxFiles,
-		stats:    metrics,
-		appAuth:  appAuth,
-		appCreds: appCreds,
-		token:    token,
-		authMode: authMode,
+		Shadow:         shadow,
+		actIn:          actIn,
+		reservedLabels: reserved,
+		gh:             metaClient,
+		diffGH:         diffClient,
+		writeGH:        writeClient,
+		maxFiles:       maxFiles,
+		stats:          metrics,
+		appAuth:        appAuth,
+		appCreds:       appCreds,
+		token:          token,
+		authMode:       authMode,
 	}, nil
 }
 

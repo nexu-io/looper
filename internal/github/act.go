@@ -57,6 +57,9 @@ func (c *Client) Login() string {
 // CommentOnce posts body unless a recent comment already carries key, so a retry after a lost
 // response does not post twice.
 func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int, key, body string) (string, error) {
+	if !c.CanAct(owner + "/" + repo) {
+		return "", fmt.Errorf("%w: commenting in %s/%s", ErrWriteBlocked, owner, repo)
+	}
 	marker := "<!-- looper:" + key + " -->"
 	recent, _, err := c.writeGH.Issues.ListComments(ctx, owner, repo, number, &gh.IssueListCommentsOptions{
 		Since: gh.Ptr(time.Now().Add(-24 * time.Hour)), ListOptions: gh.ListOptions{PerPage: 100},
@@ -79,6 +82,9 @@ func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int
 // ChangeLabels adds each label, or removes it when it starts with "-". GitHub would silently
 // create an unknown label, so those are refused.
 func (c *Client) ChangeLabels(ctx context.Context, owner, repo string, number int, labels []string) error {
+	if !c.CanAct(owner + "/" + repo) {
+		return fmt.Errorf("%w: labels in %s/%s", ErrWriteBlocked, owner, repo)
+	}
 	known, err := c.labels(ctx, owner, repo)
 	if err != nil {
 		return err
@@ -115,6 +121,7 @@ type Label struct {
 	Description string `json:"description,omitempty"`
 }
 
+// labels lists what Looper may use. Reserved labels, such as those that start other automation, are left out.
 func (c *Client) labels(ctx context.Context, owner, repo string) ([]Label, error) {
 	var out []Label
 	opts := &gh.ListOptions{PerPage: 100}
@@ -124,7 +131,10 @@ func (c *Client) labels(ctx context.Context, owner, repo string) ([]Label, error
 			return nil, fmt.Errorf("list labels: %w", err)
 		}
 		for _, l := range page {
-			out = append(out, Label{l.GetName(), l.GetDescription()})
+			reserved := slices.ContainsFunc(c.reservedLabels, func(prefix string) bool { return strings.HasPrefix(l.GetName(), prefix) })
+			if !reserved {
+				out = append(out, Label{l.GetName(), l.GetDescription()})
+			}
 		}
 		if resp.NextPage == 0 {
 			return out, nil
