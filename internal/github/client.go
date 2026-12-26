@@ -348,7 +348,13 @@ func NewClient(ctx context.Context, cfg ClientConfig) (*Client, error) {
 	metrics := &clientMetrics{}
 	var actIn []string
 	for _, slug := range cfg.ActIn {
-		actIn = append(actIn, strings.ToLower(strings.TrimSpace(slug)))
+		if slug = strings.ToLower(strings.TrimSpace(slug)); slug != "" {
+			actIn = append(actIn, slug)
+		}
+	}
+	if len(actIn) > 0 && (appCreds == nil || appCreds.Slug == "") {
+		// Any other token belongs to a person, and Looper must never speak as one.
+		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
 	}
 
 	configureBaseURL := func(client *gh.Client) error {

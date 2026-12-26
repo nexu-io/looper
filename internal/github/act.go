@@ -43,7 +43,7 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 // CanAct reports whether Looper may comment and label in owner/repo.
 func (c *Client) CanAct(slug string) bool {
-	return slug != "" && slices.Contains(c.actIn, strings.ToLower(slug))
+	return slices.Contains(c.actIn, strings.ToLower(slug))
 }
 
 // Login is the account Looper's comments appear under, or "" without a GitHub App.

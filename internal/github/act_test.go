@@ -13,6 +13,18 @@ import (
 	"testing"
 )
 
+func TestActInNeverUsesAPersonalToken(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "personal")
+	for _, creds := range []*AppCredentials{nil, {ID: 1, PEM: generateTestRSAKeyPEM(t)}} {
+		if _, err := NewClient(context.Background(), ClientConfig{AppCreds: creds, ActIn: []string{"o/r"}}); err == nil {
+			t.Fatal("Looper would speak as a person")
+		}
+	}
+	if _, err := NewClient(context.Background(), ClientConfig{ActIn: []string{""}, DisableGHCLI: true}); err != nil {
+		t.Fatalf("no repositories listed must still work: %v", err)
+	}
+}
+
 func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 	var mu sync.Mutex
 	var writes, comments []string
@@ -20,6 +32,15 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/installation") {
+			_, _ = io.WriteString(w, `{"id":1}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+			return
+		}
 		if r.Method == http.MethodGet {
 			if strings.HasSuffix(r.URL.Path, "/labels") {
 				_, _ = io.WriteString(w, `[{"name":"bug"},{"name":"a/b c"}]`)
@@ -27,7 +48,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 			}
 			out := []map[string]any{}
 			for _, c := range comments {
-				out = append(out, map[string]any{"body": c, "html_url": "first", "user": map[string]any{}})
+				out = append(out, map[string]any{"body": c, "html_url": "first", "user": map[string]any{"login": "bot[bot]"}})
 			}
 			_ = json.NewEncoder(w).Encode(out)
 			return
@@ -44,7 +65,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 	}))
 	defer srv.Close()
 	ctx := context.Background()
-	c, err := NewClient(ctx, ClientConfig{Token: "t", BaseURL: srv.URL, ActIn: []string{"O/R", ""}, DisableGHCLI: true})
+	c, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/R", ""}, DisableGHCLI: true})
 	if err != nil {
 		t.Fatal(err)
 	}

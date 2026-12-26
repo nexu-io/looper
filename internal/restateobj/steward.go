@@ -240,8 +240,7 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 		recent[i].Signals = nil // the decision and memory already say what mattered
 	}
 	acts := []string{"review_pr"}
-	canAct := s.CanAct != nil && s.CanAct(repoKey)
-	if canAct {
+	if s.CanAct != nil && s.CanAct(repoKey) {
 		acts = append(acts, publicSteps...)
 	}
 	batch := st.Pending[:min(len(st.Pending), stewardMaxPending)]
@@ -276,7 +275,7 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 	for i := range rec.Decision.Steps {
 		step := &rec.Decision.Steps[i]
 		step.Outcome = judge(*step, open, st.Reviews[step.Number] == s.reviewID(open[step.Number]))
-		if step.Outcome == "proposed" && canAct && step.Number != 0 && slices.Contains(publicSteps, step.Action) {
+		if step.Outcome == "proposed" && step.Number != 0 && slices.Contains(publicSteps, step.Action) && slices.Contains(in.Acts, step.Action) {
 			if st.Posted >= stewardPostCap {
 				step.Outcome = "not done: daily limit for public actions reached"
 				continue
