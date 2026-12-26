@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -68,11 +69,16 @@ func Changed(ctx context.Context, dir string) (ch Change, err error) {
 
 // Fixer opens pull requests with fixes. It is another App than Looper, which could not approve its own.
 type Fixer struct {
-	gh   *gh.Client
-	into map[string]string // lowercase owner/repo -> branch
+	gh    *gh.Client
+	login string
+	into  map[string]string // lowercase owner/repo -> branch
 }
 
-// NewFixer signs in as app, which can do nothing here but add a branch looper/… and open a pull request.
+// The branch is named after the issue, so there is never a second one while it exists.
+const fixBranch = "looper/fix-"
+
+// NewFixer signs in as app, which can do nothing here but add branches looper/… and commits on them, and open
+// pull requests.
 func NewFixer(app *App, baseURL string, into map[string]string) (*Fixer, error) {
 	base, err := url.Parse(strings.TrimRight(cmp.Or(baseURL, "https://api.github.com"), "/") + "/")
 	if err != nil {
@@ -84,51 +90,48 @@ func NewFixer(app *App, baseURL string, into map[string]string) (*Fixer, error) 
 	}
 	c := gh.NewClient(&http.Client{Timeout: 30 * time.Second, Transport: fixGuard(into, login)})
 	c.BaseURL = base
-	return &Fixer{gh: c, into: into}, nil
+	return &Fixer{gh: c, login: app.Slug + "[bot]", into: into}, nil
 }
 
 func fixGuard(into map[string]string, next http.RoundTripper) http.RoundTripper {
 	return roundTrip(func(req *http.Request) (*http.Response, error) {
 		m := requestPath.FindStringSubmatch(req.URL.EscapedPath())
-		if m == nil || into[strings.ToLower(m[1])] == "" || req.Method != http.MethodPost {
+		if m == nil || into[strings.ToLower(m[1])] == "" || req.GetBody == nil {
 			return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
 		}
-		switch m[2] {
-		case "git/trees", "git/commits", "pulls":
-		case "git/refs":
-			body, err := req.GetBody()
-			if err != nil {
-				return nil, err
-			}
-			var in struct{ Ref string }
-			if raw, err := io.ReadAll(body); err != nil || json.Unmarshal(raw, &in) != nil || !strings.HasPrefix(in.Ref, "refs/heads/looper/") {
-				return nil, fmt.Errorf("%w: a branch named %q", ErrWriteBlocked, in.Ref)
-			}
+		body, err := req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			Ref   string
+			Force bool
+		}
+		raw, err := io.ReadAll(body)
+		if err = errors.Join(err, json.Unmarshal(raw, &in)); err != nil {
+			return nil, err
+		}
+		switch what := req.Method + " " + m[2]; {
+		case what == "POST git/trees", what == "POST git/commits", what == "POST pulls":
+		case what == "POST git/refs" && strings.HasPrefix(in.Ref, "refs/heads/"+fixBranch):
+		case strings.HasPrefix(what, "PATCH git/refs/heads/"+fixBranch) && !in.Force: // only adds commits
 		default:
-			return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
+			return nil, fmt.Errorf("%w: %s %s %s", ErrWriteBlocked, req.Method, req.URL.Path, in.Ref)
 		}
 		return next.RoundTrip(req)
 	})
 }
 
 // Open offers a change of commit as a pull request that closes the issue, and returns its address.
-// The branch is named after the issue, so there is never a second one while it exists.
 func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title, body string, ch Change) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
 	base := f.into[strings.ToLower(slug)]
-	if base == "" || len(ch.files) == 0 {
-		return "", errors.New("nothing to open a pull request with")
-	}
-	tree, _, err := f.gh.Git.CreateTree(ctx, owner, repo, commit, ch.files)
+	made, err := f.commit(ctx, owner, repo, commit, title, ch)
 	if err != nil {
-		return "", fmt.Errorf("save the files: %w", err)
+		return "", err
 	}
-	made, _, err := f.gh.Git.CreateCommit(ctx, owner, repo, &gh.Commit{Message: &title, Tree: tree, Parents: []*gh.Commit{{SHA: &commit}}}, nil)
-	if err != nil {
-		return "", fmt.Errorf("save the commit: %w", err)
-	}
-	branch := fmt.Sprintf("looper/fix-%d", issue)
-	if _, _, err = f.gh.Git.CreateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: &gh.GitObject{SHA: made.SHA}}); err != nil {
+	branch := fixBranch + strconv.Itoa(issue)
+	if _, _, err = f.gh.Git.CreateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: made}); err != nil {
 		return "", fmt.Errorf("make the branch %s: %w", branch, err)
 	}
 	body = fmt.Sprintf("Fixes #%d\n\n%s", issue, body)
@@ -137,4 +140,44 @@ func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title,
 		return "", fmt.Errorf("open a pull request for %s: %w", branch, err)
 	}
 	return pr.GetHTMLURL(), nil
+}
+
+// Issue is the issue that a pull request of this Fixer's fixes, or 0 if the pull request is not its own.
+func (f *Fixer) Issue(slug string, now Status) int {
+	if f == nil || !now.Pull || now.Author != f.login {
+		return 0
+	}
+	number, _ := strings.CutPrefix(now.From, slug+":"+fixBranch)
+	issue, _ := strconv.Atoi(number)
+	return issue
+}
+
+// Add puts a change of head, the latest commit of the fix of an issue, on top of it. GitHub refuses
+// if something else was added meanwhile.
+func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, body string, ch Change) (string, error) {
+	owner, repo, _ := strings.Cut(slug, "/")
+	made, err := f.commit(ctx, owner, repo, head, title+"\n\n"+body, ch)
+	if err != nil {
+		return "", err
+	}
+	branch := fixBranch + strconv.Itoa(issue)
+	if _, _, err = f.gh.Git.UpdateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: made}, false); err != nil {
+		return "", fmt.Errorf("add to the branch %s: %w", branch, err)
+	}
+	return made.GetSHA(), nil
+}
+
+func (f *Fixer) commit(ctx context.Context, owner, repo, parent, message string, ch Change) (*gh.GitObject, error) {
+	if len(ch.files) == 0 {
+		return nil, errors.New("nothing was changed")
+	}
+	tree, _, err := f.gh.Git.CreateTree(ctx, owner, repo, parent, ch.files)
+	if err != nil {
+		return nil, fmt.Errorf("save the files: %w", err)
+	}
+	made, _, err := f.gh.Git.CreateCommit(ctx, owner, repo, &gh.Commit{Message: &message, Tree: tree, Parents: []*gh.Commit{{SHA: &parent}}}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("save the commit: %w", err)
+	}
+	return &gh.GitObject{SHA: made.SHA}, nil
 }

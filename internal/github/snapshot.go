@@ -428,6 +428,8 @@ type Status struct {
 
 	Draft      bool
 	Head, Base string // the current commit and the target branch
+	Author     string
+	From       string // owner/repo:branch it comes from
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
@@ -444,7 +446,8 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	}
 	return Status{
 		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
-		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(),
+		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Author: pr.GetUser().GetLogin(),
+		From: pr.GetHead().GetRepo().GetFullName() + ":" + pr.GetHead().GetRef(),
 	}, nil
 }
 

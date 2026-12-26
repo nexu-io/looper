@@ -38,6 +38,7 @@ type World interface {
 type State struct {
 	ghclient.Status
 	MayMerge bool // Looper may approve and merge into this pull request's branch
+	MayFix   bool // a change can be written for it
 }
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
@@ -177,7 +178,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 
 // fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
 func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
-	if l.Fix == nil || now.Pull {
+	if !now.MayFix {
 		return notDone("only recorded as a proposal"), nil
 	}
 	if tried, err := l.Ledger.Has(m, id+".run"); err != nil {
@@ -190,14 +191,18 @@ func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fac
 	} else if !ok {
 		return notDone("%v", errNoCalls), nil
 	}
-	done, result, err := l.Fix(l.ctx, m, step.Text)
+	review, _, err := l.reviewOf(m, now)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
+	done, result, err := l.Fix(l.ctx, m, now, step.Text, review.Text)
 	switch {
 	case l.ctx.Err() != nil:
 		return ledger.Fact{}, l.ctx.Err()
 	case err != nil:
 		return notDone("it failed: %v", err), nil
-	case !done:
-		return notDone("%s", result), nil
+	case !done: // what now is for the model to say
+		return ledger.Fact{Kind: kindMovedOn, Text: result}, nil
 	}
 	return ledger.Fact{Kind: "did-fix", Text: result}, nil
 }

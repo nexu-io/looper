@@ -38,6 +38,7 @@ type fake struct {
 	unheard []ledger.Fact  // on GitHub, but no event has told it yet
 	agreed  string         // the commit a person approves
 	noMerge bool           // people merge into this branch
+	mayFix  bool           // a change can be written for it
 	acted   []string       // path@commit
 	posted  map[string]int // matter and text -> how often
 	paid    int            // reviews that were run
@@ -87,7 +88,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -626,24 +627,29 @@ func TestTheGate(t *testing.T) {
 func TestAFixIsWrittenOnce(t *testing.T) {
 	for name, tc := range map[string]struct {
 		pull, closed, off bool
-		calls             int
+		calls, judged     int
 		result            func() (bool, string, error)
 		runs              int
 		want              string
 	}{
-		"opened":       {calls: 60, result: func() (bool, string, error) { return true, "opened #9", nil }, runs: 1, want: "did-fix"},
-		"nothing to":   {calls: 60, result: func() (bool, string, error) { return false, "no fix: it works", nil }, runs: 1, want: kindNotDone},
-		"failed":       {calls: 60, result: func() (bool, string, error) { return false, "", errors.New("502") }, runs: 1, want: kindNotDone},
-		"no calls":     {calls: 3, want: kindNotDone},
-		"pull request": {calls: 60, pull: true, want: kindNotDone},
-		"closed":       {calls: 60, closed: true, want: kindNotDone},
-		"turned off":   {calls: 60, off: true, want: kindNotDone},
+		"opened":     {calls: 60, result: func() (bool, string, error) { return true, "opened #9", nil }, runs: 1, judged: 1, want: "did-fix"},
+		"added to":   {calls: 60, pull: true, result: func() (bool, string, error) { return true, "added commit c2", nil }, runs: 1, judged: 2, want: "did-fix"},
+		"declined":   {calls: 60, pull: true, result: func() (bool, string, error) { return false, "no change: not mine", nil }, runs: 1, judged: 3, want: kindMovedOn},
+		"failed":     {calls: 60, result: func() (bool, string, error) { return false, "", errors.New("502") }, runs: 1, judged: 1, want: kindNotDone},
+		"no calls":   {calls: 3, judged: 1, want: kindNotDone},
+		"closed":     {calls: 60, closed: true, judged: 1, want: kindNotDone},
+		"turned off": {calls: 60, off: true, judged: 1, want: kindNotDone},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
-				f.issue, f.open = !tc.pull, !tc.closed
+				f.issue, f.open, f.mayFix = !tc.pull, !tc.closed, !tc.off
 				f.judge = func(_ ledger.Matter, nth int, _ string) (Judgment, error) {
+					if tc.pull { // only a review says what to go on with
+						if nth--; nth == 0 {
+							return Judgment{Steps: []Step{{Action: "review"}}}, nil
+						}
+					}
 					if nth > 1 {
 						return Judgment{}, nil
 					}
@@ -651,13 +657,11 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				}
 				l, runs := f.loop(), 0
 				l.CallsPerHour = tc.calls
-				if !tc.off {
-					l.Fix = func(_ context.Context, m ledger.Matter, brief string) (bool, string, error) {
-						if runs++; brief != "the brief" || m != pr {
-							t.Errorf("%s: %q", m, brief)
-						}
-						return tc.result()
+				l.Fix = func(_ context.Context, m ledger.Matter, now State, brief, review string) (bool, string, error) {
+					if runs++; brief != "the brief" || m != pr || now.Pull != tc.pull || strings.Contains(review, "verdict") != tc.pull {
+						t.Errorf("%s: %q %q", m, brief, review)
 					}
+					return tc.result()
 				}
 				quietRepo(f)
 				ctx, cancel := context.WithCancel(t.Context())
@@ -668,7 +672,7 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				time.Sleep(time.Hour / 2)
 				cancel()
 				l.Wait()
-				if runs != tc.runs || f.count(pr, tc.want) != 1 {
+				if runs != tc.runs || f.judgments() != tc.judged || f.count(pr, tc.want) != 1 {
 					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
 				}
 			})

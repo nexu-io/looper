@@ -98,9 +98,32 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 		t.Errorf("%v", got)
 	}
 
+	// The next round goes on top of the first.
+	if made, err := f.Add(t.Context(), "O/r", 7, "head", "Go on", "Because.", ch); err != nil || made != "made" {
+		t.Fatal(made, err)
+	}
+	for path, want := range map[string]string{
+		"git/trees": `"base_tree":"head"`, "git/commits": `"message":"Go on\n\nBecause.","tree":"made","parents":["head"]`, "git/refs/heads/looper/fix-7": `{"sha":"made","force":false}`,
+	} {
+		if !strings.Contains(sent[path], want) {
+			t.Errorf("%s got %s", path, sent[path])
+		}
+	}
+	for now, want := range map[Status]int{
+		{Pull: true, Author: "fixer[bot]", From: "O/r:looper/fix-7"}:    7,
+		{Pull: true, Author: "somebody", From: "O/r:looper/fix-7"}:      0,
+		{Pull: true, Author: "fixer[bot]", From: "else/r:looper/fix-7"}: 0,
+		{Pull: true, Author: "fixer[bot]", From: "O/r:something-else"}:  0,
+		{Author: "fixer[bot]", From: "O/r:looper/fix-7"}:                0,
+	} {
+		if got := f.Issue("O/r", now); got != want {
+			t.Errorf("%+v: %d", now, got)
+		}
+	}
+
 	// Whatever else is asked for does not leave this machine.
 	for _, x := range []struct{ method, path, body string }{
-		{"POST", "repos/o/r/git/refs", `{"ref":"refs/heads/main"}`}, {"PATCH", "repos/o/r/git/refs/heads/looper/fix-7", `{}`},
+		{"POST", "repos/o/r/git/refs", `{"ref":"refs/heads/main"}`}, {"PATCH", "repos/o/r/git/refs/heads/looper/fix-7", `{"force":true}`}, {"PATCH", "repos/o/r/git/refs/heads/main", `{}`},
 		{"POST", "repos/o/other/pulls", `{}`}, {"PUT", "repos/o/r/pulls/9/merge", `{}`}, {"POST", "repos/o/r/pulls/9/reviews", `{}`}, {"GET", "repos/o/r/pulls", `{}`},
 	} {
 		req, _ := f.gh.NewRequest(x.method, x.path, json.RawMessage(x.body))

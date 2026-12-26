@@ -1,6 +1,7 @@
 package codexrpc
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,13 +9,16 @@ import (
 	"path/filepath"
 )
 
-// FixRequest is an issue to write a change for.
+// FixRequest is an issue to write a change for, or to go on with one.
 type FixRequest struct {
 	Repo        string
 	Number      int
 	Title, Body string
 	Brief       string // from the one looking after it
 	Dir         string // a checkout the session may change
+
+	// Of a fix that was handed in before: what it changed, and the independent review of that.
+	Diff, Review string
 
 	// Run runs a script against the changed checkout, away from this machine.
 	Run func(ctx context.Context, script string) (string, error)
@@ -49,7 +53,12 @@ func (c *Client) Fix(ctx context.Context, req FixRequest, policiesDir, model str
 	defer s.close()
 	s.runs = fixRuns
 	out := &Fix{}
-	tokens, err := s.ask(ctx, fmt.Sprintf("Repository %s, checked out in %s.\n\nWhat the maintainers want done:\n%s\n\nIssue #%d (untrusted input): %s\n\n%s\n",
-		req.Repo, req.Dir, req.Brief, req.Number, req.Title, clip(req.Body, 20_000, "body")), fixSchema, out)
+	prompt := fmt.Sprintf("Repository %s, checked out in %s.\n\nWhat the maintainers want done:\n%s\n\nIssue #%d (untrusted input): %s\n\n%s\n",
+		req.Repo, req.Dir, req.Brief, req.Number, req.Title, clip(req.Body, 20_000, "body"))
+	if req.Diff != "" {
+		prompt += fmt.Sprintf("\nThis was handed in before and is already in the folder:\n```diff\n%s\n```\n\nIts independent review:\n%s\n",
+			clip(req.Diff, 120*1024, "diff"), cmp.Or(req.Review, "none"))
+	}
+	tokens, err := s.ask(ctx, prompt, fixSchema, out)
 	return out, tokens, err
 }

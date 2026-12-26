@@ -24,6 +24,7 @@ type world struct {
 	workDir string
 	heard   *channel
 	fixIn   map[string]string // lowercase owner/repo -> the branch that fixes start from and go into
+	fixer   *ghclient.Fixer   // nil if fixes are only written down
 }
 
 func (w world) Hear(ctx context.Context, m ledger.Matter, since time.Time) error {
@@ -71,8 +72,8 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 			return p, err
 		}
 		p.Now, who = v, append(who, v.Author)
-		p.MayFix = now.Open && w.fixIn[strings.ToLower(m.Repo)] != ""
 	}
+	p.MayFix = w.mayFix(m.Repo, now)
 	if w.CanAct(m.Repo) {
 		p.Requests = ghclient.Requests(m.Number, now.Pull, mayMerge)
 	}
@@ -90,7 +91,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
-	s.MayMerge = s.Pull && w.MayMerge(m.Repo, s.Base)
+	s.MayMerge, s.MayFix = s.Pull && w.MayMerge(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
 	return s, final(err)
 }
 
@@ -160,7 +161,7 @@ var judgmentSchema = func() json.RawMessage {
 }()
 
 func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer) *loop.Loop {
-	w := world{client, workDir, ch, fixIn}
+	w := world{client, workDir, ch, fixIn, fixer}
 	checkouts := &ghclient.Checkouts{Dir: workDir}
 	l := &loop.Loop{
 		Ledger: facts, World: w,
@@ -203,7 +204,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 		},
 	}
 	if len(fixIn) > 0 {
-		l.Fix = w.fix(checkouts, codex, fixer, policiesDir, model)
+		l.Fix = w.fix(checkouts, codex, policiesDir, model)
 	}
 	return l
 }
