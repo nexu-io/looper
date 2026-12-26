@@ -57,14 +57,7 @@ func TestRealCodexAppServerHandshake(t *testing.T) {
 	t.Logf("Verified real codex app-server handshake: userAgent=%q platform=%s/%s codexHome=%q",
 		info.UserAgent, info.PlatformFamily, info.PlatformOS, info.CodexHome)
 
-	// Exercise non-LLM RPCs (`thread/list`, `thread/start`, `thread/unsubscribe`) — ZERO LLM tokens consumed.
-	listResp, err := client.ListThreads(ctx, 2)
-	if err != nil {
-		_ = client.Close()
-		t.Fatalf("ListThreads failed: %v", err)
-	}
-	t.Logf("Verified non-LLM thread/list RPC: returned %d thread(s), nextCursor=%v", len(listResp.Data), listResp.NextCursor != nil)
-
+	// Exercise non-LLM RPCs (`thread/start`, `thread/unsubscribe`) — ZERO LLM tokens consumed.
 	cwd, err := os.Getwd() // not a temp directory: the permission profile denies those
 	if err != nil {
 		t.Fatal(err)
@@ -77,8 +70,8 @@ func TestRealCodexAppServerHandshake(t *testing.T) {
 		_ = client.Close()
 		t.Fatalf("StartThread failed: %v", err)
 	}
-	t.Logf("Verified non-LLM thread/start RPC: thread=%s model=%s/%s pid=%d",
-		thrResp.Thread.ID, thrResp.ModelProvider, thrResp.Model, client.PID())
+	t.Logf("Verified non-LLM thread/start RPC: thread=%s model=%s/%s",
+		thrResp.Thread.ID, thrResp.ModelProvider, thrResp.Model)
 	if err := client.UnsubscribeThread(ctx, thrResp.Thread.ID); err != nil {
 		_ = client.Close()
 		t.Fatalf("UnsubscribeThread failed: %v", err)

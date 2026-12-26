@@ -15,7 +15,6 @@ const (
 	MethodInitialize        = "initialize"
 	MethodInitialized       = "initialized"
 	MethodThreadStart       = "thread/start"
-	MethodThreadList        = "thread/list"
 	MethodThreadUnsubscribe = "thread/unsubscribe"
 	MethodTurnStart         = "turn/start"
 	MethodTurnInterrupt     = "turn/interrupt"
@@ -183,18 +182,6 @@ type ThreadStartResponse struct {
 	ApprovalPolicy    json.RawMessage   `json:"approvalPolicy,omitempty"`
 	ApprovalsReviewer ApprovalsReviewer `json:"approvalsReviewer,omitempty"`
 	Sandbox           json.RawMessage   `json:"sandbox,omitempty"`
-}
-
-// ThreadListParams matches v2/ThreadListParams.json.
-type ThreadListParams struct {
-	Limit  int    `json:"limit,omitempty"`
-	Cursor string `json:"cursor,omitempty"`
-}
-
-// ThreadListResponse matches v2/ThreadListResponse.json.
-type ThreadListResponse struct {
-	Data       []Thread `json:"data"`
-	NextCursor *string  `json:"nextCursor,omitempty"`
 }
 
 // ThreadUnsubscribeParams matches v2/ThreadUnsubscribeParams.json.

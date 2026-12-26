@@ -215,15 +215,6 @@ func newClient(cmd *exec.Cmd, stdout io.ReadCloser, stdin io.WriteCloser, opts C
 	return c
 }
 
-// PID returns the OS process ID of the managed `codex app-server` child process,
-// or 0 when running over in-memory pipes.
-func (c *AppServerClient) PID() int {
-	if c.cmd != nil && c.cmd.Process != nil {
-		return c.cmd.Process.Pid
-	}
-	return 0
-}
-
 // ServerInfo returns a copy of the InitializeResponse returned during handshake.
 func (c *AppServerClient) ServerInfo() *InitializeResponse {
 	c.mu.Lock()
@@ -268,15 +259,6 @@ func (c *AppServerClient) Initialize(ctx context.Context) (*InitializeResponse, 
 	cp := resp
 	c.serverInfo = &cp
 	c.mu.Unlock()
-	return &resp, nil
-}
-
-// ListThreads invokes the non-LLM `thread/list` RPC.
-func (c *AppServerClient) ListThreads(ctx context.Context, limit int) (*ThreadListResponse, error) {
-	var resp ThreadListResponse
-	if err := c.call(ctx, MethodThreadList, ThreadListParams{Limit: limit}, &resp); err != nil {
-		return nil, fmt.Errorf("codex thread/list: %w", err)
-	}
 	return &resp, nil
 }
 
