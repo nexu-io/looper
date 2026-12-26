@@ -27,6 +27,9 @@ type Step struct {
 	Why    string `json:"why"`
 	Text   string `json:"text"`
 
+	// AfterReview: only if the review running now approves, finds nothing, and nothing else happens before it ends.
+	AfterReview bool `json:"afterReview,omitempty"`
+
 	Request *ghclient.Request `json:"request,omitempty"` // for github
 }
 
@@ -56,6 +59,14 @@ const (
 	kindActing       = "acting" // written before a step the public can see
 )
 
+// Kinds of facts from channels that say there is code to read.
+const (
+	kindOpened   = "opened"
+	kindReopened = "reopened"
+	kindPushed   = "pull-request.synchronize"
+	kindReady    = "pull-request.ready-for-review"
+)
+
 // Loop looks after every matter of the listed repositories.
 type Loop struct {
 	Ledger *ledger.Ledger
@@ -75,7 +86,7 @@ type Loop struct {
 	mu      sync.Mutex
 	alarms  map[ledger.Matter]*time.Timer
 	busy    map[ledger.Matter]lock
-	reviews map[string]bool // running now, by matter and the ID of the fact that asked
+	reviews map[string]context.CancelFunc // running now, by matter and the ID of the fact that asked
 	waking  sync.Mutex
 	budget  sync.Mutex // counting and reserving are one step, for model calls and public steps
 	slots   lock
@@ -100,13 +111,18 @@ const (
 	minCheck   = 30 * time.Minute
 	maxCheck   = 24 * time.Hour
 	staleAfter = time.Hour // a step this old is judged again instead of carried out late
+
+	// Someone who pushes again this soon is probably not done, so wait until they stop, but not forever.
+	pushAgain = 2 * time.Minute
+	pushCalm  = 20 * time.Second
+	pushLimit = 2 * time.Minute
 )
 
 // Start picks up everything the ledger says is unfinished. Work stops when ctx ends; Wait
 // returns when it has.
 func (l *Loop) Start(ctx context.Context) error {
 	l.ctx = ctx
-	l.alarms, l.busy, l.reviews = map[ledger.Matter]*time.Timer{}, map[ledger.Matter]lock{}, map[string]bool{}
+	l.alarms, l.busy, l.reviews = map[ledger.Matter]*time.Timer{}, map[ledger.Matter]lock{}, map[string]context.CancelFunc{}
 	l.slots = make(lock, l.AtOnce)
 	for _, repo := range l.Repos {
 		matters, err := l.Ledger.Matters(repo)
@@ -136,8 +152,8 @@ func (l *Loop) Wake(m ledger.Matter) error {
 	if err != nil {
 		return err
 	}
-	for _, asked := range st.openReviews() {
-		l.startReview(m, asked)
+	if err := l.runReviews(m, st); err != nil {
+		return err
 	}
 	l.alarm(m, l.due(m, st))
 	return nil
@@ -274,15 +290,15 @@ func (st *state) wakes(f ledger.Fact) bool {
 
 // due is when the matter needs the model next; zero is never.
 func (l *Loop) due(m ledger.Matter, st *state) time.Time {
-	if len(st.unfinished()) > 0 {
+	if len(st.unfinished()) > 0 && !st.waiting() {
 		return time.Now()
 	}
 	var at time.Time
 	if m.Number == 0 && st.last == nil {
 		at = time.Now() // a repository nobody has looked at yet
 	}
-	if i := slices.IndexFunc(st.news, st.wakes); i >= 0 && at.IsZero() {
-		at = st.news[i].Seen.Add(l.Batch)
+	if at.IsZero() {
+		at = l.settled(st)
 	}
 	if st.last != nil && st.last.NextCheckMinutes > 0 {
 		check := st.lastAt.Seen.Add(min(max(time.Duration(st.last.NextCheckMinutes)*time.Minute, minCheck), maxCheck))
@@ -296,6 +312,45 @@ func (l *Loop) due(m ledger.Matter, st *state) time.Time {
 	return at
 }
 
+// settled is when the news is worth a judgment: at once for the result of a review, which comes
+// alone, and otherwise after a moment, because one push is reported as several events.
+func (l *Loop) settled(st *state) (at time.Time) {
+	var first time.Time
+	pushed := false
+	for _, f := range st.news {
+		if !st.wakes(f) {
+			continue
+		}
+		pushed = pushed || f.Kind == kindPushed
+		if first.IsZero() {
+			first = f.Seen
+		}
+		t := f.Seen.Add(l.Batch)
+		if f.Kind == kindReview || f.Kind == kindReviewFailed {
+			t = f.Seen
+		}
+		if at.IsZero() || t.Before(at) {
+			at = t
+		}
+	}
+	if !pushed {
+		return at
+	}
+	var last, before time.Time
+	for _, e := range st.entries {
+		if e.Kind == kindPushed || e.Kind == kindOpened {
+			before, last = last, e.Seen
+		}
+	}
+	if calm := last.Add(pushCalm); !before.IsZero() && last.Sub(before) < pushAgain && calm.After(at) {
+		at = calm
+		if limit := first.Add(pushLimit); limit.Before(at) {
+			at = limit
+		}
+	}
+	return at
+}
+
 // look finishes what was left over and then, if it is time, takes one judgment. A time means
 // come back then whatever the ledger says.
 func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
@@ -303,8 +358,8 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if err != nil {
 		return again, err
 	}
-	if len(st.unfinished()) > 0 {
-		return again, l.finish(m, st)
+	if len(st.unfinished()) > 0 && !st.waiting() {
+		return again, l.finish(m)
 	}
 	if at := l.due(m, st); at.IsZero() || at.After(time.Now()) {
 		return again, nil
@@ -313,6 +368,18 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, l.ctx.Err()
 	}
 	defer l.slots.free()
+	// What waited for the review was decided without knowing the news, so it is decided again.
+	for _, i := range st.unfinished() {
+		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": " + overtaken}); err != nil {
+			return again, err
+		}
+	}
+	if err := l.reviewNewCode(m, st); err != nil {
+		return again, err
+	}
+	if st, err = l.load(m); err != nil {
+		return again, err
+	}
 	var through string
 	if n := len(st.entries); n > 0 {
 		through = st.entries[n-1].Name
@@ -347,10 +414,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, err
 	}
 	fmt.Printf("[loop] %s: %d new facts -> %d steps, %d tokens\n", m, len(st.news), len(j.Steps), tokens)
-	if st, err = l.load(m); err != nil {
-		return again, err
-	}
-	return again, l.finish(m, st)
+	return again, l.finish(m)
 }
 
 // judge turns a panic into an error, so one bad answer cannot restart the process forever.

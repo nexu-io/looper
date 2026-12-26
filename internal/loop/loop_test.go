@@ -32,10 +32,14 @@ type fake struct {
 	head    string
 	actOff  bool
 	base    string
+	draft   bool
 	noMerge bool           // people merge into this branch
 	acted   []string       // path@commit
 	posted  map[string]int // matter and text -> how often
 	paid    int            // reviews that were run
+	reading time.Duration  // how long a review takes
+	readers int            // reviews running now
+	most    int            // reviews that ran at the same time
 	asked   map[ledger.Matter][]string
 	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
 	review  func() (*codexrpc.Opinion, error)
@@ -65,7 +69,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, MayMerge: !f.noMerge}, nil
+	return State{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
@@ -116,7 +120,7 @@ func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error)
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
 
 func (f *fake) loop() *Loop {
-	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
+	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 3 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
 		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
 			if err := f.cut(); err != nil {
 				return Judgment{}, 0, err
@@ -131,13 +135,25 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(context.Context, codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
+		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, _ codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
 			if err := f.cut(); err != nil {
 				return nil, err
 			}
 			f.mu.Lock()
 			f.paid++
+			f.readers++
+			f.most = max(f.most, f.readers)
 			f.mu.Unlock()
+			select {
+			case <-time.After(f.reading):
+			case <-ctx.Done():
+			}
+			f.mu.Lock()
+			f.readers--
+			f.mu.Unlock()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			o := &codexrpc.Opinion{Verdict: "approve"}
 			var err error
 			if f.review != nil {
@@ -326,6 +342,7 @@ func TestPowerCutAnywhere(t *testing.T) {
 func TestOnlyWhatItWaitsForWakesIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
+		f.draft = true // nobody reviews it unasked
 		quietRepo(f)
 		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 			return Judgment{WaitingFor: []string{"ci-failed"}, NextCheckMinutes: 600}, nil

@@ -2,12 +2,15 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
@@ -35,22 +38,75 @@ type State struct {
 	Head string // the current commit of a pull request
 
 	Base     string // the branch it goes into
-	MayMerge bool   // Looper may approve and merge into this pull request's branch
+	Draft    bool
+	MayMerge bool // Looper may approve and merge into this pull request's branch
 }
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
-// place where Looper changes anything outside.
-func (l *Loop) finish(m ledger.Matter, st *state) error {
-	for _, i := range st.unfinished() {
+// place where Looper changes anything outside. Steps that wait for a review stay open.
+func (l *Loop) finish(m ledger.Matter) error {
+	for {
+		st, err := l.load(m) // a review may have ended, or something else happened, since the last step
+		if err != nil {
+			return err
+		}
+		open := st.unfinished()
+		if len(open) == 0 || st.waiting() {
+			return nil
+		}
+		i := open[0]
 		if err := l.carryOut(m, st, stepID(st.lastAt.ID, i), st.last.Steps[i]); err != nil {
 			return err
 		}
 	}
-	return nil
+}
+
+const overtaken = "not done: something else happened before the review ended"
+
+// waiting says whether the next step is for after a review that is still running.
+func (st *state) waiting() bool {
+	open := st.unfinished()
+	return len(open) > 0 && st.last.Steps[open[0]].AfterReview && len(st.openReviews()) > 0
+}
+
+// unconfirmed says why a step that was decided before the review ended must be decided again. It
+// need not wake anybody: whatever is in the way is news itself.
+func (st *state) unconfirmed() string {
+	var result *ledger.Fact
+	for i, f := range st.news {
+		switch {
+		case f.Kind == kindReview || f.Kind == kindReviewFailed:
+			result = &st.news[i]
+		case st.wakes(f):
+			return overtaken
+		}
+	}
+	if result == nil {
+		if slices.ContainsFunc(st.entries, func(e ledger.Entry) bool { return e.Kind == kindReview && e.Name <= st.last.Through }) {
+			return "" // it knew the review; whether that is enough is checked like for any other step
+		}
+		return "not done: no review was running"
+	}
+	var o codexrpc.Opinion
+	head, _, _ := strings.Cut(result.Commit, "@")
+	if result.Kind != kindReview || head != st.last.Head || json.Unmarshal([]byte(result.Text), &o) != nil ||
+		o.Verdict != "approve_advisory" || !o.Enough || o.Decider != "looper" || len(o.Findings) > 0 {
+		return "not done: read what the review says first"
+	}
+	return ""
 }
 
 func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
 	var f ledger.Fact
+	tried, _, err := l.before(m, st, id)
+	if err != nil {
+		return err
+	}
+	if step.AfterReview && !tried {
+		if why := st.unconfirmed(); why != "" {
+			return l.record(m, ledger.Fact{ID: id, Kind: kindNotDone, Quiet: true, Text: step.Action + ": " + why})
+		}
+	}
 	if time.Since(st.lastAt.Seen) > staleAfter {
 		// Not quiet: the matter is judged again.
 		f = notDone("Looper was interrupted before it could record this step, and much time has passed. Check whether it happened, then decide again.")

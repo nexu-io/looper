@@ -138,22 +138,86 @@ func (l *Loop) failed(m ledger.Matter, askedID string) (bool, error) {
 	return slices.ContainsFunc(entries, func(e ledger.Entry) bool { return e.ID == askedID+".result" && e.Kind == kindReviewFailed }), err
 }
 
-func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
+// reviewNewCode asks for a review of new code before the model has looked at it: it would nearly
+// always ask, and this way both read at the same time. Drafts are left to the model.
+func (l *Loop) reviewNewCode(m ledger.Matter, st *state) error {
+	if m.Number == 0 || !slices.ContainsFunc(st.news, func(f ledger.Fact) bool {
+		return slices.Contains([]string{kindOpened, kindReopened, kindPushed, kindReady}, f.Kind)
+	}) {
+		return nil
+	}
+	now, err := l.World.State(l.ctx, m)
+	if err != nil || !now.Open || !now.Pull || now.Draft {
+		return err
+	}
+	f, err := l.askReview(m, now)
+	if err != nil || f.Kind != kindReviewAsked {
+		return err
+	}
+	f.ID, f.Quiet = fmt.Sprintf("%d-new-code-%d", m.Number, len(st.entries)), true
+	if err := l.record(m, f); err != nil {
+		return err
+	}
+	if st, err = l.load(m); err != nil {
+		return err
+	}
+	return l.runReviews(m, st)
+}
+
+// runReviews starts the reviews that were asked for and stops those of code that was replaced.
+func (l *Loop) runReviews(m ledger.Matter, st *state) error {
+	open := st.openReviews()
+	if len(open) == 0 {
+		return nil
+	}
+	pushes, err := l.facts(m, kindPushed)
+	if err != nil {
+		return err
+	}
+	for _, e := range open {
+		asked, err := l.Ledger.Read(m, e)
+		if err != nil {
+			return err
+		}
+		head, _, _ := strings.Cut(asked.Commit, "@")
+		// The review may have been asked for before the push it is about was reported.
+		replaced := len(pushes) > 0 && pushes[len(pushes)-1].Seen.After(e.Seen) && pushes[len(pushes)-1].Commit != head
+		l.startReview(m, e, replaced)
+	}
+	return nil
+}
+
+func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry, replaced bool) {
 	key := m.String() + " " + asked.ID
 	l.mu.Lock()
-	running := l.reviews[key]
-	l.reviews[key] = true
+	stop, running := l.reviews[key]
+	ctx := l.ctx
+	if !running {
+		ctx, stop = context.WithCancel(l.ctx)
+		l.reviews[key] = stop
+	}
 	l.mu.Unlock()
+	if replaced {
+		stop()
+	}
 	if running {
 		return
 	}
 	l.goDo(func() {
-		err := l.review(m, asked)
-		if err != nil && l.ctx.Err() == nil {
+		defer stop()
+		err := l.review(ctx, m, asked)
+		if err != nil && ctx.Err() == nil {
 			l.Report(fmt.Errorf("review of %s: %w", m, err))
 			select { // the request is still open
 			case <-time.After(l.Retry):
-			case <-l.ctx.Done():
+			case <-ctx.Done():
+			}
+		}
+		if err != nil && ctx.Err() != nil && l.ctx.Err() == nil {
+			// Quiet: the push that replaced the code wakes the matter.
+			err = l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: "stopped: new commits arrived"})
+			if err != nil {
+				l.Report(fmt.Errorf("review of %s: %w", m, err))
 			}
 		}
 		l.mu.Lock()
@@ -170,7 +234,7 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry) {
 
 // review runs one requested review and records the result, whatever it is. An error means there
 // is no result yet and it is tried again later.
-func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
+func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) error {
 	if done, err := l.Ledger.Has(m, entry.ID+".result"); err != nil || done {
 		return err // finished since Wake read the ledger
 	}
@@ -180,8 +244,8 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	}
 	head, _, _ := strings.Cut(asked.Commit, "@")
 	result := func(kind, text string) error {
-		if l.ctx.Err() != nil {
-			return l.ctx.Err() // shutting down: the request stays open
+		if ctx.Err() != nil {
+			return ctx.Err() // shutting down, or the code was replaced
 		}
 		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Text: text})
 	}
@@ -207,13 +271,13 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	if used, err := l.spent(); err != nil || used+2 > l.CallsPerHour {
 		return errors.Join(err, errNoCalls) // cheaper to find out before preparing
 	}
-	if !l.slots.take(l.ctx) {
-		return l.ctx.Err()
+	if !l.slots.take(ctx) {
+		return ctx.Err()
 	}
 	defer l.slots.free()
 
 	// Everything that can fail without the model comes before paying for it.
-	stale, cleanup, err := l.Review.prepare(l.ctx, m, head, &req)
+	stale, cleanup, err := l.Review.prepare(ctx, m, head, &req)
 	defer cleanup()
 	if stale != "" {
 		return result(kindReviewFailed, stale)
@@ -227,6 +291,9 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	if l.Review.covers(head, req.BaseRef) != asked.Commit {
 		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
@@ -234,7 +301,7 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	if !ok {
 		return errNoCalls
 	}
-	report, err := l.Review.run(l.ctx, req)
+	report, err := l.Review.run(ctx, req)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}
