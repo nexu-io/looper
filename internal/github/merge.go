@@ -125,7 +125,7 @@ func (c *Client) Approve(ctx context.Context, owner, repo string, number int, he
 		}
 		for _, r := range page {
 			if r.GetUser().GetLogin() == c.Login() && r.GetState() == "APPROVED" && r.GetCommitID() == head {
-				return r.GetHTMLURL(), nil
+				return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
 			}
 		}
 		if resp.NextPage == 0 {
@@ -139,7 +139,7 @@ func (c *Client) Approve(ctx context.Context, owner, repo string, number int, he
 	if err != nil {
 		return "", fmt.Errorf("approve: %w", err)
 	}
-	return r.GetHTMLURL(), nil
+	return r.GetHTMLURL(), c.setCheck(ctx, owner, repo, base, head, true)
 }
 
 // Merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
@@ -199,5 +199,5 @@ func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int
 			return "", err
 		}
 	}
-	return "it will not be merged for now", nil
+	return "it will not be merged until it is approved again", c.setCheck(ctx, owner, repo, base, head, false)
 }

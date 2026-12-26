@@ -65,6 +65,15 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"data":{}}`)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(s.reviews)
+	case strings.HasSuffix(r.URL.Path, "/check-runs"):
+		var in struct {
+			Name       string
+			Head       string `json:"head_sha"`
+			Conclusion string
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		s.calls = append(s.calls, in.Name+" "+in.Head+" "+in.Conclusion)
+		_, _ = io.WriteString(w, `{}`)
 	default:
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
@@ -114,8 +123,8 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
 		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
-		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H"}, "u", nil},
-		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"disablePullRequestAutoMerge ", "dequeuePullRequest "}, "will not", nil},
+		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H", "Looper: into v2/x H success", "Looper: into v2/x H success"}, "u", nil},
+		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"disablePullRequestAutoMerge ", "dequeuePullRequest ", "Looper: into v2/x H action_required"}, "will not", nil},
 		{"cancel too late", open(map[string]any{"state": "MERGED"}), nil, cancel, nil, "", ErrRefused},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -137,7 +146,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 			if err := cl.graphQL(ctx, "o/quiet", mutNoAuto, map[string]any{"id": "ID"}, nil); !errors.Is(err, ErrWriteBlocked) {
 				t.Fatalf("another repository went through: %v", err)
 			}
-			for _, path := range []string{"repos/o/quiet/pulls/5/reviews", "repos/o/r/pulls/5/merge", "repos/o/r/pulls/5/reviews/1/events"} {
+			for _, path := range []string{"repos/o/quiet/check-runs", "repos/o/quiet/pulls/5/reviews", "repos/o/r/pulls/5/merge", "repos/o/r/pulls/5/reviews/1/events"} {
 				req, _ := cl.writeGH.NewRequest("POST", path, nil)
 				if _, err := cl.writeGH.Do(ctx, req, nil); !errors.Is(err, ErrWriteBlocked) {
 					t.Fatalf("%s went through: %v", path, err)
@@ -157,5 +166,29 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 	}
 	if _, err := NewClient(ctx, ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: key}, ActIn: []string{"o/r"}, MergeInto: []string{"o/other:main"}, DisableGHCLI: true}); err == nil {
 		t.Fatal("merging was allowed in a repository Looper may not act in")
+	}
+}
+
+// Only what GitHub's own queue built gets the check without a judgment.
+func TestQueuedPassesTheCheckOn(t *testing.T) {
+	t.Parallel()
+	s := &mergeServer{}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}, DisableGHCLI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, queue := "refs/heads/gh-readonly-queue/v2/x/pr-5-abc123", "github-merge-queue[bot]"
+	for _, x := range [][4]string{
+		{"o/r", ref, "G", "ann"}, {"o/r", ref, "0000000", queue}, {"o/other", ref, "G", queue}, {"o/r", "refs/heads/v2/x", "G", queue},
+		{"o/r", "refs/heads/gh-readonly-queue/main/pr-5-abc123", "G", queue}, {"o/r", ref, "G", queue},
+	} {
+		if err := c.Queued(t.Context(), x[0], x[1], x[2], x[3]); err != nil {
+			t.Fatal(x, err)
+		}
+	}
+	if !slices.Equal(s.calls, []string{"Looper: into v2/x G success"}) {
+		t.Fatalf("%q", s.calls)
 	}
 }

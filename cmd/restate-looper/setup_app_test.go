@@ -65,7 +65,7 @@ func TestSetupAppManifestJSONAndOrgActionURL(t *testing.T) {
 		"contents":      "write",
 		"issues":        "write",
 		"pull_requests": "write",
-		"checks":        "read",
+		"checks":        "write",
 		"statuses":      "read",
 		"metadata":      "read",
 	}

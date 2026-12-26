@@ -35,6 +35,9 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return t.next.RoundTrip(req)
 	}
 	path := req.URL.EscapedPath()
+	if t.mayCheck(req) {
+		return t.next.RoundTrip(req)
+	}
 	if req.Method == http.MethodPost {
 		if path == graphQLPath && t.mayMergeIn(graphQLRepo(req.Context())) && allowedGraphQL(req) {
 			return t.next.RoundTrip(req)
