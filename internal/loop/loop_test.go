@@ -98,7 +98,7 @@ func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error)
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
 
 func (f *fake) loop() *Loop {
-	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, PublicPerDay: 30, Report: func(error) {},
+	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
 		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
 			if err := f.cut(); err != nil {
 				return Judgment{}, 0, err
@@ -396,7 +396,7 @@ func TestACommitIsReviewedOnce(t *testing.T) {
 	})
 }
 
-func TestReviewsStopAfterThreePaidFailures(t *testing.T) {
+func TestReviewsStopAfterTooManyPaidFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
@@ -404,6 +404,14 @@ func TestReviewsStopAfterThreePaidFailures(t *testing.T) {
 		f.judge = func(ledger.Matter, int, string) (Judgment, error) { return review(""), nil }
 		l, stop := f.run()
 		defer stop()
+		for i := range maxAttempts - 3 { // it failed this often before
+			for _, r := range []ledger.Fact{{ID: "", Kind: kindReviewAsked}, {ID: ".run1", Kind: kindReviewRun}, {ID: ".result", Kind: kindReviewFailed}} {
+				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), l.Review.covers("A"), true
+				if _, err := f.l.Add(pr, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 		f.add(l, pr, "c", "comment", "")
 		pass(6 * time.Hour)
 		if f.reviews() != 3 || len(f.prompts(pr)) != 4 {

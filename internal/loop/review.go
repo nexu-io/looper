@@ -35,7 +35,7 @@ type Reviewer struct {
 }
 
 // maxAttempts bounds the reviews of one commit that may fail, paid or not.
-const maxAttempts = 3
+const maxAttempts = 100
 
 // covers names what a review was about: a commit, read under one version of the policy.
 func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash() }
