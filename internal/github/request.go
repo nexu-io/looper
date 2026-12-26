@@ -197,8 +197,10 @@ func (c *Client) belongs(ctx context.Context, owner, repo string, number int, p 
 		if err != nil {
 			return fmt.Errorf("get #%d: %w", number, err)
 		}
-		// A push of the same commit can deploy or release.
-		if it["head_sha"] != pr.GetHead().GetSHA() || it["event"] != "pull_request" {
+		// Other branches can have the same commit, and a push of it can deploy or release.
+		from, _ := it["head_repository"].(map[string]any)
+		if it["head_sha"] != pr.GetHead().GetSHA() || it["event"] != "pull_request" ||
+			it["head_branch"] != pr.GetHead().GetRef() || from["full_name"] != pr.GetHead().GetRepo().GetFullName() {
 			return fmt.Errorf("%w: run %s does not check the current commit of #%d", ErrRefused, p.vars["id"], number)
 		}
 	case p.vars["branch"] != "":
