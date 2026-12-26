@@ -10,6 +10,7 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+  merge_group:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
