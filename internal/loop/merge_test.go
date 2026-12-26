@@ -11,6 +11,15 @@ import (
 	"restate-looper/internal/ledger"
 )
 
+// updating is a branch update whose outcome was lost.
+func updating(at func() time.Time) func(*fake) {
+	return func(f *fake) {
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "u.0.act.x", Kind: kindActing, At: at(), Quiet: true, Text: `{"request":{"method":"PUT","path":"pulls/7/update-branch"}}`}); err != nil {
+			f.t.Error(err)
+		}
+	}
+}
+
 // Approving and merging rest on an independent review of exactly this commit.
 func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 	good := codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper", Findings: []codexrpc.ReviewFinding{{Severity: "low"}}}
@@ -35,6 +44,8 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 		{"new commit", good, func(f *fake) { f.head = "B" }, "merge", nil, "no independent review"},
 		{"new review policy", good, func(f *fake) { f.policy = "2" }, "merge", nil, "no independent review"},
 		{"new target branch", good, func(f *fake) { f.base = "v3" }, "merge", nil, "no independent review"},
+		{"an update may still arrive", good, updating(time.Now), "merge", nil, "may still change"},
+		{"an update that never came", good, updating(func() time.Time { return time.Now().Add(-time.Hour) }), "merge", []string{"merge@A"}, "github: done"},
 		{"other branch", good, func(f *fake) { f.noMerge = true }, "merge", nil, "people merge"},
 		{"taking it back needs no review", blocked, nil, "cancel", []string{"cancel@A"}, "done"},
 	} {
