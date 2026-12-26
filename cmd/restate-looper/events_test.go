@@ -312,6 +312,26 @@ func TestCatchUpReadsOldReviews(t *testing.T) {
 	}
 }
 
+// The checks of code a review ran are passed over where reviews run code, and nowhere else.
+func TestChecksOfCodeAReviewRan(t *testing.T) {
+	t.Parallel()
+	for runIn, want := range map[string]int{slug: 0, "nexu-io/other": 2, "": 2} {
+		c, woken := newTestChannel(t)
+		c.runIn = runIn
+		for event, check := range map[string]string{
+			"check_run":   `{"status":"completed","conclusion":"failure","check_suite":{"head_branch":"run-code"},"pull_requests":[{"number":7}]}`,
+			"check_suite": `{"status":"completed","conclusion":"failure","head_branch":"run-code","pull_requests":[{"number":7}]}`,
+		} {
+			if _, err := c.Receive(event, event, fmt.Appendf(nil, `{"action":"completed",%q:%s,"repository":{"full_name":%q}}`, event, check, slug), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := len(factsOf(t, c, 7)); got != want || len(*woken) != want {
+			t.Errorf("run in %q: %d facts, woken %v, want %d", runIn, got, *woken, want)
+		}
+	}
+}
+
 // What checks and pull requests already say wakes nobody, and the queue's own branches are passed on.
 func TestEventsThatRepeatOthers(t *testing.T) {
 	t.Parallel()

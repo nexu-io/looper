@@ -313,7 +313,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	mayMerge := slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, slug+":") })
 	switch {
 	case path == runCodePath: // only on the branch that has nothing to take
-		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == runCode
+		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == RunCode
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
