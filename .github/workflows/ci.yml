@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 jobs:
   test:
@@ -17,16 +19,43 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # If the queue holds the very same files the pull request was tested with, testing them again tells
+      # nothing new. That is so whenever the git tree is the same, whatever the base or the group. Only a
+      # passed run of the current commit counts, and whatever is unclear is tested.
+      - name: Look for a passed test of the same files
+        id: same
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          number="$(sed -nE 's#^refs/heads/gh-readonly-queue/.*/pr-([0-9]+)-[0-9a-f]+$#\1#p' <<<"$GITHUB_REF")"
+          [ -n "$number" ] || exit 0
+          head="$(gh api "repos/$REPO/pulls/$number" --jq .head.sha)" || exit 0
+          runs="$(gh api "repos/$REPO/actions/artifacts?name=tested-$tree" --jq ".artifacts[] | select((.expired | not) and .workflow_run.head_sha == \"$head\") | .workflow_run.id")" || exit 0
+          for run in $runs; do
+            passed="$(gh api "repos/$REPO/actions/runs/$run" --jq '.event == "pull_request" and .conclusion == "success" and .path == ".github/workflows/ci.yml"')" || continue
+            if [ "$passed" = true ]; then
+              echo "Run $run already tested exactly these files ($tree)."
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
       - name: Set up Go
+        if: steps.same.outputs.tested != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Install pinned Codex CLI (handshake test, no model calls)
+        if: steps.same.outputs.tested != 'true'
         run: npm install -g @openai/codex@0.177.3
 
       - name: Check formatting (gofmt)
+        if: steps.same.outputs.tested != 'true'
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
@@ -36,7 +65,25 @@ jobs:
           fi
 
       - name: Run go vet
+        if: steps.same.outputs.tested != 'true'
         run: go vet ./...
 
       - name: Run unit tests with race detector
+        if: steps.same.outputs.tested != 'true'
         run: go test -count=1 -race ./internal/... ./cmd/...
+
+      - name: Note which files were tested
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_ENV"
+          git rev-parse HEAD > "$RUNNER_TEMP/tested"
+
+      - name: Keep the note for the merge queue
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-${{ env.tree }}
+          path: ${{ runner.temp }}/tested
+          retention-days: 7
+          overwrite: true

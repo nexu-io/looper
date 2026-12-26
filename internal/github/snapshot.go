@@ -297,20 +297,31 @@ func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull
 	return s, err
 }
 
-// OpenState says whether an issue or pull request is open, and a pull request's current commit and target branch.
-func (c *Client) OpenState(ctx context.Context, owner, repo string, number int) (open, pull bool, head, base string, err error) {
+// Status is where an issue or pull request stands. The last four are only set for a pull request.
+type Status struct {
+	Open, Pull bool
+
+	Draft      bool
+	Head, Base string    // the current commit and the target branch
+	Updated    time.Time // moves with every comment, review, edit and push, not with checks
+}
+
+func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
 	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
-		return false, false, "", "", fmt.Errorf("get #%d: %w", number, err)
+		return s, fmt.Errorf("get #%d: %w", number, err)
 	}
-	if open = it.GetState() == "open"; !it.IsPullRequest() {
-		return open, false, "", "", nil
+	if !it.IsPullRequest() {
+		return Status{Open: it.GetState() == "open"}, nil
 	}
 	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {
-		return false, true, "", "", fmt.Errorf("get pull request #%d: %w", number, err)
+		return s, fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	return pr.GetState() == "open", true, pr.GetHead().GetSHA(), pr.GetBase().GetRef(), nil
+	return Status{
+		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
+		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Updated: pr.GetUpdatedAt().Time,
+	}, nil
 }
 
 const permissionTTL = time.Hour

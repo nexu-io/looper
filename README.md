@@ -16,7 +16,7 @@ channel ──► ledger ──► wake ──► model ──► gate ──►
 - **Matter**: a repository, a pull request or an issue. It is a folder in the ledger. All of them run through the same code and the same policy (`policies/looper.md`).
 - **Wake and judge** (`internal/loop/loop.go`): a matter is looked at when a new fact arrives or at the time its last judgment picked. The model gets the matter's own facts and its state on GitHub now, and can read the rest of the repository's ledger, read-only.
 - **Gate** (`internal/loop/gate.go`): the only place that changes anything outside. It checks the current state, permission and limits, acts, and records the outcome. The model never holds a key.
-- **Review** (`internal/loop/review.go`): a second model, which does not see what the first one thinks, judges the code of one commit.
+- **Review** (`internal/loop/review.go`): a second model, which does not see what the first one thinks, judges the code of one commit. New code on a pull request that is not a draft is reviewed at once, while the first model looks at the rest: it can decide what to do if the review approves and finds nothing, and the gate does that when the review ends so. A new push stops the review of the code it replaces; whoever pushes again within two minutes is given 20 seconds of quiet first.
 - **Channel** (`cmd/restate-looper/events.go`): turns what GitHub reports into facts, without a model. The first start reads the repository's whole history quietly; once a day it reads what changed, in case an event was missed. Review summaries are only known from events, because GitHub cannot list them for a whole repository.
 - **Own errors** (`cmd/restate-looper/own_errors.go`): when the instance looks after Looper's own repository, its failures and crashes are facts there too, without the names of other repositories or the home directory. The same error is kept once an hour and wakes the repository when it is new that day.
 
@@ -58,7 +58,7 @@ Whenever `~/.restate-looper/secrets/github-app.json` exists (or `--app-creds` is
 go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true
 ```
 
-**How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 15s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
+**How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 5s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
 
 **Goals.** A `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`). Every judgment reads it, so rules that must always hold belong there.
 
