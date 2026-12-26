@@ -109,7 +109,7 @@ func TestADecisionMadeEarlyNeedsACleanReview(t *testing.T) {
 				}
 				pass(10 * time.Minute)
 				p := f.prompts(pr)
-				if len(f.did()) != 0 || len(p) < 2 || !strings.Contains(p[len(p)-1], "not done: ") {
+				if len(f.did()) != 0 || len(p) < 2 || !strings.Contains(p[len(p)-1], "not-done by looper") {
 					t.Fatal(f.did(), len(p), f.kinds(pr))
 				}
 				if n := f.count(pr, kindNotDone); n != 2 {
@@ -151,6 +151,54 @@ func TestOnlyTheNewestCodeIsReviewed(t *testing.T) {
 			t.Fatal(f.reviews(), f.most, f.kinds(pr))
 		}
 	})
+}
+
+// Between approving and merging Looper can be interrupted, by a restart or by GitHub, and somebody can object.
+func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
+	for name, restart := range map[string]bool{"restart": true, "GitHub is down": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.review, f.judge = func() (*codexrpc.Opinion, error) { return clean(), nil }, approveAndMerge
+				write := f.l.Write
+				var l *Loop
+				var stop func()
+				f.l.Write = func(path string, raw []byte) error {
+					err := write(path, raw)
+					if strings.Contains(path, "_did-github_") {
+						if restart {
+							go stop()
+							time.Sleep(time.Second)
+						} else {
+							f.setDown(true)
+						}
+					}
+					return err
+				}
+				l, stop = f.run()
+				f.add(l, pr, "opened", kindOpened, "a change")
+				pass(15 * time.Second)
+				f.l.Write = write
+				if restart {
+					l.Wait()
+					time.Sleep(5 * time.Minute)
+					f.mu.Lock()
+					f.updated = time.Now() // said, but not reported yet
+					f.mu.Unlock()
+					_, stop = f.run()
+				} else {
+					f.add(l, pr, "c", "comment", "wait, do not merge")
+					f.setDown(false)
+				}
+				pass(30 * time.Minute)
+				stop()
+				if got := f.did(); !slices.Equal(got, []string{"approve@A"}) {
+					t.Fatal(got, f.kinds(pr))
+				}
+			})
+		})
+	}
 }
 
 func TestPushesReportedInTheWrongOrder(t *testing.T) {

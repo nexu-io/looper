@@ -371,7 +371,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	defer l.slots.free()
 	// What waited for the review was decided without knowing the news, so it is decided again.
 	for _, i := range st.unfinished() {
-		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": " + overtaken}); err != nil {
+		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": not done, " + overtaken}); err != nil {
 			return again, err
 		}
 	}
