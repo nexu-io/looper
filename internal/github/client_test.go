@@ -39,6 +39,7 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 		body := map[string]string{
 			"/repos/o/r/pulls/7":                `{"number":7,"title":"T","state":"open","head":{"sha":"abc"}}`,
 			"/repos/o/r/commits/abc/check-runs": `{"check_runs":[{"name":"ci","status":"completed","conclusion":"failure"}]}`,
+			"/repos/o/r/actions/runs":           `{"workflow_runs":[]}`,
 			"/repos/o/r/pulls/7/comments":       `[{"id":1,"body":"old","original_position":3},{"id":2,"body":"now","position":4,"original_position":3,"original_line":9},{"id":3,"body":"on the file"}]`,
 		}[r.URL.Path]
 		if strings.HasSuffix(r.URL.Path, "/files") {
@@ -76,7 +77,7 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 			t.Fatalf("comments on code that is gone do not count: %+v", p.Comments)
 		}
 	}
-	if full.Load() != 5 || unchanged.Load() != 5 {
+	if full.Load() != 6 || unchanged.Load() != 6 {
 		t.Fatalf("%d full answers, %d unchanged", full.Load(), unchanged.Load())
 	}
 }

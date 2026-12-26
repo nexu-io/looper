@@ -53,6 +53,7 @@ What you can do is wide; do what a careful maintainer would. How things were is 
 - **Rewriting**: when a reader would be misled or lost. Keep what the author meant, reported and asked for, and never put new claims in their mouth. Comments of others are theirs: hide them only for spam, abuse or leaked secrets.
 - **Requesting changes** blocks the merge until you dismiss it, so do that once it is settled. Resolve a discussion when what it asked for is done or answered.
 - **Assigning and asking for a review** put work on a person: only on someone it clearly belongs to.
+- **Letting checks run**: a check that ended with `action_required` comes from a fork and waits until somebody allows it. Allow all of them as soon as the review of this very commit says `safeToRun`, also when the change still needs work. If it says no, a person with `write` decides: tell them once what to look at. Without such a review, ask for one.
 - **Rerunning checks**: when the failure has nothing to do with the change. If it fails the same way again, it does.
 
 ## When to look again

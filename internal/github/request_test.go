@@ -134,6 +134,7 @@ func TestRequest(t *testing.T) {
 		{"PUT", "pulls/7/reviews/30/dismissals", `{"message":"done"}`, `PUT pulls/7/reviews/30/dismissals {"message":"done"}`},
 		{"PATCH", "pulls/7", `{"base":"next"}`, `PATCH pulls/7 {"base":"next"}`},
 		{"POST", "actions/runs/40/rerun-failed-jobs", "", `POST actions/runs/40/rerun-failed-jobs `},
+		{"POST", "actions/runs/40/approve", "", `POST actions/runs/40/approve `},
 		{"DELETE", "git/refs/heads/feat/x y", "", `DELETE git/refs/heads/feat/x%20y `},
 	} {
 		h, c := newRequestHub(t)
@@ -185,7 +186,7 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 		{"POST", "pulls/7/reviews", ""}, {"POST", "pulls/7/reviews", `{"event":"APPROVE"}`}, {"PUT", "pulls/7/update-branch", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
 		{"PATCH", "issues/comments/11", `{"body":"x"}`}, {"PATCH", "issues/comments/12", `{"body":"x"}`}, {"PATCH", "pulls/comments/20", `{"body":"x"}`}, {"DELETE", "issues/comments/11", ""}, {"DELETE", "issues/comments/12", ""}, {"DELETE", "pulls/comments/20", ""}, {"PUT", "pulls/comments/22/resolved", ""}, {"POST", "pulls/7/comments/22/replies", `{"body":"x"}`},
 		{"PUT", "pulls/7/reviews/31/dismissals", `{"message":"x"}`}, {"PUT", "pulls/7/reviews/32/dismissals", `{"message":"x"}`},
-		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/runs/42/rerun", ""}, {"POST", "actions/runs/43/rerun", ""}, {"POST", "issues/7/sub_issues", `{"sub_issue_id":8,"replace_parent":true}`}, {"POST", "actions/workflows/1/dispatches", ""},
+		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/runs/41/approve", ""}, {"POST", "actions/runs/43/approve", ""}, {"POST", "actions/runs/42/rerun", ""}, {"POST", "actions/runs/43/rerun", ""}, {"POST", "issues/7/sub_issues", `{"sub_issue_id":8,"replace_parent":true}`}, {"POST", "actions/workflows/1/dispatches", ""},
 		{"DELETE", "git/refs/heads/main", ""}, {"DELETE", "git/refs/heads/../../../other", ""}, {"POST", "git/refs", "{}"}, {"PUT", "contents/x", "{}"}, {"DELETE", "", ""},
 		{"POST", "../../o/other/issues/7/assignees", ""}, {"POST", "issues/7/../8/assignees", ""}, {"POST", "issues/7/assignees?x=1", ""}, {"POST", "issues/07/assignees", ""},
 	} {
@@ -278,7 +279,7 @@ func TestTheGuardKnowsTheRules(t *testing.T) {
 		_, err = c.writeGH.Do(t.Context(), req, nil)
 		return !errors.Is(err, ErrWriteBlocked)
 	}
-	for _, ok := range [][2]string{{"POST", "repos/O/r/issues/7/assignees"}, {"DELETE", "repos/o/r/git/refs/heads/a/b"}, {"POST", "repos/o/r/actions/runs/1/rerun"}, {"DELETE", "repos/o/r/issues/7/labels/a%2Fb"}} {
+	for _, ok := range [][2]string{{"POST", "repos/O/r/issues/7/assignees"}, {"DELETE", "repos/o/r/git/refs/heads/a/b"}, {"POST", "repos/o/r/actions/runs/1/rerun"}, {"POST", "repos/o/r/actions/runs/1/approve"}, {"DELETE", "repos/o/r/issues/7/labels/a%2Fb"}} {
 		if !allowed(ok[0], ok[1], `{}`) {
 			t.Errorf("%v is blocked", ok)
 		}
@@ -286,7 +287,7 @@ func TestTheGuardKnowsTheRules(t *testing.T) {
 	sent := len(h.writes)
 	for _, bad := range [][2]string{
 		{"PUT", "repos/o/r/pulls/7/merge"}, {"POST", "repos/o/other/issues/7/assignees"}, {"DELETE", "repos/o/r"}, {"PATCH", "repos/o/r"}, {"PUT", "repos/o/r/issues/7/pin"},
-		{"PATCH", "repos/o/r/git/refs/heads/a"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"}, {"POST", "repos/o/r/actions/runs/1/approve"}, {"DELETE", "repos/o/r/actions/runs/1"}, {"PUT", "repos/o/r/collaborators/x"},
+		{"PATCH", "repos/o/r/git/refs/heads/a"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"}, {"DELETE", "repos/o/r/actions/runs/1"}, {"PUT", "repos/o/r/collaborators/x"},
 		{"PATCH", "repos/o/other/issues/7"}, {"DELETE", "repos/o/r/issues/7"}, {"POST", "repos/o/r/issues/7"}, {"DELETE", "repos/o/r/issues/7/labels"}, {"PUT", "repos/o/r/labels/bug/merged"}, {"POST", "repos/o/r/check-runs"},
 		{"PATCH", "repos/o/r/labels"}, {"DELETE", "repos/o/r/labels"}, {"DELETE", "repos/o/r/labels/.."}, {"DELETE", "repos/o/other/labels/bug"}, {"POST", "repos/o/other/milestones"}, {"POST", "repos/o/other/issues"},
 		{"POST", "repos/o/r/issues/7/labels/../../../../other/r/issues/7/comments"}, {"POST", "repos/o%2Fr/x/issues/7/comments"},

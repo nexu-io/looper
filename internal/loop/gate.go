@@ -137,8 +137,16 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("it is no longer open"), nil
 	case step.Action == "review":
 		return l.askReview(m, now)
-	case needs != ghclient.Nothing && !now.MayMerge:
+	case needs >= ghclient.Branch && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
+	case needs == ghclient.Harmless:
+		_, o, err := l.reviewOf(m, now)
+		if err != nil {
+			return ledger.Fact{}, err
+		}
+		if o == nil || !o.SafeToRun {
+			return notDone("no independent review of this commit says it is safe to run"), nil
+		}
 	case needs == ghclient.Reviewed && now.Draft:
 		return notDone("it is a draft"), nil
 	case needs == ghclient.Branch: // taking a merge back must never wait for tomorrow

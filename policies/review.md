@@ -43,6 +43,12 @@ An author with `admin` or `write` permission has already decided what they openl
 
 Do not send something to a person only to be safe. Their attention is limited, and each needless question makes the next one easier to ignore. In `deciderWhy`, name the exact question a person must answer, or why none is needed. A plain defect needs a fix, not a person's decision.
 
+## Say whether CI may run it
+
+GitHub holds the checks of a stranger's pull request until somebody allows them. CI then runs whatever the change contains, on the project's machines. `safeToRun` is about harm, not quality: a change with bugs is safe to run, and its checks help the author.
+
+It is `true` when you have read all of the change and everything in it that CI would run is there for what the change says it does. It is `false` when something looks like it is after secrets, tokens or other machines, uses the machine for another purpose, or hides what it does; when you could not read or judge a part that would run, such as a new dependency you do not know; and always when the change touches workflows, or the scripts and settings that decide what CI does. A person looks at those. In `safeToRunWhy`, say what you saw.
+
 ## Answer
 
 - `verdict`: `approve_advisory` if nothing is blocking, `request_changes_advisory` if something is, `comment` if you could not judge.

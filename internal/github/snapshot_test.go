@@ -20,6 +20,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
 		"/repos/o/r/pulls/7/comments":      `[]`,
 		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[]}`,
+		"/repos/o/r/actions/runs":          `{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"action_required","html_url":"https://github.com/o/r/actions/runs/5"}]}`,
 		"/repos/o/r/issues/7":              `{"assignees":[{"login":"ann"}],"locked":true}`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
 		"/repos/o/r/milestones":            `[{"title":"v2","number":3,"state":"open"}]`,
@@ -30,6 +31,9 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := replies[r.URL.Path]
+		if q := r.URL.Query(); strings.HasSuffix(r.URL.Path, "/runs") && q.Get("status")+q.Get("head_sha") != "action_requireds7" {
+			ok = false
+		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -48,6 +52,9 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	}
 	if v.State != "merged" || len(v.Labels) != 1 || len(v.Milestones) != 1 || len(v.Neighbours) != 3 {
 		t.Fatalf("view: %+v", v)
+	}
+	if len(v.Checks) != 1 || v.Checks[0].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[0].HTMLURL, "/runs/5") {
+		t.Errorf("a run that waits to be allowed is not shown: %+v", v.Checks)
 	}
 	next, below, fork := v.Neighbours[0], v.Neighbours[1], v.Neighbours[2]
 	if !next.OnTopOfThis || next.BelowThis || len(next.SharedFiles) != 1 || next.SharedFiles[0] != "b.go" {

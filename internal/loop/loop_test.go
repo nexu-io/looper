@@ -107,6 +107,8 @@ func (f *fake) Needs(_ ledger.Matter, s Step) (ghclient.Needs, error) {
 		return ghclient.Reviewed, nil
 	case "cancel":
 		return ghclient.Branch, nil
+	case "run":
+		return ghclient.Harmless, nil
 	case "impossible":
 		return ghclient.Nothing, errors.New("no rule allows it")
 	}
