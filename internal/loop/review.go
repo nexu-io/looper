@@ -271,7 +271,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if req.Instructions, err = l.instructions(m, asked.ID); err != nil {
 		return err
 	}
-	if used, err := l.spent(); err != nil || used+2 > l.CallsPerHour {
+	if used, err := l.spent(); err != nil || used+callCost(kindReviewRun) > l.CallsPerHour {
 		return errors.Join(err, errNoCalls) // cheaper to find out before preparing
 	}
 	if !l.slots.take(ctx) {

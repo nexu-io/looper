@@ -80,12 +80,15 @@ var reviewSchema = json.RawMessage(`{
 // reviewTimeout is far above a normal review (minutes, if it runs something) and only catches a dead session.
 const reviewTimeout = 45 * time.Minute
 
+// maxRuns bounds the scripts of one review. In 46 trials all but two needed at most three.
+const maxRuns = 3
+
 // Review reviews a pull request in a session of its own and returns the tokens used.
 func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, model string) (*Opinion, int64, error) {
 	var policies []string
-	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
 		raw, err := os.ReadFile(filepath.Join(policiesDir, name))
-		if err != nil {
+		if err != nil && (name != "run.md" || req.Run != nil) {
 			return nil, 0, err
 		}
 		policies = append(policies, strings.TrimSpace(string(raw)))
@@ -99,6 +102,13 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	defer s.close()
 	first := &Opinion{}
 	tokens, err := s.ask(ctx, reviewPrompt(req), reviewSchema, first)
+	// The code is a stranger's, so it is read first and runs only if that found it safe.
+	if err == nil && req.Run != nil && first.SafeToRun {
+		s.runs = maxRuns
+		first = &Opinion{}
+		tokens, err = s.ask(ctx, policies[3], reviewSchema, first)
+		s.runs = 0
+	}
 	if err != nil || len(first.Findings) == 0 {
 		return first, tokens, err
 	}

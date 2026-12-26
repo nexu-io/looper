@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -331,11 +332,12 @@ type session struct {
 	*Client
 	id, dir, model string
 	run            func(ctx context.Context, script string) (string, error)
+	runs           int32 // allowed in the next answer; none until the code was found safe to run
 }
 
-// runTool is all a session can do besides reading.
+// runTool is all a session can do besides reading, once it has runs.
 var runTool = json.RawMessage(`[{"type": "function", "name": "run",
-  "description": "Runs a bash script on a fresh Ubuntu machine and returns what it printed. It starts in a clone of the repository at the commit under review; ../base is the same repository before the change. Nothing is installed or built. The machine has internet, sudo, Node, Python, Go, Docker and Chrome, but no keys or accounts. It is thrown away afterwards and stops after 10 minutes, so put installing, your own test files and all you want to see into one script. The script and its output are public.",
+  "description": "Refuses until you are told that you may run code. Runs a bash script on a fresh Ubuntu machine and returns what it printed. It starts in a clone of the repository at the commit under review; ../base is the same repository before the change. Nothing is installed or built. The machine has internet, sudo, Node, Python, Go, Docker and Chrome, but no keys or accounts. It is thrown away afterwards and stops after 10 minutes, so put installing, your own test files and all you want to see into one script. The script and its output are public.",
   "inputSchema": {"type": "object", "additionalProperties": false, "required": ["script"], "properties": {"script": {"type": "string"}}}}]`)
 
 // open starts a session that can read dir and, if run is given, have scripts run elsewhere. An empty model is the operator's default.
@@ -352,7 +354,7 @@ func (c *Client) open(ctx context.Context, instructions, dir, model string, run 
 	if err == nil && got.Thread.ID == "" {
 		err = errors.New("codex started no thread")
 	}
-	return &session{c, got.Thread.ID, dir, model, run}, err
+	return &session{Client: c, id: got.Thread.ID, dir: dir, model: model, run: run}, err
 }
 
 func orNull(s string) any {
@@ -372,8 +374,15 @@ func (s *session) close() {
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
 	t := &turn{done: make(chan struct{})}
-	if s.run != nil {
-		t.run = func(script string) (string, error) { return s.run(ctx, script) }
+	if s.run != nil && s.runs > 0 {
+		left := atomic.Int32{}
+		left.Store(s.runs)
+		t.run = func(script string) (string, error) {
+			if left.Add(-1) < 0 {
+				return "", errors.New("no runs left, answer with what you have")
+			}
+			return s.run(ctx, script)
+		}
 	}
 	s.mu.Lock()
 	s.turns[s.id] = t

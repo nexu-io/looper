@@ -77,7 +77,7 @@ func runServe(args []string) (err error) {
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts twice")
+	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts three times")
 
 	atOnce := fs.Int("at-once", 40, "Judgments and reviews that may run at the same time; the model service refuses too many")
 
@@ -94,8 +94,8 @@ func runServe(args []string) (err error) {
 	if *atOnce < 1 {
 		return errors.New("--at-once must be at least 1")
 	}
-	if *callsPerHour < 2 {
-		return errors.New("--calls-per-hour must be at least 2, the cost of one review")
+	if *callsPerHour < 3 {
+		return errors.New("--calls-per-hour must be at least 3, the cost of one review")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -213,7 +213,7 @@ func runServe(args []string) (err error) {
 
 func computePolicyHash(policiesDir string) string {
 	h := sha256.New()
-	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
 		data, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err == nil {
 			_, _ = h.Write([]byte(name + "\n"))

@@ -280,9 +280,42 @@ func TestRunningAScript(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		s.runs = 1
 		var got struct{ Summary json.RawMessage }
 		if _, err := s.ask(t.Context(), "", nil, &got); err != nil || !strings.Contains(string(got.Summary), want) {
 			t.Errorf("%s: %s %v", want, got.Summary, err)
+		}
+	}
+}
+
+// A stranger's code runs only after a review that could not run anything found it safe.
+func TestReadsBeforeItRuns(t *testing.T) {
+	for _, safe := range []bool{true, false} {
+		var answers []string
+		_, c := newCodex(t, func(x *codex, thread, _ string) {
+			for range maxRuns + 1 {
+				answers = append(answers, string(x.wants(fmt.Sprint("call", len(answers)), "item/tool/call", thread).Result))
+			}
+			x.says(thread, fmt.Sprintf(`{"verdict":"approve_advisory","safeToRun":%v,"findings":[]}`, safe))
+			x.ends(thread, "completed", "")
+		})
+		ran := atomic.Int32{}
+		_, _, err := c.Review(t.Context(), ReviewRequest{Repo: "o/r", WorktreePath: "/w", Run: func(context.Context, string) (string, error) {
+			ran.Add(1)
+			return "", nil
+		}}, "../../policies", "")
+		_ = c.Close()
+		want, turns := int32(0), 1
+		if safe {
+			want, turns = maxRuns, 2
+		}
+		if err != nil || ran.Load() != want || len(answers) != turns*(maxRuns+1) {
+			t.Errorf("safe %v: ran %d times in %d calls, %v", safe, ran.Load(), len(answers), err)
+		}
+		for _, a := range answers[:maxRuns+1] {
+			if a != refusals["item/tool/call"] {
+				t.Errorf("safe %v: before the first answer: %s", safe, a)
+			}
 		}
 	}
 }
