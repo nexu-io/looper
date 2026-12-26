@@ -16,11 +16,15 @@ import (
 	"restate-looper/internal/restateobj"
 )
 
-// headPR is a pull request whose current commit is whatever the function says.
+// headPR is an open pull request whose current commit is whatever the function says; "ended" closes it.
 type headPR func() string
 
 func (h headPR) FetchPRMetadata(_ context.Context, _, _ string, n int) (*ghclient.PRMetadata, error) {
-	return &ghclient.PRMetadata{Number: n, HeadRefOID: h()}, nil
+	state, head := "open", h()
+	if head == "ended" {
+		state = "closed"
+	}
+	return &ghclient.PRMetadata{Number: n, State: state, HeadRefOID: head}, nil
 }
 
 func (headPR) FetchPRDiff(context.Context, string, string, int) (string, error) { return "", nil }
@@ -121,14 +125,28 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 	if last := seen[len(seen)-1]; last.HeadSHA != "new" || last.PreviousSHA != "abc" || !strings.Contains(last.Previous, "fine") || last.Instructions != "look at the lock" {
 		t.Fatalf("the reviewer was given %+v", last)
 	}
-	view, real, broken = "bad", "bad", true
+	view, real = "abc", "abc"
 	mu.Unlock()
+
+	// Back again after the newer commit got its own review: still paid for once.
+	turn, before := c.state().Turn, calls()
+	c.send(restateobj.Signal{DeliveryID: "back2", Event: "issue_comment"})
+	if got := outcomes(c.waitTurn(turn + 1)); !strings.HasPrefix(got[0], "skipped") || calls() != before {
+		t.Fatalf("outcomes %q, %d calls", got, calls()-before)
+	}
+
+	// It ended between the decision and the review.
+	set(func() { view, real = "late", "ended" })
+	if ask("stale"); calls() != before {
+		t.Fatal("paid for a review of an ended pull request")
+	}
+	set(func() { view, real, broken = "bad", "bad", true })
 
 	// Three failures on one commit are the limit, however often it asks.
 	ask("failed")
 	ask("failed")
 	ask("failed")
-	before := calls()
+	before = calls()
 	if ask("attempts_exhausted"); calls() != before {
 		t.Fatal("a fourth attempt was paid for")
 	}

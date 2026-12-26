@@ -417,7 +417,7 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 			})
 			step.Outcome = "started"
 		default:
-			step.Outcome, err = m.actInPublic(ctx, st.Day, repoKey, owner, repo, fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action), *step)
+			step.Outcome, err = m.actInPublic(ctx, repoKey, owner, repo, fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action), *step)
 			if err != nil {
 				return err
 			}
@@ -557,7 +557,7 @@ func endSignal(pr *ghclient.PRView, st *MatterState, now time.Time) *Signal {
 func (m *Matter) judge(step Step, v View, review ReviewState) string {
 	possible := slices.Contains(v.Acts, step.Action)
 	if m.pull {
-		if step.Action == "review" && slices.Contains([]string{review.Asked, review.Done}, m.Reviewer.id(v.PullRequest.HeadSHA)) {
+		if step.Action == "review" && review.covers(m.Reviewer.id(v.PullRequest.HeadSHA)) {
 			return "skipped: this commit was already sent for review"
 		}
 	} else {
@@ -580,7 +580,12 @@ func (m *Matter) judge(step Step, v View, review ReviewState) string {
 }
 
 // actInPublic carries out a step everyone on GitHub can see.
-func (m *Matter) actInPublic(ctx restate.ObjectContext, day, repoKey, owner, repo, key string, step Step) (string, restate.TerminalError) {
+func (m *Matter) actInPublic(ctx restate.ObjectContext, repoKey, owner, repo, key string, step Step) (string, restate.TerminalError) {
+	// Asked now, because a decision can start before midnight and act after it.
+	day, err := restate.Run(ctx, func(restate.RunContext) (string, error) { return time.Now().UTC().Format(time.DateOnly), nil }, restate.WithName("today"))
+	if err != nil {
+		return "", err
+	}
 	// One bucket per repository and day, however many matters there are. It never refills.
 	got, err := restate.Object[AcquireResp](ctx, "RateLimiter", "public:"+repoKey+":"+day, "Acquire").Request(AcquireReq{Tokens: 1, Capacity: publicCap})
 	if err != nil {

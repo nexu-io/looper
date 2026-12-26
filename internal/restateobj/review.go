@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,11 +47,14 @@ const maxAttempts = 3
 // ReviewState is the only record of what was reviewed.
 type ReviewState struct {
 	Asked    string            `json:"asked,omitempty"` // Reviewer.id of the last commit sent for review
-	Done     string            `json:"done,omitempty"`  // Reviewer.id of the last commit that got a review
+	Done     []string          `json:"done,omitempty"`  // Reviewer.id of every commit that got a review
 	Attempts map[string]int    `json:"attempts,omitempty"`
 	LastSHA  string            `json:"lastSha,omitempty"`
 	Last     *codexrpc.Opinion `json:"last,omitempty"`
 }
+
+// covers says whether this was reviewed already, or is about to be.
+func (r ReviewState) covers(id string) bool { return r.Asked == id || slices.Contains(r.Done, id) }
 
 // ReviewOrder asks for a review of exactly this commit.
 type ReviewOrder struct {
@@ -94,6 +98,9 @@ func (m *Matter) Review(ctx restate.ObjectContext, order ReviewOrder) error {
 	if err != nil {
 		return finish("failed", err.Error())
 	}
+	if obs.Metadata.State != "open" {
+		return finish("stale", "the pull request ended before the review started")
+	}
 	if head := obs.Metadata.HeadRefOID; head != order.HeadSHA {
 		return finish("stale", fmt.Sprintf("the head moved from %s to %s before the review started", order.HeadSHA, head))
 	}
@@ -125,7 +132,8 @@ func (m *Matter) Review(ctx restate.ObjectContext, order ReviewOrder) error {
 	}, restate.WithName("write-review"), restate.WithMaxRetryAttempts(3)); err != nil {
 		fmt.Fprintf(os.Stderr, "[review] file write failed: %v\n", err)
 	}
-	st.Review.Last, st.Review.LastSHA, st.Review.Done = &report.Opinion, order.HeadSHA, m.Reviewer.id(order.HeadSHA)
+	st.Review.Last, st.Review.LastSHA = &report.Opinion, order.HeadSHA
+	st.Review.Done = append(st.Review.Done, m.Reviewer.id(order.HeadSHA))
 	raw, _ := json.Marshal(st.Review.Last) // plain strings and numbers cannot fail
 	return finish("reviewed", fmt.Sprintf("commit %s: %s", order.HeadSHA, raw))
 }
