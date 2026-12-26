@@ -145,7 +145,7 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "github", "fix"), "to": text, "why": text, "text": text, "afterReview": map[string]any{"type": "boolean"},
+			"action": enum("note", "review", "github"), "to": text, "why": text, "text": text,
 			"request": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
 				"method": enum("POST", "PUT", "PATCH", "DELETE"), "path": text, "fields": text,
 			})}},

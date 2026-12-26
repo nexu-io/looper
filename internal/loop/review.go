@@ -115,16 +115,6 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 		if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
 			return "the independent review does not approve this commit", nil
 		}
-		// GitHub updates a branch some time after it is asked to, and until then shows the old commit.
-		acting, err := l.facts(m, kindActing)
-		if err != nil {
-			return "", err
-		}
-		for _, a := range acting {
-			if a.At.After(f.At) && time.Since(a.At) < time.Hour && strings.Contains(a.Text, "/update-branch") {
-				return "the branch was told to update after this review and may still change; look again in an hour", nil
-			}
-		}
 		if o.Decider != "looper" {
 			if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
 				return "the independent review leaves this to a person, and none with write access has approved this commit on GitHub or, as its author, answered in a comment since", err

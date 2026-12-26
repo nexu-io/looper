@@ -16,7 +16,7 @@ import (
 // which pull request they are about is checked by mergeable.
 const (
 	queryMerge = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
-id url state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabledAt} mergeQueueEntry{id}}}}`
+id state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabledAt} mergeQueueEntry{id}}}}`
 	queryAgreed = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 author{login} comments(last:100){nodes{author{login} createdAt}} latestOpinionatedReviews(first:100,writersOnly:true){nodes{state author{__typename} commit{oid}}}}}}`
 	mutEnqueue   = `mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){clientMutationId}}`
@@ -65,9 +65,9 @@ func (c *Client) graphQL(ctx context.Context, slug, query string, vars map[strin
 }
 
 type mergePR struct {
-	ID, URL, State, BaseRefName, HeadRefOid string
-	IsMergeQueueEnabled                     bool
-	AutoMergeRequest, MergeQueueEntry       *struct{}
+	ID, State, BaseRefName, HeadRefOid string
+	IsMergeQueueEnabled                bool
+	AutoMergeRequest, MergeQueueEntry  *struct{}
 }
 
 // pending reads what GitHub knows about merging this pull request, right now.
@@ -154,55 +154,30 @@ func (p *call) isOpen(ctx context.Context) (*mergePR, error) {
 	return pr, err
 }
 
-// approve approves one commit, once, and sets the check that a protected branch wants to see.
-func (p *call) approve(ctx context.Context) (string, error) {
-	if _, err := p.isOpen(ctx); err != nil {
-		return "", err
-	}
-	for page := 1; ; page++ {
-		var given []struct {
-			State  string
-			Commit string `json:"commit_id"`
-			User   struct{ Login string }
-		}
-		if err := p.read(ctx, p.expand(fmt.Sprintf("pulls/{n}/reviews?per_page=100&page=%d", page)), &given); err != nil {
-			return "", err
-		}
-		for _, r := range given {
-			if r.User.Login == p.Login() && r.State == "APPROVED" && r.Commit == p.head {
-				return "", p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true)
-			}
-		}
-		if len(given) < 100 {
-			break
-		}
-	}
-	made, err := p.send(ctx)
+// merge approves one commit, sets the check that a protected branch wants to see, and puts it into
+// the merge queue. If there is none, or it is not ready for it, GitHub is told to merge it once
+// everything the branch requires is there. It never merges directly, so a branch that requires
+// nothing gets nothing.
+func (p *call) merge(ctx context.Context) (string, error) {
+	const queued, later = "in the merge queue", "GitHub merges it once the branch's requirements are met"
+	pr, err := p.isOpen(ctx)
 	if err != nil {
 		return "", err
 	}
-	return made, p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true)
-}
-
-// merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
-// is told to merge it once everything the branch requires is there. It never merges directly, so
-// a branch that requires nothing gets nothing.
-func (p *call) merge(ctx context.Context) (string, error) {
-	const queued, later = "in the merge queue", "GitHub merges it once the branch's requirements are met"
-	pr, err := p.mergeable(ctx)
-	switch {
-	case err != nil:
+	if _, err := p.write(ctx, http.MethodPost, p.expand("pulls/{n}/reviews"), map[string]any{"event": "APPROVE", "commit_id": p.head}); err != nil {
 		return "", err
-	case pr.State == "MERGED":
-		return "merged", nil
-	case pr.MergeQueueEntry != nil:
-		return queued, nil
-	case pr.AutoMergeRequest != nil:
-		return later, nil
+	}
+	if err := p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true); err != nil {
+		return "", err
 	}
 	slug, vars := p.owner+"/"+p.repo, map[string]any{"id": pr.ID, "head": p.head}
 	var notReady error
-	if pr.IsMergeQueueEnabled {
+	switch {
+	case pr.MergeQueueEntry != nil:
+		return queued, nil
+	case pr.AutoMergeRequest != nil: // a person may have asked for it and wait for the approval
+		return later, nil
+	case pr.IsMergeQueueEnabled:
 		if notReady = p.graphQL(ctx, slug, mutEnqueue, vars, nil); notReady == nil {
 			return queued, nil
 		} else if !errors.Is(notReady, ErrRefused) {
@@ -242,7 +217,7 @@ func (p *call) cancelMerge(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
-	return "it will not be merged until it is approved again", errors.Join(errs...)
+	return "it will not be merged until that is asked for again", errors.Join(errs...)
 }
 
 // Final reports whether asking again cannot help. Rate limits have their own error types.

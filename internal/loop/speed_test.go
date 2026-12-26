@@ -19,15 +19,14 @@ func clean() *codexrpc.Opinion {
 	return &codexrpc.Opinion{Verdict: "approve_advisory", Enough: true, Decider: "looper"}
 }
 
-func after(path string) Step { s := ask(path); s.AfterReview = true; return s }
-
-// approveAndMerge decides once, before the review has ended.
-func approveAndMerge(_ ledger.Matter, n int, _ string) (Judgment, error) {
+// mergeOnceReviewed merges when it sees that the review has ended.
+func (f *fake) mergeOnceReviewed(ledger.Matter, int, string) (Judgment, error) {
+	reviewed := f.count(pr, kindReview) > 0
 	time.Sleep(10 * time.Second)
-	if n > 1 {
+	if !reviewed || len(f.did()) > 0 {
 		return Judgment{}, nil
 	}
-	return Judgment{Steps: []Step{after("approve"), after("merge")}}, nil
+	return Judgment{Steps: []Step{say("merging"), ask("merge")}}, nil
 }
 
 func (f *fake) did() []string { f.mu.Lock(); defer f.mu.Unlock(); return slices.Clone(f.acted) }
@@ -47,77 +46,24 @@ func (f *fake) push(l *Loop, head string) {
 	}
 }
 
-// Nothing but the review itself stands between new code and its merge.
+// The model looks at new code while it is reviewed, and again as soon as the review ends.
 func TestJudgingAndReviewingHappenTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
-		f.reading, f.review, f.judge = 30*time.Second, func() (*codexrpc.Opinion, error) { return clean(), nil }, approveAndMerge
+		f.reading, f.review, f.judge = 30*time.Second, func() (*codexrpc.Opinion, error) { return clean(), nil }, f.mergeOnceReviewed
 		l, stop := f.run()
 		defer stop()
 		f.add(l, pr, "opened", kindOpened, "a change")
 		pass(32 * time.Second)
-		if len(f.did()) != 0 {
-			t.Fatal("did not wait for the review", f.did())
+		if len(f.did()) != 0 || len(f.prompts(pr)) != 1 {
+			t.Fatal(f.did(), f.kinds(pr))
 		}
-		pass(2 * time.Second)
-		if got := f.did(); !slices.Equal(got, []string{"approve@A", "merge@A"}) || f.reviews() != 1 {
+		pass(12 * time.Second)
+		if got := f.did(); !slices.Equal(got, []string{"comments@A", "merge@A"}) || f.reviews() != 1 {
 			t.Fatal(got, f.reviews(), f.kinds(pr))
 		}
 	})
-}
-
-func TestADecisionMadeEarlyNeedsACleanReview(t *testing.T) {
-	for name, c := range map[string]struct {
-		change func(*codexrpc.Opinion)
-		during func(*fake, *Loop)
-	}{
-		"finding":     {change: func(o *codexrpc.Opinion) { o.Findings = []codexrpc.ReviewFinding{{Title: "x"}} }},
-		"human":       {change: func(o *codexrpc.Opinion) { o.Decider = "human" }},
-		"not enough":  {change: func(o *codexrpc.Opinion) { o.Enough = false }},
-		"not approve": {change: func(o *codexrpc.Opinion) { o.Verdict = "comment" }},
-		"a failed check nobody waits for": {during: func(f *fake, l *Loop) {
-			if _, err := f.l.Add(pr, ledger.Fact{ID: "ci", Kind: "ci-failed", At: time.Now(), Commit: "A"}); err != nil {
-				f.t.Fatal(err)
-			}
-		}},
-		"a comment not reported yet": {during: func(f *fake, _ *Loop) { f.says("wait") }},
-		"a comment":                  {during: func(f *fake, l *Loop) { f.add(l, pr, "c", "comment", "wait, do not merge") }},
-		"a comment at the last moment": {during: func(f *fake, l *Loop) {
-			time.Sleep(14*time.Second + 999*time.Millisecond)
-			f.add(l, pr, "c", "comment", "wait, do not merge")
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newFake(t)
-				quietRepo(f)
-				f.reading, f.judge = 30*time.Second, approveAndMerge
-				f.review = func() (*codexrpc.Opinion, error) {
-					o := clean()
-					if c.change != nil {
-						c.change(o)
-					}
-					return o, nil
-				}
-				l, stop := f.run()
-				defer stop()
-				f.add(l, pr, "opened", kindOpened, "a change")
-				pass(18 * time.Second)
-				if c.during != nil {
-					c.during(f, l)
-				}
-				pass(10 * time.Minute)
-				p := f.prompts(pr)
-				if len(f.did()) != 0 || len(p) < 2 || !strings.Contains(p[len(p)-1], "not-done by looper") {
-					t.Fatal(f.did(), len(p), f.kinds(pr))
-				}
-				if n := f.count(pr, kindNotDone); n != 2 {
-					t.Fatal("steps without an outcome", n, f.kinds(pr))
-				}
-			})
-		})
-	}
 }
 
 func TestOnlyTheNewestCodeIsReviewed(t *testing.T) {
@@ -153,15 +99,15 @@ func TestOnlyTheNewestCodeIsReviewed(t *testing.T) {
 	})
 }
 
-// Between approving and merging Looper can be interrupted, by a restart or by GitHub, and somebody can object.
-func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
+// Between a step and the merge Looper can be interrupted, by a restart or by GitHub, and somebody can object.
+func TestAnObjectionRightBeforeMerging(t *testing.T) {
 	for name, away := range map[string]time.Duration{"restart": 5 * time.Minute, "quick restart": time.Second, "GitHub is down": 0} {
 		restart := away > 0
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				quietRepo(f)
-				f.review, f.judge = func() (*codexrpc.Opinion, error) { return clean(), nil }, approveAndMerge
+				f.review, f.judge = func() (*codexrpc.Opinion, error) { return clean(), nil }, f.mergeOnceReviewed
 				write := f.l.Write
 				var l *Loop
 				var stop func()
@@ -179,7 +125,7 @@ func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
 				}
 				l, stop = f.run()
 				f.add(l, pr, "opened", kindOpened, "a change")
-				pass(15 * time.Second)
+				pass(25 * time.Second)
 				f.l.Write = write
 				if restart {
 					l.Wait()
@@ -192,7 +138,7 @@ func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
 				}
 				pass(30 * time.Minute)
 				stop()
-				if got := f.did(); !slices.Equal(got, []string{"approve@A"}) {
+				if got := f.did(); !slices.Equal(got, []string{"comments@A"}) {
 					t.Fatal(got, f.kinds(pr))
 				}
 			})
@@ -264,8 +210,8 @@ func TestADraftIsReviewedOnceItIsReady(t *testing.T) {
 	})
 }
 
-// Like TestPowerCutAnywhere, for steps that wait for a review.
-func TestPowerCutWhileWaitingForAReview(t *testing.T) {
+// Like TestPowerCutAnywhere, from new code to its merge.
+func TestPowerCutBeforeAMerge(t *testing.T) {
 	for at := 1; ; at++ {
 		finished := false
 		t.Run(fmt.Sprint(at), func(t *testing.T) {
@@ -275,12 +221,8 @@ func TestPowerCutWhileWaitingForAReview(t *testing.T) {
 				f.reading, f.review = 30*time.Second, func() (*codexrpc.Opinion, error) { return clean(), nil }
 				f.judge = func(ledger.Matter, int, string) (Judgment, error) {
 					var j Judgment
-					for _, path := range []string{"approve", "merge"} {
-						if !slices.Contains(f.did(), path+"@A") {
-							s := ask(path)
-							s.AfterReview = f.count(pr, kindReview) == 0
-							j.Steps = append(j.Steps, s)
-						}
+					if f.count(pr, kindReview) > 0 && !slices.Contains(f.did(), "merge@A") {
+						j.Steps = []Step{ask("merge")}
 					}
 					return j, nil
 				}
@@ -321,7 +263,7 @@ func TestPowerCutWhileWaitingForAReview(t *testing.T) {
 				_, stop := f.run()
 				pass(30 * time.Minute)
 				stop()
-				if got := f.did(); !slices.Equal(got, []string{"approve@A", "merge@A"}) {
+				if got := f.did(); !slices.Equal(got, []string{"merge@A"}) {
 					t.Errorf("%v %v", got, f.kinds(pr))
 				}
 				if f.count(pr, kindReview) != 1 || f.reviews() > 2 || f.count(pr, kindJudgment) > 5 {

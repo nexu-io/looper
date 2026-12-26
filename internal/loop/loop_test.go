@@ -103,7 +103,7 @@ func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error
 }
 func (f *fake) Needs(_ ledger.Matter, s Step) (ghclient.Needs, error) {
 	switch s.Request.Path {
-	case "merge", "approve":
+	case "merge":
 		return ghclient.Reviewed, nil
 	case "cancel":
 		return ghclient.Branch, nil
@@ -550,7 +550,7 @@ func TestTheGate(t *testing.T) {
 		{"what ended can still be tidied", pr, func(f *fake) { f.open = false }, reply, 1, "github: done"},
 		{"not allowed here", pr, func(f *fake) { f.actOff = true }, reply, 0, "proposal"},
 		{"review of ended", pr, func(f *fake) { f.open = false }, Step{Action: "review"}, 0, "no longer open"},
-		{"code change", pr, nil, Step{Action: "fix"}, 0, "proposal"},
+		{"unknown", pr, nil, Step{Action: "fly"}, 0, "proposal"},
 		{"the repository has no code", home, nil, Step{Action: "review"}, 0, "leave a note"},
 		{"note to an unknown number", pr, nil, Step{Action: "note", To: "99"}, 0, "nothing is known"},
 		{"note outside the repository", pr, nil, Step{Action: "note", To: "../x"}, 0, "neither"},

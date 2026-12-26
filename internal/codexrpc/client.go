@@ -95,6 +95,9 @@ type Client struct {
 // DefaultCodexBinary is $CODEX_BINARY, or codex from $PATH.
 func DefaultCodexBinary() string { return cmp.Or(os.Getenv("CODEX_BINARY"), "codex") }
 
+// Gone is closed when codex has ended. Nothing can be asked any more.
+func (c *Client) Gone() <-chan struct{} { return c.gone }
+
 // Start runs codex in its own process group.
 func Start(ctx context.Context, binary string) (*Client, error) {
 	var args []string
