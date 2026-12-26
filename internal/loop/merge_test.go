@@ -13,16 +13,7 @@ import (
 	"restate-looper/internal/ledger"
 )
 
-// updating is a branch update whose outcome was lost.
-func updating(at func() time.Time) func(*fake) {
-	return func(f *fake) {
-		if _, err := f.l.Add(pr, ledger.Fact{ID: "u.0.act.x", Kind: kindActing, At: at(), Quiet: true, Text: `{"request":{"method":"PUT","path":"pulls/7/update-branch"}}`}); err != nil {
-			f.t.Error(err)
-		}
-	}
-}
-
-// Approving and merging rest on an independent review of exactly this commit.
+// Merging rests on an independent review of exactly this commit.
 func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 	good := codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper", Findings: []codexrpc.ReviewFinding{{Severity: "low"}}}
 	blocked, person, unsure := good, good, good
@@ -38,20 +29,15 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 		want    string
 	}{
 		{"merge", good, nil, "merge", []string{"merge@A"}, "github: done"},
-		{"approve", good, nil, "approve", []string{"approve@A"}, "github: done"},
 		{"blocking finding", blocked, nil, "merge", nil, "does not approve"},
-		{"blocking finding, approve", blocked, nil, "approve", nil, "does not approve"},
 		{"no verdict", unsure, nil, "merge", nil, "does not approve"},
 		{"left to a person", person, nil, "merge", nil, "leaves this to a person"},
-		{"left to a person, approve", person, nil, "approve", nil, "leaves this to a person"},
 		{"they agree", person, func(f *fake) { f.agreed = "A" }, "merge", []string{"merge@A"}, "github: done"},
 		{"they agreed to other code", person, func(f *fake) { f.agreed = "B" }, "merge", nil, "leaves this to a person"},
 		{"agreeing does not lift a blocking finding", blocked, func(f *fake) { f.agreed = "A" }, "merge", nil, "does not approve"},
 		{"new commit", good, func(f *fake) { f.head = "B" }, "merge", nil, "no independent review"},
 		{"new review policy", good, func(f *fake) { f.policy = "2" }, "merge", nil, "no independent review"},
 		{"new target branch", good, func(f *fake) { f.base = "v3" }, "merge", nil, "no independent review"},
-		{"an update may still arrive", good, updating(time.Now), "merge", nil, "may still change"},
-		{"an update that never came", good, updating(func() time.Time { return time.Now().Add(-time.Hour) }), "merge", []string{"merge@A"}, "github: done"},
 		{"other branch", good, func(f *fake) { f.noMerge = true }, "merge", nil, "people merge"},
 		{"taking it back needs no review", blocked, nil, "cancel", []string{"cancel@A"}, "done"},
 	} {
@@ -98,7 +84,7 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 
 // Whoever asks to wait after the decision, but before it is carried out, is heard first.
 func TestNoMergeOverNews(t *testing.T) {
-	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "draft": nil, "after approving": {"approve@A"}, "after approving, not reported yet": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
+	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "draft": nil, "after an earlier step": {"comments@A"}, "after an earlier step, not reported yet": {"comments@A"}, "never": {"comments@A", "merge@A"}} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFake(t)
 			quietRepo(f)
@@ -109,9 +95,9 @@ func TestNoMergeOverNews(t *testing.T) {
 			wait := func() { f.add(l, pr, "wait", "comment", "please wait") }
 			w := &interrupted{fake: f}
 			switch name {
-			case "after approving":
+			case "after an earlier step":
 				w.after = wait
-			case "after approving, not reported yet":
+			case "after an earlier step, not reported yet":
 				w.after = func() { f.says("please wait") }
 			}
 			l.World = w
@@ -134,7 +120,10 @@ func TestNoMergeOverNews(t *testing.T) {
 						f.draft = true
 						f.mu.Unlock()
 					}
-					return Judgment{Steps: []Step{ask("approve"), ask("merge")}}, nil
+					if len(want) == 0 {
+						return Judgment{Steps: []Step{ask("merge")}}, nil
+					}
+					return Judgment{Steps: []Step{say("merging"), ask("merge")}}, nil
 				}
 				return Judgment{}, nil
 			}

@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	gh "github.com/google/go-github/v68/github"
 )
@@ -98,19 +96,12 @@ func (p *call) send(ctx context.Context) (string, error) {
 	if err := p.issueIDs(ctx); err != nil {
 		return "", err
 	}
-	switch p.path {
-	case "pulls/{n}/reviews":
+	if p.path == "pulls/{n}/reviews" {
 		p.body["commit_id"] = p.head
-	case "pulls/{n}/update-branch":
-		p.body = map[string]any{"expected_head_sha": p.head}
 	}
 	out, err := p.write(ctx, p.method, p.expand(p.path), p.body)
 	if err != nil {
 		return "", err
-	}
-	if p.path == "pulls/{n}/update-branch" {
-		now, err := p.updated(ctx, p.owner, p.repo, p.number, p.head)
-		return "it is now " + now, err
 	}
 	var made struct {
 		ID     int64  `json:"id"`
@@ -134,30 +125,10 @@ func (p *call) write(ctx context.Context, method, path string, fields map[string
 		return nil, err
 	}
 	var out bytes.Buffer
-	_, err = p.writeGH.Do(ctx, req, &out)
-	var accepted *gh.AcceptedError // GitHub finishes it later
-	if err != nil && !errors.As(err, &accepted) {
+	if _, err := p.writeGH.Do(ctx, req, &out); err != nil {
 		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	return out.Bytes(), nil
-}
-
-// updated waits until the pull request has the commit GitHub is making. Until then the old one
-// still looks current, and its review could be used to merge the new one.
-func (c *Client) updated(ctx context.Context, owner, repo string, number int, old string) (string, error) {
-	ctx, stop := context.WithTimeout(ctx, time.Minute)
-	defer stop()
-	for {
-		pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
-		if err == nil && pr.GetHead().GetSHA() != old {
-			return pr.GetHead().GetSHA(), nil
-		}
-		select {
-		case <-ctx.Done():
-			return "", fmt.Errorf("#%d was told to update, but has no new commit yet: %w", number, errors.Join(ctx.Err(), err))
-		case <-time.After(time.Second):
-		}
-	}
 }
 
 // ofThis refuses comments on something else.
@@ -200,55 +171,39 @@ func (p *call) ownRun(ctx context.Context) error {
 	return nil
 }
 
-// leftOver refuses to remove a branch unless it only served this merged pull request.
+// leftOver refuses to remove a branch unless it only served this merged pull request: here, not
+// protected, not the default, used by no other pull request, and without commits this one does not show.
 func (p *call) leftOver(ctx context.Context) error {
-	pr, err := p.ownBranch(ctx)
+	pr, _, err := p.writeGH.PullRequests.Get(ctx, p.owner, p.repo, p.number)
 	if err != nil {
-		return err
+		return fmt.Errorf("get #%d: %w", p.number, err)
 	}
 	if !pr.GetMerged() || pr.GetHead().GetRef() != p.vars["branch"] {
 		return fmt.Errorf("%w: %s is not the branch of #%d, or that is not merged", ErrRefused, p.vars["branch"], p.number)
 	}
-	return nil
-}
-
-func (p *call) mayUpdate(ctx context.Context) error {
-	if _, err := p.ownBranch(ctx); err != nil {
-		return err
-	}
-	return p.notPending(ctx)
-}
-
-// ownBranch wants a branch that serves only this pull request: here, not protected, not the
-// default, used by no other pull request, and without commits this one does not show.
-func (p *call) ownBranch(ctx context.Context) (*gh.PullRequest, error) {
-	pr, _, err := p.writeGH.PullRequests.Get(ctx, p.owner, p.repo, p.number)
-	if err != nil {
-		return nil, fmt.Errorf("get #%d: %w", p.number, err)
-	}
 	here, branch := pr.GetBase().GetRepo(), pr.GetHead().GetRef()
 	if pr.GetHead().GetRepo().GetID() != here.GetID() || branch == here.GetDefaultBranch() {
-		return nil, fmt.Errorf("%w: %s is the default branch or in another repository", ErrRefused, branch)
+		return fmt.Errorf("%w: %s is the default branch or in another repository", ErrRefused, branch)
 	}
 	var b gh.Branch
 	if err := p.read(ctx, "branches/"+url.PathEscape(branch), &b); err != nil {
-		return nil, err
+		return err
 	}
 	if b.GetProtected() || b.GetCommit().GetSHA() != pr.GetHead().GetSHA() {
-		return nil, fmt.Errorf("%w: %s is protected or has commits that are not in #%d", ErrRefused, branch, p.number)
+		return fmt.Errorf("%w: %s is protected or has commits that are not in #%d", ErrRefused, branch, p.number)
 	}
 	for _, opts := range []*gh.PullRequestListOptions{{State: "open", Head: p.owner + ":" + branch}, {State: "open", Base: branch}} {
 		using, _, err := p.writeGH.PullRequests.List(ctx, p.owner, p.repo, opts)
 		if err != nil {
-			return nil, fmt.Errorf("find who uses %s: %w", branch, err)
+			return fmt.Errorf("find who uses %s: %w", branch, err)
 		}
 		for _, other := range using {
 			if other.GetNumber() != p.number {
-				return nil, fmt.Errorf("%w: #%d still uses %s", ErrRefused, other.GetNumber(), branch)
+				return fmt.Errorf("%w: #%d still uses %s", ErrRefused, other.GetNumber(), branch)
 			}
 		}
 	}
-	return pr, nil
+	return nil
 }
 
 // issueIDs replaces issue numbers with the ids GitHub wants in these few places.

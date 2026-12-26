@@ -2,7 +2,6 @@ package loop
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
@@ -43,7 +41,7 @@ type State struct {
 }
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
-// place where Looper changes anything outside. Steps that wait for a review stay open.
+// place where Looper changes anything outside.
 func (l *Loop) finish(m ledger.Matter) error {
 	for {
 		if l.ctx.Err() != nil {
@@ -54,7 +52,7 @@ func (l *Loop) finish(m ledger.Matter) error {
 			return err
 		}
 		open := st.unfinished()
-		if len(open) == 0 || st.waiting() {
+		if len(open) == 0 {
 			return nil
 		}
 		i := open[0]
@@ -62,47 +60,6 @@ func (l *Loop) finish(m ledger.Matter) error {
 			return err
 		}
 	}
-}
-
-const newsFirst = "something else happened since this was decided"
-
-// waiting says whether the next step is for after a review that is still running.
-func (st *state) waiting() bool {
-	open := st.unfinished()
-	return len(open) > 0 && st.last.Steps[open[0]].AfterReview && len(st.openReviews()) > 0
-}
-
-// overtaken says why a step must be decided again. It need not wake anybody: whatever is in the way
-// is news itself.
-func (st *state) overtaken(step Step) string {
-	if !step.AfterReview {
-		if slices.ContainsFunc(st.news, st.wakes) {
-			return newsFirst
-		}
-		return ""
-	}
-	var result *ledger.Fact
-	for i, f := range st.news {
-		switch {
-		case f.Kind == kindReview || f.Kind == kindReviewFailed:
-			result = &st.news[i]
-		case st.wakes(f) || f.Kind == "ci-failed" && f.Commit == st.last.Head:
-			return newsFirst
-		}
-	}
-	if result == nil {
-		if slices.ContainsFunc(st.entries, func(e ledger.Entry) bool { return e.Kind == kindReview && e.Name <= st.last.Through }) {
-			return "" // it knew the review; whether that is enough is checked like for any other step
-		}
-		return "no review was running"
-	}
-	var o codexrpc.Opinion
-	head, _, _ := strings.Cut(result.Commit, "@")
-	if result.Kind != kindReview || head != st.last.Head || json.Unmarshal([]byte(result.Text), &o) != nil ||
-		o.Verdict != "approve_advisory" || !o.Enough || o.Decider != "looper" || len(o.Findings) > 0 {
-		return "read what the review says first"
-	}
-	return ""
 }
 
 func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
@@ -117,13 +74,6 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 			st, err := l.load(m)
 			if err != nil {
 				return ledger.Fact{}, err
-			}
-			tried, _, err := l.before(m, st, id)
-			if err != nil {
-				return ledger.Fact{}, err
-			}
-			if why := st.overtaken(step); step.AfterReview && !tried && why != "" { // the gate handles what was tried
-				return notDone("%s", why), nil
 			}
 			return l.do(m, st, id, step)
 		}); err != nil {
@@ -204,8 +154,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if err != nil {
 			return ledger.Fact{}, err
 		}
-		if why := st.overtaken(step); why != "" {
-			return notDone("%s", why), nil
+		if slices.ContainsFunc(st.news, st.wakes) { // which wakes the model already
+			return notDone("something else happened since this was decided"), nil
 		}
 		if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
 			return notDone("%s", missing), err

@@ -79,12 +79,11 @@ func init() {
 		{on: "issue", method: "POST", path: "issues/{n}/dependencies/blocked_by", fields: "issue_id", before: "issues/{n}/dependencies/blocked_by"},
 		{on: "issue", method: "DELETE", path: "issues/{n}/dependencies/blocked_by/{issue}", before: "issues/{n}/dependencies/blocked_by"},
 
-		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is APPROVE, REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
+		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).own, about: "only your own"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/merge", before: aPull, needs: Reviewed, instead: (*call).merge, about: "puts this commit into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
+		{on: "pull", method: "PUT", path: "pulls/{n}/merge", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit and puts it into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/merge", before: aPull, needs: Branch, instead: (*call).cancelMerge, about: "takes that back as long as it is not merged"},
 		{on: "pull", method: "PATCH", path: "pulls/{n}", fields: "base", before: aPull, check: (*call).notPending, about: "not while a merge is pending; needs a new review afterwards"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/update-branch", before: aPull, check: (*call).mayUpdate, about: "not while a merge is pending; needs a new review afterwards"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/draft", before: aPull, mutation: `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){clientMutationId}}`},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/draft", before: aPull, mutation: `mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}`},
 		{on: "pull", method: "POST", path: "pulls/{n}/requested_reviewers", fields: "reviewers team_reviewers", before: aPull},
@@ -131,7 +130,7 @@ const queryThreads = `query($owner:String!,$repo:String!,$number:Int!,$after:Str
 reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{fullDatabaseId}}}}}}}`
 
 // Requests lists for the model what it may do about one issue, pull request (pull) or, for
-// number 0, the repository. merge says whether that includes approving and merging.
+// number 0, the repository. merge says whether that includes merging.
 func Requests(number int, pull, merge bool) (out []string) {
 	kind := "issue"
 	if number == 0 {
@@ -151,9 +150,6 @@ func Requests(number int, pull, merge bool) (out []string) {
 		}
 		if r.about != "" {
 			s += ": " + r.about
-		}
-		if !merge {
-			s = strings.ReplaceAll(s, "APPROVE, ", "")
 		}
 		out = append(out, s)
 	}
@@ -223,7 +219,7 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 		}
 		p.body["body"] = r.Text
 	}
-	for _, field := range []string{"sha", "commit_id", "expected_head_sha"} { // as GitHub documents them
+	for _, field := range []string{"sha", "commit_id"} { // as GitHub documents them
 		if v, given := p.body[field]; given {
 			p.pin = fmt.Sprint(v)
 			delete(p.body, field)
@@ -244,12 +240,8 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 		}
 	}
 	if p.path == "pulls/{n}/reviews" {
-		switch p.body["event"] {
-		case "APPROVE":
-			p.needs, p.instead = Reviewed, (*call).approve
-		case "REQUEST_CHANGES", "COMMENT":
-		default:
-			return nil, fmt.Errorf("%w: event must be APPROVE, REQUEST_CHANGES or COMMENT", ErrRefused)
+		if e := p.body["event"]; e != "REQUEST_CHANGES" && e != "COMMENT" {
+			return nil, fmt.Errorf("%w: event must be REQUEST_CHANGES or COMMENT", ErrRefused)
 		}
 	}
 	return p, nil

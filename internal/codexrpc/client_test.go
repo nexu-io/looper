@@ -36,6 +36,12 @@ func TestRealCodex(t *testing.T) {
 	if err := s.call(ctx, "thread/unsubscribe", map[string]any{"threadId": s.id}, nil); err != nil {
 		t.Error(err)
 	}
+	_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+	select {
+	case <-c.Gone():
+	case <-ctx.Done():
+		t.Error("nobody would notice that it ended")
+	}
 	if err := c.Close(); err != nil {
 		t.Error(err)
 	}

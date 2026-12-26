@@ -130,6 +130,7 @@ func runServe(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	_ = os.RemoveAll(filepath.Join(folder, "worktrees")) // what a crash left behind
 	codex, err := codexrpc.Start(ctx, *codexBin)
 	if err != nil {
 		return fmt.Errorf("start codex app-server: %w", err)
@@ -198,14 +199,20 @@ func runServe(args []string) (err error) {
 		}
 	}()
 	go puller.Run(ctx, *pollEvery)
-	<-ctx.Done()
+	select {
+	case <-codex.Gone():
+		err := errors.New("codex ended by itself")
+		ch.report(err)
+		return err // whoever keeps Looper running starts both again
+	case <-ctx.Done():
+	}
 	fmt.Println("\n[serve] shutting down cleanly...")
 	return nil
 }
 
 func computePolicyHash(policiesDir string) string {
 	h := sha256.New()
-	for _, name := range []string{"charter.md", "policy.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
 		data, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err == nil {
 			_, _ = h.Write([]byte(name + "\n"))

@@ -19,7 +19,6 @@ type mergeServer struct {
 	mu      sync.Mutex
 	pr      map[string]any
 	refuse  map[string]string // mutation -> error type
-	reviews []map[string]any
 	calls   []string
 	badAuth bool
 }
@@ -66,10 +65,8 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"data":{}}`)
 	case strings.HasSuffix(r.URL.Path, "/max/permission"):
 		_, _ = io.WriteString(w, `{"permission":"write"}`)
-	case r.Method == http.MethodGet && !strings.HasSuffix(r.URL.Path, "/reviews"):
-		_, _ = io.WriteString(w, `{}`)
 	case r.Method == http.MethodGet:
-		_ = json.NewEncoder(w).Encode(s.reviews)
+		_, _ = io.WriteString(w, `{}`)
 	case strings.HasSuffix(r.URL.Path, "/check-runs"):
 		var in struct {
 			Name       string
@@ -83,7 +80,6 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		s.calls = append(s.calls, r.Method+" "+r.URL.Path+" "+in["event"].(string)+" "+in["commit_id"].(string))
-		s.reviews = append(s.reviews, map[string]any{"state": "APPROVED", "commit_id": in["commit_id"], "html_url": "u", "user": map[string]any{"login": "bot[bot]"}})
 		_, _ = io.WriteString(w, `{"html_url":"u"}`)
 	}
 }
@@ -103,12 +99,9 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 			return c.Request(ctx, "o/r", 5, "H", "v2/x", &Request{Method: method, Path: path, Fields: fields, Text: "fine"})
 		}
 	}
-	merge, cancel, approve := ask("PUT", "pulls/5/merge", ""), ask("DELETE", "pulls/5/merge", ""), ask("POST", "pulls/5/reviews", `{"event":"APPROVE"}`)
-	approveTwice := func(c *Client) (string, error) {
-		if _, err := approve(c); err != nil {
-			return "", err
-		}
-		return approve(c)
+	merge, cancel := ask("PUT", "pulls/5/merge", ""), ask("DELETE", "pulls/5/merge", "")
+	approved := func(calls ...string) []string {
+		return append([]string{"POST /repos/o/r/pulls/5/reviews APPROVE H", "Looper: into v2/x H success"}, calls...)
 	}
 	pinned, old := ask("PUT", "pulls/5/merge", `{"sha":"H"}`), ask("PUT", "pulls/5/merge", `{"sha":"G"}`)
 	enqueue, auto := "enqueuePullRequest", "enablePullRequestAutoMerge"
@@ -121,21 +114,20 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		out    string
 		err    error
 	}{
-		{"queue", open(nil), nil, merge, []string{enqueue + " H"}, "in the merge queue", nil},
-		{"the model names the commit", open(nil), nil, pinned, []string{enqueue + " H"}, "in the merge queue", nil},
+		{"queue", open(nil), nil, merge, approved(enqueue + " H"), "in the merge queue", nil},
+		{"the model names the commit", open(nil), nil, pinned, approved(enqueue + " H"), "in the merge queue", nil},
 		{"the model means another commit", open(nil), nil, old, nil, "", ErrRefused},
-		{"not ready for the queue", open(nil), map[string]string{enqueue: "UNPROCESSABLE"}, merge, []string{enqueue + " H", auto + " H"}, "GitHub merges it", nil},
-		{"no queue", open(map[string]any{"isMergeQueueEnabled": false}), nil, merge, []string{auto + " H"}, "GitHub merges it", nil},
-		{"nothing required", open(map[string]any{"isMergeQueueEnabled": false}), map[string]string{auto: "UNPROCESSABLE"}, merge, []string{auto + " H"}, "", ErrRefused},
-		{"already queued", open(map[string]any{"mergeQueueEntry": map[string]any{"id": "q"}}), nil, merge, nil, "in the merge queue", nil},
-		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, nil, "GitHub merges it", nil},
-		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "merged", nil},
+		{"not ready for the queue", open(nil), map[string]string{enqueue: "UNPROCESSABLE"}, merge, approved(enqueue+" H", auto+" H"), "GitHub merges it", nil},
+		{"no queue", open(map[string]any{"isMergeQueueEnabled": false}), nil, merge, approved(auto + " H"), "GitHub merges it", nil},
+		{"nothing required", open(map[string]any{"isMergeQueueEnabled": false}), map[string]string{auto: "UNPROCESSABLE"}, merge, approved(auto + " H"), "", ErrRefused},
+		{"already queued", open(map[string]any{"mergeQueueEntry": map[string]any{"id": "q"}}), nil, merge, approved(), "in the merge queue", nil},
+		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, approved(), "GitHub merges it", nil},
+		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "", ErrRefused},
 		{"new commit", open(map[string]any{"headRefOid": "I"}), nil, merge, nil, "", ErrRefused},
-		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, []string{enqueue + " H"}, "", ErrWriteBlocked},
+		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, approved(enqueue + " H"), "", ErrWriteBlocked},
 		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
-		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
-		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H", "Looper: into v2/x H success", "Looper: into v2/x H success"}, "APPROVE", nil},
+		{"closed", open(map[string]any{"state": "CLOSED"}), nil, merge, nil, "", ErrRefused},
 		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "will not", nil},
 		{"auto-merge stays on", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), map[string]string{"disablePullRequestAutoMerge": "UNPROCESSABLE"}, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "", ErrRefused},
 		{"stays in the queue", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), map[string]string{"dequeuePullRequest": "UNPROCESSABLE"}, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "", ErrRefused},

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
@@ -34,7 +33,6 @@ type ClientConfig struct {
 
 // Client reads GitHub, and changes it only through Request, Queued and the rules.
 type Client struct {
-	permissions    sync.Map   // owner/repo/login -> cachedPermission
 	gh             *gh.Client // only reads, with a cache
 	writeGH        *gh.Client // no cache, and lets only what a rule allows through
 	slug           string

@@ -76,7 +76,7 @@ const reviewTimeout = 15 * time.Minute
 // Review reviews a pull request in a session of its own and returns the tokens used.
 func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, model string) (*Opinion, int64, error) {
 	var policies []string
-	for _, name := range []string{"charter.md", "policy.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
 		raw, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err != nil {
 			return nil, 0, err
@@ -85,7 +85,7 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
-	s, err := c.open(ctx, strings.Join(policies[:3], "\n\n---\n\n"), req.WorktreePath, model)
+	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -98,7 +98,7 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
 	// model looks again as the maintainer and decides what is worth holding the merge for.
 	settled := &Opinion{}
-	tokens, err = s.ask(ctx, policies[3], reviewSchema, settled)
+	tokens, err = s.ask(ctx, policies[2], reviewSchema, settled)
 	return settled, tokens, err
 }
 

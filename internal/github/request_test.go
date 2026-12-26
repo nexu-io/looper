@@ -1,17 +1,14 @@
 package github
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 // requestHub answers reads from a table and keeps every write.
@@ -19,7 +16,6 @@ type requestHub struct {
 	reads  map[string]string
 	writes []string
 	merge  string // what is pending
-	stale  int    // how often the old commit is still shown after an update; negative: always
 }
 
 func (h *requestHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,20 +48,11 @@ func (h *requestHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		if path == "pulls/7" && slices.ContainsFunc(h.writes, func(s string) bool { return strings.Contains(s, "/update-branch") }) {
-			if h.stale == 0 {
-				answer = strings.Replace(answer, `"sha":"abc"`, `"sha":"new"`, 1)
-			}
-			h.stale--
-		}
 		_, _ = io.WriteString(w, answer)
 		return
 	}
 	h.writes = append(h.writes, r.Method+" "+path+" "+strings.TrimSpace(string(raw)))
 	switch {
-	case strings.HasSuffix(path, "/update-branch"):
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = io.WriteString(w, `{"message":"Updating"}`)
 	case r.Method == http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(path, "/reactions"):
@@ -146,7 +133,6 @@ func TestRequest(t *testing.T) {
 		{"POST", "pulls/7/reviews", `{"event":"REQUEST_CHANGES","body":"no"}`, `POST pulls/7/reviews {"body":"no","commit_id":"abc","event":"REQUEST_CHANGES"}`},
 		{"PUT", "pulls/7/reviews/30/dismissals", `{"message":"done"}`, `PUT pulls/7/reviews/30/dismissals {"message":"done"}`},
 		{"PATCH", "pulls/7", `{"base":"next"}`, `PATCH pulls/7 {"base":"next"}`},
-		{"PUT", "pulls/7/update-branch", "", `PUT pulls/7/update-branch {"expected_head_sha":"abc"}`},
 		{"POST", "actions/runs/40/rerun-failed-jobs", "", `POST actions/runs/40/rerun-failed-jobs `},
 		{"DELETE", "git/refs/heads/feat/x y", "", `DELETE git/refs/heads/feat/x%20y `},
 	} {
@@ -196,7 +182,7 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 		{"POST", "issues/7/labels", `{"labels":[]}`}, {"POST", "issues/7/labels", `{"labels":null}`}, {"POST", "issues/7/labels", `{"labels":["made-up"]}`}, {"POST", "issues/7/labels", `{"labels":["bug","Looper:up"]}`}, {"POST", "issues/7/labels", `{"labels":[{"name":"looper:up"}]}`}, {"DELETE", "issues/7/labels/looper:up", ""},
 		{"POST", "issues", `{"title":"only the repository opens issues"}`}, {"DELETE", "labels/bug", ""}, {"DELETE", "milestones/3", ""}, {"DELETE", "issues/7", ""},
 		{"PATCH", "pulls/7", `{"base":"x","state":"closed"}`}, {"PATCH", "issues/7", `[1]`},
-		{"POST", "pulls/7/reviews", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
+		{"POST", "pulls/7/reviews", ""}, {"POST", "pulls/7/reviews", `{"event":"APPROVE"}`}, {"PUT", "pulls/7/update-branch", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
 		{"PATCH", "issues/comments/11", `{"body":"x"}`}, {"PATCH", "issues/comments/12", `{"body":"x"}`}, {"PATCH", "pulls/comments/20", `{"body":"x"}`}, {"DELETE", "issues/comments/11", ""}, {"DELETE", "issues/comments/12", ""}, {"DELETE", "pulls/comments/20", ""}, {"PUT", "pulls/comments/22/resolved", ""}, {"POST", "pulls/7/comments/22/replies", `{"body":"x"}`},
 		{"PUT", "pulls/7/reviews/31/dismissals", `{"message":"x"}`}, {"PUT", "pulls/7/reviews/32/dismissals", `{"message":"x"}`},
 		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/runs/42/rerun", ""}, {"POST", "actions/runs/43/rerun", ""}, {"POST", "issues/7/sub_issues", `{"sub_issue_id":8,"replace_parent":true}`}, {"POST", "actions/workflows/1/dispatches", ""},
@@ -221,14 +207,13 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 			t.Errorf("another repository %q: %v", slug, err)
 		}
 	}
-	// Seen, but not for Looper to decide: these need a branch it may merge into.
-	for _, r := range []*Request{{Method: "PUT", Path: "pulls/7/merge"}, {Method: "POST", Path: "pulls/7/reviews", Fields: `{"event":"APPROVE"}`}} {
-		if needs, err := c.RequestNeeds("o/r", 7, r); err != nil || needs != Reviewed {
-			t.Errorf("%s needs %v %v", r.Path, needs, err)
-		}
-		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrWriteBlocked) {
-			t.Errorf("%s: %v", r.Path, err)
-		}
+	// Seen, but not for Looper to decide: this needs a branch it may merge into.
+	r := &Request{Method: "PUT", Path: "pulls/7/merge"}
+	if needs, err := c.RequestNeeds("o/r", 7, r); err != nil || needs != Reviewed {
+		t.Errorf("a merge needs %v %v", needs, err)
+	}
+	if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrWriteBlocked) {
+		t.Error(err)
 	}
 	if len(h.writes) != 0 {
 		t.Errorf("sent %q", h.writes)
@@ -256,50 +241,15 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 func TestNoChangeUnderAPendingMerge(t *testing.T) {
 	t.Parallel()
 	for _, pending := range []string{`,"autoMergeRequest":{"enabledAt":"x"}`, `,"mergeQueueEntry":{"id":"x"}`} {
-		for _, r := range []*Request{{Method: "PUT", Path: "pulls/7/update-branch"}, {Method: "PATCH", Path: "pulls/7", Fields: `{"base":"next"}`}} {
-			h, c := newRequestHub(t)
-			h.merge = pending
-			if _, err := c.RequestBefore(t.Context(), "o/r", 7, r); !errors.Is(err, ErrRefused) {
-				t.Errorf("%s with %s: %v", r.Path, pending, err)
-			}
-			// It may also have been scheduled after the first look.
-			if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
-				t.Errorf("%s with %s: %v, sent %q", r.Path, pending, err, h.writes)
-			}
-		}
-	}
-}
-
-// GitHub accepts an update before it shows the new commit. The step ends only with that commit, so
-// a merge after it cannot use the review of the old one.
-func TestAnUpdateEndsWithTheNewCommit(t *testing.T) {
-	t.Parallel()
-	h, c := newRequestHub(t)
-	h.stale = 1
-	update := &Request{Method: "PUT", Path: "pulls/7/update-branch"}
-	if did, err := c.Request(t.Context(), "o/r", 7, "abc", "main", update); err != nil || !strings.HasSuffix(did, "it is now new") {
-		t.Errorf("%q %v", did, err)
-	}
-	h, c = newRequestHub(t)
-	h.stale = -1
-	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
-	defer stop()
-	if _, err := c.Request(ctx, "o/r", 7, "abc", "main", update); err == nil || errors.Is(err, ErrRefused) {
-		t.Errorf("no new commit, but the step ended: %v", err)
-	}
-}
-
-// An update puts commits on a branch. That must be this pull request's own.
-func TestNoUpdateOfASharedBranch(t *testing.T) {
-	t.Parallel()
-	for path, answer := range map[string]string{
-		"pulls": `[{"number":9}]`, "pulls?base=feat/x y": `[{"number":9}]`, "branches/feat%2Fx%20y": `{"protected":true,"commit":{"sha":"abc"}}`,
-		"pulls/7": `{"number":7,"head":{"ref":"main","sha":"abc","repo":{"id":1}},"base":{"ref":"next","repo":{"id":1,"default_branch":"main"}}}`,
-	} {
 		h, c := newRequestHub(t)
-		h.reads[path] = answer
-		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", &Request{Method: "PUT", Path: "pulls/7/update-branch"}); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
-			t.Errorf("%s: %v %q", path, err, h.writes)
+		h.merge = pending
+		r := &Request{Method: "PATCH", Path: "pulls/7", Fields: `{"base":"next"}`}
+		if _, err := c.RequestBefore(t.Context(), "o/r", 7, r); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: %v", pending, err)
+		}
+		// It may also have been scheduled after the first look.
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
+			t.Errorf("%s: %v, sent %q", pending, err, h.writes)
 		}
 	}
 }

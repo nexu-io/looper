@@ -27,9 +27,6 @@ type Step struct {
 	Why    string `json:"why"`
 	Text   string `json:"text"`
 
-	// AfterReview: only if the review running now approves, finds nothing, and nothing else happens before it ends.
-	AfterReview bool `json:"afterReview,omitempty"`
-
 	Request *ghclient.Request `json:"request,omitempty"` // for github
 }
 
@@ -290,7 +287,7 @@ func (st *state) wakes(f ledger.Fact) bool {
 
 // due is when the matter needs the model next; zero is never.
 func (l *Loop) due(m ledger.Matter, st *state) time.Time {
-	if open := st.unfinished(); len(open) > 0 && !st.waiting() {
+	if open := st.unfinished(); len(open) > 0 {
 		return l.goOn(m, st, open[0])
 	}
 	var at time.Time
@@ -380,19 +377,13 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if at := l.due(m, st); at.IsZero() || at.After(time.Now()) {
 		return again, nil
 	}
-	if len(st.unfinished()) > 0 && !st.waiting() {
+	if len(st.unfinished()) > 0 {
 		return again, l.finish(m)
 	}
 	if !l.slots.take(l.ctx) {
 		return again, l.ctx.Err()
 	}
 	defer l.slots.free()
-	// What waited for the review was decided without knowing the news, so it is decided again.
-	for _, i := range st.unfinished() {
-		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": not done, " + newsFirst}); err != nil {
-			return again, err
-		}
-	}
 	if err := l.reviewNewCode(m, st); err != nil {
 		return again, err
 	}

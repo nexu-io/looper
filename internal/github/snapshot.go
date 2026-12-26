@@ -433,22 +433,9 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	}, nil
 }
 
-const permissionTTL = time.Hour
-
-type cachedPermission struct {
-	value string
-	at    time.Time
-}
-
 // Permission returns login's permission on the repo: admin, write, read or none.
 // The webhook's author_association is not used because it hides private org members.
 func (c *Client) Permission(ctx context.Context, owner, repo, login string) (string, error) {
-	key := owner + "/" + repo + "/" + login
-	if v, ok := c.permissions.Load(key); ok {
-		if p := v.(cachedPermission); time.Since(p.at) < permissionTTL {
-			return p.value, nil
-		}
-	}
 	lvl, resp, err := c.gh.Repositories.GetPermissionLevel(ctx, owner, repo, login)
 	if resp != nil && resp.StatusCode == http.StatusNotFound {
 		return "none", nil // Apps and deleted accounts
@@ -456,6 +443,5 @@ func (c *Client) Permission(ctx context.Context, owner, repo, login string) (str
 	if err != nil {
 		return "", fmt.Errorf("get permission of %s: %w", login, err)
 	}
-	c.permissions.Store(key, cachedPermission{lvl.GetPermission(), time.Now()})
 	return lvl.GetPermission(), nil
 }
