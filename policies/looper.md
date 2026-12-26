@@ -52,7 +52,7 @@ When the matter has ended, take one last look: does its ending change anything f
   - `POST` or `DELETE issues/<n>/assignees`; `PATCH issues/<n>` with `type`; `PUT` or `DELETE issues/<n>/lock`; `PUT` or `DELETE issues/<n>/pin`
   - `POST issues/<n>/sub_issues` or `DELETE issues/<n>/sub_issue` with `sub_issue_id`; `POST issues/<n>/dependencies/blocked_by` with `issue_id`, or `DELETE issues/<n>/dependencies/blocked_by/<other>`. Give the other issue's number where GitHub's documentation wants its id.
   - `PATCH` (`body`) or `DELETE issues/comments/<id>`; `PUT` (`classifier`) or `DELETE issues/comments/<id>/hidden`. For comments on code, `pulls/comments/<id>`.
-  - `POST issues/<n>/reactions`, `issues/comments/<id>/reactions` or `pulls/comments/<id>/reactions` with `content`; `DELETE` with `/<id>` at the end
+  - `POST issues/<n>/reactions`, `issues/comments/<id>/reactions` or `pulls/comments/<id>/reactions` with `content`; `DELETE issues/<n>/reactions/<id>`
 
   Pull requests:
   - `POST pulls/<n>/reviews` with `event` `REQUEST_CHANGES` or `COMMENT`, `body`, and `comments` (`path`, `line`, `side`, `body`); `PUT pulls/<n>/reviews/<id>/dismissals` with `message`

@@ -71,7 +71,7 @@ func newRequestHub(t *testing.T) (*requestHub, *Client) {
 		"pulls/comments/20":  `{"id":20,"pull_request_url":"https://x/repos/o/r/pulls/7"}`,
 		"pulls/comments/21":  `{"id":21,"in_reply_to_id":20,"pull_request_url":"https://x/repos/o/r/pulls/7"}`,
 		"pulls/comments/22":  `{"id":22,"pull_request_url":"https://x/repos/o/r/pulls/8"}`,
-		"actions/runs/40":    `{"id":40,"head_sha":"abc"}`, "actions/runs/41": `{"id":41,"head_sha":"other"}`,
+		"actions/runs/40":    `{"id":40,"head_sha":"abc","event":"pull_request"}`, "actions/runs/41": `{"id":41,"head_sha":"other","event":"pull_request"}`, "actions/runs/42": `{"id":42,"head_sha":"abc","event":"push"}`,
 		"git/ref/heads/feat/x%20y": `{"object":{"sha":"abc"}}`, "git/ref/heads/main": `{"object":{"sha":"abc"}}`,
 		"branches/feat%2Fx%20y": `{"protected":false,"commit":{"sha":"abc"}}`, "pulls": `[]`, "pulls?base=feat/x y": `[]`,
 	}}
@@ -141,7 +141,7 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 		{"PATCH", "issues/8", `{"type":"Bug"}`}, {"PATCH", "issues/7", `{"state":"closed"}`}, {"PATCH", "pulls/7", `{"base":"x","state":"closed"}`}, {"PATCH", "issues/7", `[1]`},
 		{"PUT", "pulls/7/merge", ""}, {"POST", "pulls/7/reviews", `{"event":"APPROVE"}`}, {"POST", "pulls/7/reviews", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
 		{"DELETE", "issues/comments/11", ""}, {"PUT", "pulls/comments/22/resolved", ""}, {"POST", "pulls/7/comments/22/replies", `{"body":"x"}`},
-		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/workflows/1/dispatches", ""},
+		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/runs/42/rerun", ""}, {"POST", "issues/7/sub_issues", `{"sub_issue_id":8,"replace_parent":true}`}, {"POST", "actions/workflows/1/dispatches", ""},
 		{"DELETE", "git/refs/heads/main", ""}, {"DELETE", "git/refs/heads/../../../other", ""}, {"POST", "git/refs", "{}"}, {"PUT", "contents/x", "{}"}, {"DELETE", "", ""},
 		{"POST", "../../o/other/issues/7/assignees", ""}, {"POST", "issues/7/../8/assignees", ""}, {"POST", "issues/7/assignees?x=1", ""}, {"POST", "issues/07/assignees", ""},
 	} {

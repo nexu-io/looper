@@ -43,7 +43,7 @@ var rules = func() []rule {
 		{method: "DELETE", path: "issues/{n}/lock", before: "issues/{n}"},
 		{method: "PUT", path: "issues/{n}/pin", before: "issues/{n}", mutation: `mutation($id:ID!){pinIssue(input:{issueId:$id}){clientMutationId}}`},
 		{method: "DELETE", path: "issues/{n}/pin", before: "issues/{n}", mutation: `mutation($id:ID!){unpinIssue(input:{issueId:$id}){clientMutationId}}`},
-		{method: "POST", path: "issues/{n}/sub_issues", before: "issues/{n}/sub_issues"},
+		{method: "POST", path: "issues/{n}/sub_issues", before: "issues/{n}/sub_issues", fields: []string{"sub_issue_id"}},
 		{method: "DELETE", path: "issues/{n}/sub_issue", before: "issues/{n}/sub_issues"},
 		{method: "POST", path: "issues/{n}/dependencies/blocked_by", before: "issues/{n}/dependencies/blocked_by"},
 		{method: "DELETE", path: "issues/{n}/dependencies/blocked_by/{issue}", before: "issues/{n}/dependencies/blocked_by"},
@@ -72,7 +72,6 @@ var rules = func() []rule {
 			rule{method: "PATCH", path: one, before: one, fields: []string{"body"}},
 			rule{method: "DELETE", path: one, before: one},
 			rule{method: "POST", path: one + "/reactions", before: one},
-			rule{method: "DELETE", path: one + "/reactions/{id2}", before: one},
 			rule{method: "PUT", path: one + "/hidden", before: one, mutation: `mutation($id:ID!,$classifier:ReportedContentClassifiers!){minimizeComment(input:{subjectId:$id,classifier:$classifier}){clientMutationId}}`},
 			rule{method: "DELETE", path: one + "/hidden", before: one, mutation: `mutation($id:ID!){unminimizeComment(input:{subjectId:$id}){clientMutationId}}`},
 		)
@@ -198,8 +197,9 @@ func (c *Client) belongs(ctx context.Context, owner, repo string, number int, p 
 		if err != nil {
 			return fmt.Errorf("get #%d: %w", number, err)
 		}
-		if it["head_sha"] != pr.GetHead().GetSHA() {
-			return fmt.Errorf("%w: run %s is not for the current commit of #%d", ErrRefused, p.vars["id"], number)
+		// A push of the same commit can deploy or release.
+		if it["head_sha"] != pr.GetHead().GetSHA() || it["event"] != "pull_request" {
+			return fmt.Errorf("%w: run %s does not check the current commit of #%d", ErrRefused, p.vars["id"], number)
 		}
 	case p.vars["branch"] != "":
 		return c.leftOver(ctx, owner, repo, number, p.vars["branch"])
@@ -264,11 +264,9 @@ func (c *Client) Request(ctx context.Context, owner, repo string, number int, he
 		return "", err
 	}
 	var out bytes.Buffer // whatever its shape; the change has happened by then
-	resp, err := c.writeGH.Do(ctx, req, &out)
+	_, err = c.writeGH.Do(ctx, req, &out)
 	var accepted *gh.AcceptedError // GitHub finishes it later
-	switch {
-	case p.method == http.MethodDelete && resp != nil && resp.StatusCode == http.StatusNotFound: // already gone
-	case err != nil && !errors.As(err, &accepted):
+	if err != nil && !errors.As(err, &accepted) {
 		return "", fmt.Errorf("%s %s: %w", p.method, p.path, err)
 	}
 	var made struct {
