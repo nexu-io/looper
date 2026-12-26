@@ -49,6 +49,7 @@ type setupAppOptions struct {
 	Org           string
 	Name          string
 	WebhookURL    string
+	CallbackURL   string
 	Port          int
 	OutPath       string
 	GitHubWebBase string
@@ -62,6 +63,7 @@ func runSetupApp(args []string) error {
 	org := fs.String("org", "nexu-io", "GitHub organization slug (empty = personal account)")
 	name := fs.String("name", "looper-rsi", "GitHub App display name")
 	webhookURL := fs.String("webhook-url", "", "Public base URL for webhook delivery (e.g. https://looper.example.com)")
+	callbackURL := fs.String("callback-url", "", "Optional public/tailnet callback URL (defaults to http://127.0.0.1:<port>/callback)")
 	port := fs.Int("port", 18990, "Localhost HTTP port for the GitHub App Manifest flow")
 	outPath := fs.String("out", ghclient.DefaultAppCredsPath(), "Output path for GitHub App credentials JSON (saved with 0600 perms)")
 
@@ -82,6 +84,7 @@ func runSetupApp(args []string) error {
 		Org:           strings.TrimSpace(*org),
 		Name:          strings.TrimSpace(*name),
 		WebhookURL:    strings.TrimSpace(*webhookURL),
+		CallbackURL:   strings.TrimSpace(*callbackURL),
 		Port:          *port,
 		OutPath:       ghclient.ExpandPath(*outPath),
 		GitHubWebBase: defaultGitHubWebBase,
@@ -90,13 +93,17 @@ func runSetupApp(args []string) error {
 	})
 }
 
-func buildAppManifest(name, webhookURL string, port int) (AppManifest, error) {
+func buildAppManifest(name, webhookURL string, port int, callbackURL ...string) (AppManifest, error) {
 	if strings.TrimSpace(name) == "" {
 		name = "looper-rsi"
 	}
 	hookURL, err := normalizeWebhookEndpoint(webhookURL)
 	if err != nil {
 		return AppManifest{}, err
+	}
+	redirectURL := fmt.Sprintf("http://127.0.0.1:%d/callback", port)
+	if len(callbackURL) > 0 && strings.TrimSpace(callbackURL[0]) != "" {
+		redirectURL = strings.TrimSpace(callbackURL[0])
 	}
 	return AppManifest{
 		Name: name,
@@ -105,7 +112,7 @@ func buildAppManifest(name, webhookURL string, port int) (AppManifest, error) {
 			URL:    hookURL,
 			Active: true,
 		},
-		RedirectURL: fmt.Sprintf("http://127.0.0.1:%d/callback", port),
+		RedirectURL: redirectURL,
 		Public:      false,
 		DefaultPermissions: map[string]string{
 			"contents":      "write",
@@ -216,7 +223,7 @@ var setupSuccessTmpl = template.Must(template.New("setup-success").Parse(`<!doct
 `))
 
 func newSetupAppHandler(opts setupAppOptions, doneCh chan<- setupAppResult) (http.Handler, AppManifest, error) {
-	manifest, err := buildAppManifest(opts.Name, opts.WebhookURL, opts.Port)
+	manifest, err := buildAppManifest(opts.Name, opts.WebhookURL, opts.Port, opts.CallbackURL)
 	if err != nil {
 		return nil, AppManifest{}, err
 	}
@@ -395,11 +402,16 @@ func executeSetupApp(ctx context.Context, opts setupAppOptions) error {
 		}
 	}()
 
+	openURL := fmt.Sprintf("http://%s/", addr)
+	if u, err := url.Parse(manifest.RedirectURL); err == nil && u.Scheme != "" && u.Host != "" {
+		openURL = fmt.Sprintf("%s://%s/", u.Scheme, u.Host)
+	}
 	fmt.Fprintf(opts.Stdout, "=== restate-looper setup-app (%s) ===\n", manifest.Name)
-	fmt.Fprintf(opts.Stdout, "  Open in browser: http://%s/\n", addr)
+	fmt.Fprintf(opts.Stdout, "  Local listen:    http://%s/\n", addr)
+	fmt.Fprintf(opts.Stdout, "  Open in browser: %s\n", openURL)
 	fmt.Fprintf(opts.Stdout, "  Webhook target:  %s\n", manifest.HookAttributes.URL)
 	fmt.Fprintf(opts.Stdout, "  Output file:     %s (mode 0600, dir 0700)\n", opts.OutPath)
-	fmt.Fprintf(opts.Stdout, "  Waiting for GitHub App Manifest callback at http://%s/callback ...\n", addr)
+	fmt.Fprintf(opts.Stdout, "  Waiting for GitHub App Manifest callback at %s ...\n", manifest.RedirectURL)
 
 	select {
 	case res := <-doneCh:
