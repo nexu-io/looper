@@ -41,6 +41,9 @@ type State struct {
 // place where Looper changes anything outside. Steps that wait for a review stay open.
 func (l *Loop) finish(m ledger.Matter) error {
 	for {
+		if l.ctx.Err() != nil {
+			return l.ctx.Err() // shutting down: the rest is done, or decided again, after the restart
+		}
 		st, err := l.load(m) // a review may have ended, or something else happened, since the last step
 		if err != nil {
 			return err
@@ -56,7 +59,7 @@ func (l *Loop) finish(m ledger.Matter) error {
 	}
 }
 
-const overtaken = "not done: something else happened before the review ended"
+const overtaken = "something else happened before the review ended"
 
 // waiting says whether the next step is for after a review that is still running.
 func (st *state) waiting() bool {
@@ -80,55 +83,71 @@ func (st *state) unconfirmed() string {
 		if slices.ContainsFunc(st.entries, func(e ledger.Entry) bool { return e.Kind == kindReview && e.Name <= st.last.Through }) {
 			return "" // it knew the review; whether that is enough is checked like for any other step
 		}
-		return "not done: no review was running"
+		return "no review was running"
 	}
 	var o codexrpc.Opinion
 	head, _, _ := strings.Cut(result.Commit, "@")
 	if result.Kind != kindReview || head != st.last.Head || json.Unmarshal([]byte(result.Text), &o) != nil ||
 		o.Verdict != "approve_advisory" || !o.Enough || o.Decider != "looper" || len(o.Findings) > 0 {
-		return "not done: read what the review says first"
+		return "read what the review says first"
 	}
 	return ""
 }
 
-// released says whether an earlier step that waited for the review was carried out.
-func (st *state) released() bool {
+// justReleased says whether an earlier step that waited for the review was carried out a moment
+// ago. After a restart that is no longer so.
+func (st *state) justReleased() bool {
 	return slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
 		id, i, _ := strings.Cut(e.ID, ".")
 		n, err := strconv.Atoi(i)
-		return id == st.lastAt.ID && err == nil && strings.HasPrefix(e.Kind, "did-") && st.last.Steps[n].AfterReview
+		return id == st.lastAt.ID && err == nil && time.Since(e.Seen) < time.Minute && strings.HasPrefix(e.Kind, "did-") && st.last.Steps[n].AfterReview
 	})
+}
+
+// held says why a step that was decided before the review ended must not happen now.
+func (l *Loop) held(m ledger.Matter, id string) (string, error) {
+	st, err := l.load(m) // something may have happened since the last try
+	if err != nil {
+		return "", err
+	}
+	if tried, _, err := l.before(m, st, id); err != nil || tried {
+		return "", err // it may have happened already, which the gate handles
+	}
+	if why := st.unconfirmed(); why != "" {
+		return why, nil
+	}
+	// Somebody may have spoken without it being reported yet. What Looper does itself moves the
+	// time too, so the steps that follow the first one at once are not held against it.
+	if st.justReleased() {
+		return "", nil
+	}
+	now, err := l.World.State(l.ctx, m)
+	if err == nil && !now.Updated.Equal(st.last.Updated) {
+		return overtaken, nil
+	}
+	return "", err
 }
 
 func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error {
 	var f ledger.Fact
-	tried, _, err := l.before(m, st, id)
-	if err != nil {
-		return err
-	}
-	if step.AfterReview && !tried {
-		if why := st.unconfirmed(); why != "" {
-			return l.record(m, ledger.Fact{ID: id, Kind: kindNotDone, Quiet: true, Text: step.Action + ": " + why})
-		}
-		// Somebody may have spoken without it being reported yet. What Looper does itself moves the
-		// time too, so only the first step that waited is held against it.
-		if !st.released() {
-			now, err := try(l, func() (State, error) { return l.World.State(l.ctx, m) })
-			if err != nil && !errors.Is(err, ErrFinal) {
-				return err
-			}
-			if err != nil || !now.Updated.Equal(st.last.Updated) {
-				return l.record(m, ledger.Fact{ID: id, Kind: kindNotDone, Quiet: true, Text: step.Action + ": " + overtaken})
-			}
-		}
-	}
 	if time.Since(st.lastAt.Seen) > staleAfter {
 		// Not quiet: the matter is judged again.
 		f = notDone("Looper was interrupted before it could record this step, and much time has passed. Check whether it happened, then decide again.")
 	} else {
 		var err error
 		// Every try starts by reading the current state again.
-		if f, err = try(l, func() (ledger.Fact, error) { return l.do(m, st, id, step) }); err != nil {
+		if f, err = try(l, func() (ledger.Fact, error) {
+			if step.AfterReview {
+				why, err := l.held(m, id)
+				if errors.Is(err, ErrFinal) {
+					return notDone("could not read the current state: %v", err), nil
+				}
+				if err != nil || why != "" {
+					return notDone("%s", why), err
+				}
+			}
+			return l.do(m, st, id, step)
+		}); err != nil {
 			return err
 		}
 		f.Quiet = f.Kind != kindMovedOn
