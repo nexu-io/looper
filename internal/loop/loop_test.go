@@ -25,21 +25,23 @@ var (
 
 // fake is GitHub and the model. What it did survives a restart of the loop.
 type fake struct {
-	t      *testing.T
-	l      *ledger.Ledger
-	mu     sync.Mutex
-	open   bool
-	head   string
-	actOff bool
-	posted map[string]int // by key
-	paid   int            // reviews that were run
-	asked  map[ledger.Matter][]string
-	judge  func(m ledger.Matter, nth int, prompt string) (Judgment, error)
-	review func() (*codexrpc.Opinion, error)
-	during func() // while the pull request is being read
-	down   bool   // GitHub does not answer
-	policy string
-	cut    func() error
+	t       *testing.T
+	l       *ledger.Ledger
+	mu      sync.Mutex
+	open    bool
+	head    string
+	actOff  bool
+	noMerge bool           // people merge into this branch
+	acted   []string       // action@commit
+	posted  map[string]int // by key
+	paid    int            // reviews that were run
+	asked   map[ledger.Matter][]string
+	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
+	review  func() (*codexrpc.Opinion, error)
+	during  func() // while the pull request is being read
+	down    bool   // GitHub does not answer
+	policy  string
+	cut     func() error
 }
 
 func newFake(t *testing.T) *fake {
@@ -62,14 +64,15 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Open: f.open, Pull: true, Head: f.head}, nil
+	return State{Open: f.open, Pull: true, Head: f.head, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) CanAct(string) bool { return !f.actOff }
-func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, _ Step) (string, error) {
+func (f *fake) Act(_ context.Context, m ledger.Matter, key string, _ time.Time, head string, s Step) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
 	}
 	f.mu.Lock()
+	f.acted = append(f.acted, s.Action+"@"+head)
 	f.posted[m.String()+" "+key] = 1 // CommentOnce recognises the key in one thread
 	f.mu.Unlock()
 	return "done", f.cut()
@@ -893,9 +896,9 @@ type unsure struct {
 	tries atomic.Int32
 }
 
-func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, s Step) (string, error) {
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, head string, s Step) (string, error) {
 	if u.tries.Add(1) == 1 {
 		return "", errors.New("timeout")
 	}
-	return u.fake.Act(ctx, m, key, since, s)
+	return u.fake.Act(ctx, m, key, since, head, s)
 }

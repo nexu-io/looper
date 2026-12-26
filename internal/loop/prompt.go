@@ -19,6 +19,8 @@ type Present struct {
 	People map[string]string // login -> repository permission
 	Now    any               // shown as JSON
 	Head   string            // the current commit of a pull request
+
+	MayMerge bool // as in State
 }
 
 const (
@@ -71,7 +73,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 		acts = append(acts, "review")
 	}
 	for _, a := range publicActions {
-		if l.World.CanAct(m.Repo) && (a == openIssue) == (m.Number == 0) {
+		if l.World.CanAct(m.Repo) && (a == openIssue) == (m.Number == 0) && (present.MayMerge || !slices.Contains(mergeActions, a)) {
 			acts = append(acts, a)
 		}
 	}

@@ -74,6 +74,7 @@ func runServe(args []string) (err error) {
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments, change labels and open issues, even in shadow mode")
+	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
@@ -123,6 +124,7 @@ func runServe(args []string) (err error) {
 		WorkDir:        *workDir,
 		ShadowMode:     *shadow,
 		ActIn:          strings.Split(*actIn, ","),
+		MergeInto:      strings.Split(*mergeInto, ","),
 		ReservedLabels: strings.Split(*reservedLabels, ","),
 		CodexBin:       *codexBin,
 	})
@@ -207,6 +209,7 @@ type runtimeConfig struct {
 	WorkDir        string
 	ShadowMode     bool
 	ActIn          []string
+	MergeInto      []string
 	ReservedLabels []string
 	CodexBin       string
 }
@@ -228,6 +231,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		AppCreds:       cfg.AppCreds,
 		Shadow:         ghclient.BoolPtr(cfg.ShadowMode),
 		ActIn:          cfg.ActIn,
+		MergeInto:      cfg.MergeInto,
 		ReservedLabels: cfg.ReservedLabels,
 	}
 	var token string

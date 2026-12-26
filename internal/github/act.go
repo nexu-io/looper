@@ -14,15 +14,18 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// Comments, labels and new issues are the only writes ActIn allows.
+// Comments, labels and new issues are the only writes ActIn allows. MergeInto adds reviews and the
+// queries in merge.go.
 var (
 	addPath    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues(/[0-9]+/(comments|labels))?$`)
 	removePath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/[0-9]+/labels/[^/]+$`)
+	reviewPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls/[0-9]+/reviews$`)
 )
 
 // actGuardTransport lets those through for the listed repos and blocks every other write.
 type actGuardTransport struct {
 	repos []string // lowercase owner/repo
+	merge []string // lowercase owner/repo:branch
 	next  http.RoundTripper
 }
 
@@ -32,7 +35,16 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	case http.MethodGet, http.MethodHead:
 		return t.next.RoundTrip(req)
 	case http.MethodPost:
-		m = addPath.FindStringSubmatch(req.URL.EscapedPath())
+		path := req.URL.EscapedPath()
+		if path == "/graphql" && len(t.merge) > 0 && allowedGraphQL(req) {
+			return t.next.RoundTrip(req)
+		}
+		if m = addPath.FindStringSubmatch(path); m == nil {
+			m = reviewPath.FindStringSubmatch(path)
+			if m != nil && !slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, strings.ToLower(m[1])+":") }) {
+				m = nil
+			}
+		}
 	case http.MethodDelete:
 		m = removePath.FindStringSubmatch(req.URL.EscapedPath())
 	}

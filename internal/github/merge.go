@@ -1,0 +1,185 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+
+	gh "github.com/google/go-github/v68/github"
+)
+
+// Queues and auto-merge exist only in GraphQL. The transport lets through exactly these texts;
+// which pull request they are about is checked by mergeable.
+const (
+	queryMerge = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
+id url state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabledAt} mergeQueueEntry{id}}}}`
+	mutEnqueue   = `mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){clientMutationId}}`
+	mutAutoMerge = `mutation($id:ID!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$head,mergeMethod:SQUASH}){clientMutationId}}`
+	mutDequeue   = `mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}`
+	mutNoAuto    = `mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}`
+)
+
+// ErrRefused is an answer from GitHub that asking again will not change.
+var ErrRefused = errors.New("GitHub refused")
+
+// allowedGraphQL reads the body of a request and puts it back.
+func allowedGraphQL(req *http.Request) bool {
+	if req.Body == nil {
+		return false
+	}
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(raw))
+	var in struct{ Query string }
+	return err == nil && json.Unmarshal(raw, &in) == nil &&
+		slices.Contains([]string{queryMerge, mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query)
+}
+
+// MayMerge reports whether Looper may approve and merge pull requests into this branch.
+func (c *Client) MayMerge(slug, branch string) bool {
+	return c.CanAct(slug) && slices.Contains(c.mergeInto, strings.ToLower(slug)+":"+branch)
+}
+
+func (c *Client) graphQL(ctx context.Context, query string, vars map[string]any, out any) error {
+	req, err := c.writeGH.NewRequest(http.MethodPost, "graphql", map[string]any{"query": query, "variables": vars})
+	if err != nil {
+		return err
+	}
+	var res struct {
+		Data   json.RawMessage
+		Errors []struct{ Type, Message string }
+	}
+	if _, err := c.writeGH.Do(ctx, req, &res); err != nil {
+		return err
+	}
+	if len(res.Errors) > 0 {
+		e := res.Errors[0]
+		if slices.Contains([]string{"UNPROCESSABLE", "FORBIDDEN", "NOT_FOUND"}, e.Type) {
+			return fmt.Errorf("%w: %s", ErrRefused, e.Message)
+		}
+		return fmt.Errorf("graphql %s: %s", e.Type, e.Message)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(res.Data, out)
+}
+
+type mergePR struct {
+	ID, URL, State, BaseRefName, HeadRefOid string
+	IsMergeQueueEnabled                     bool
+	AutoMergeRequest, MergeQueueEntry       *struct{}
+}
+
+// mergeable reads the pull request again right before a change and checks that Looper may make it.
+func (c *Client) mergeable(ctx context.Context, owner, repo string, number int, head string) (*mergePR, error) {
+	var out struct {
+		Repository struct{ PullRequest *mergePR }
+	}
+	if err := c.graphQL(ctx, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
+		return nil, err
+	}
+	pr := out.Repository.PullRequest
+	switch {
+	case pr == nil:
+		return nil, fmt.Errorf("%w: no pull request #%d", ErrRefused, number)
+	case !c.MayMerge(owner+"/"+repo, pr.BaseRefName):
+		return nil, fmt.Errorf("%w: merging into %s", ErrWriteBlocked, pr.BaseRefName)
+	case pr.HeadRefOid != head:
+		return nil, fmt.Errorf("%w: the head is now %s", ErrRefused, pr.HeadRefOid)
+	}
+	return pr, nil
+}
+
+// Approve approves one commit, once.
+func (c *Client) Approve(ctx context.Context, owner, repo string, number int, head, body string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head)
+	if err != nil {
+		return "", err
+	}
+	if pr.State != "OPEN" {
+		return "", fmt.Errorf("%w: it is no longer open", ErrRefused)
+	}
+	opts := &gh.ListOptions{PerPage: 100}
+	for {
+		page, resp, err := c.writeGH.PullRequests.ListReviews(ctx, owner, repo, number, opts)
+		if err != nil {
+			return "", fmt.Errorf("check for an earlier approval: %w", err)
+		}
+		for _, r := range page {
+			if r.GetUser().GetLogin() == c.Login() && r.GetState() == "APPROVED" && r.GetCommitID() == head {
+				return r.GetHTMLURL(), nil
+			}
+		}
+		if resp.NextPage == 0 {
+			break
+		}
+		opts.Page = resp.NextPage
+	}
+	r, _, err := c.writeGH.PullRequests.CreateReview(ctx, owner, repo, number, &gh.PullRequestReviewRequest{
+		CommitID: &head, Event: gh.Ptr("APPROVE"), Body: gh.Ptr(strings.TrimSpace(body)),
+	})
+	if err != nil {
+		return "", fmt.Errorf("approve: %w", err)
+	}
+	return r.GetHTMLURL(), nil
+}
+
+// Merge puts one commit into the merge queue. If there is none, or it is not ready for it, GitHub
+// is told to merge it once everything the branch requires is there. It never merges directly, so
+// a branch that requires nothing gets nothing.
+func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head)
+	switch {
+	case err != nil:
+		return "", err
+	case pr.State == "MERGED":
+		return "merged", nil
+	case pr.MergeQueueEntry != nil:
+		return "in the merge queue", nil
+	case pr.AutoMergeRequest != nil:
+		return "GitHub merges it once the branch's requirements are met", nil
+	}
+	vars := map[string]any{"id": pr.ID, "head": head}
+	var notReady error
+	if pr.IsMergeQueueEnabled {
+		if notReady = c.graphQL(ctx, mutEnqueue, vars, nil); notReady == nil {
+			return "in the merge queue", nil
+		} else if !errors.Is(notReady, ErrRefused) {
+			return "", notReady
+		}
+	}
+	if err := c.graphQL(ctx, mutAutoMerge, vars, nil); err != nil {
+		return "", errors.Join(err, notReady)
+	}
+	return "GitHub merges it once the branch's requirements are met", nil
+}
+
+// CancelMerge undoes Merge as long as the pull request is not merged.
+func (c *Client) CancelMerge(ctx context.Context, owner, repo string, number int, head string) (string, error) {
+	pr, err := c.mergeable(ctx, owner, repo, number, head)
+	if err != nil {
+		return "", err
+	}
+	if pr.State != "OPEN" {
+		return "", fmt.Errorf("%w: it is no longer open", ErrRefused)
+	}
+	vars := map[string]any{"id": pr.ID}
+	if pr.AutoMergeRequest != nil {
+		if err := c.graphQL(ctx, mutNoAuto, vars, nil); err != nil {
+			return "", err
+		}
+	}
+	if pr.MergeQueueEntry != nil {
+		if err := c.graphQL(ctx, mutDequeue, vars, nil); err != nil {
+			return "", err
+		}
+	}
+	return "it will not be merged for now", nil
+}

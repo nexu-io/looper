@@ -87,6 +87,7 @@ type eventPayload struct {
 	Label       struct {
 		Name string `json:"name"`
 	} `json:"label"`
+	Reason  string `json:"reason"` // why it left the merge queue
 	Ref     string `json:"ref"`
 	Commits []struct {
 		ID      string `json:"id"`
@@ -165,6 +166,8 @@ func (p *eventPayload) facts(event, guid string, at time.Time) (numbers []int, f
 		f.Kind = "reopened"
 	case p.Action == "synchronize":
 		f.Commit, f.Text = item.Head.SHA, "new commits, the head is now "+item.Head.SHA
+	case p.Action == "dequeued":
+		f.Text = strings.TrimSpace("left the merge queue: " + p.Reason)
 	case p.Label.Name != "":
 		f.Text = p.Label.Name
 	case p.Ref != "":
@@ -219,8 +222,9 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 
 func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) {
 	f.Source = "github"
-	// An issue Looper opened gets somebody to look after it, like any other.
-	f.Quiet = quiet || c.self != "" && f.By == c.self && f.Kind != "opened"
+	// An issue Looper opened gets somebody to look after it, like any other, and somebody learns
+	// how a merge it started went.
+	f.Quiet = quiet || c.self != "" && f.By == c.self && !slices.Contains([]string{"opened", "merged", "pull-request.dequeued"}, f.Kind)
 	isNew, err := c.ledger.Add(m, f)
 	if err != nil || !isNew || f.Quiet || c.wake == nil {
 		return isNew, err

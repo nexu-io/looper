@@ -118,6 +118,9 @@ func TestEventsBecomeFacts(t *testing.T) {
 		{"pull_request_review_comment", `{"action":"created","sender":{"login":"bob"},"pull_request":{"number":7},"comment":{"id":5,"body":"why","path":"a.go","line":3,"user":{"login":"bob"}}`},
 		{"pull_request_review", `{"action":"submitted","sender":{"login":"bob"},"pull_request":{"number":7},"review":{"id":9,"state":"changes_requested","body":"no"}`},
 		{"pull_request", `{"action":"closed","sender":{"login":"ann"},"pull_request":{"number":7,"title":"T","closed_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T00:00:00Z"}`},
+		{"pull_request", `{"action":"enqueued","sender":{"login":"looper[bot]"},"pull_request":{"number":10,"title":"T"}`},
+		{"pull_request", `{"action":"dequeued","reason":"CI_FAILURE","sender":{"login":"looper[bot]"},"pull_request":{"number":10,"title":"T"}`},
+		{"pull_request", `{"action":"closed","sender":{"login":"looper[bot]"},"pull_request":{"number":10,"title":"T","closed_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T00:00:00Z"}`},
 		// A stack of pull requests can share one check run; a fork's has none.
 		{"check_run", `{"action":"completed","check_run":{"name":"lint","status":"completed","conclusion":"failure","pull_requests":[{"number":8},{"number":9}]}`},
 		{"check_suite", `{"action":"completed","check_suite":{"status":"completed","conclusion":"success","pull_requests":[]}`},
@@ -142,15 +145,16 @@ func TestEventsBecomeFacts(t *testing.T) {
 			"comment-edited by bob quiet=false: changed", "line-comment by bob quiet=false: a.go:3\nwhy",
 			"review-submitted by bob quiet=false: changes_requested\nno", "merged by ann quiet=false: T",
 		},
-		8: {"ci-failed by  quiet=false: check_run lint completed failure", "ci-progress by  quiet=false: check_run lint in_progress"},
-		9: {"ci-failed by  quiet=false: check_run lint completed failure"},
-		0: {"ci-passed by  quiet=false: check_suite completed success", "push by  quiet=false: refs/heads/main\nabc fix"},
+		8:  {"ci-failed by  quiet=false: check_run lint completed failure", "ci-progress by  quiet=false: check_run lint in_progress"},
+		9:  {"ci-failed by  quiet=false: check_run lint completed failure"},
+		10: {"pull-request.enqueued by looper[bot] quiet=true: T", "pull-request.dequeued by looper[bot] quiet=false: left the merge queue: CI_FAILURE", "merged by looper[bot] quiet=false: T"},
+		0:  {"ci-passed by  quiet=false: check_suite completed success", "push by  quiet=false: refs/heads/main\nabc fix"},
 	} {
 		if got := show(n); !slices.Equal(got, want) {
 			t.Errorf("#%d:\n%s", n, strings.Join(got, "\n"))
 		}
 	}
-	if len(*woken) != 11 {
+	if len(*woken) != 13 {
 		t.Errorf("woken %d: %v", len(*woken), *woken)
 	}
 	if ok, err := c.Receive("push", "x", []byte(`{"repository":{"full_name":"other/repo"}}`), time.Now()); ok || err != nil {

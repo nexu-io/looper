@@ -21,8 +21,8 @@ type World interface {
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
 	// Act carries out a public step. key names it, so one that was already done after since is
-	// recognised and not repeated.
-	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, step Step) (string, error)
+	// recognised and not repeated. head is the commit it was decided for.
+	Act(ctx context.Context, m ledger.Matter, key string, since time.Time, head string, step Step) (string, error)
 }
 
 // State is what a step depends on.
@@ -30,10 +30,15 @@ type State struct {
 	Open bool
 	Pull bool
 	Head string // the current commit of a pull request
+
+	MayMerge bool // Looper may approve and merge into this pull request's branch
 }
 
 // publicActions are visible to everyone on GitHub.
-var publicActions = []string{"reply", "ask_human", "label", openIssue}
+var publicActions = []string{"reply", "ask_human", "label", openIssue, "approve", "merge", "cancel_merge"}
+
+// mergeActions need permission for the target branch.
+var mergeActions = []string{"approve", "merge", "cancel_merge"}
 
 // openIssue belongs to the repository alone: one place that sees everything opens no duplicates.
 const openIssue = "open_issue"
@@ -81,7 +86,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case step.Action == openIssue && m.Number != 0:
 		return notDone("only the repository opens issues; leave it a note"), nil
 	case step.Action == openIssue:
-		return l.actInPublic(m, id, st.lastAt.Seen, step)
+		return l.actInPublic(m, id, st.lastAt.Seen, "", step)
 	case m.Number == 0:
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}
@@ -99,7 +104,17 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	if step.Action == "review" {
 		return l.askReview(m, now)
 	}
-	return l.actInPublic(m, id, st.lastAt.Seen, step)
+	if slices.Contains(mergeActions, step.Action) {
+		if !now.MayMerge {
+			return notDone("only recorded as a proposal: people merge into this branch"), nil
+		}
+		if step.Action != "cancel_merge" {
+			if missing, err := l.reviewMissing(m, now.Head); err != nil || missing != "" {
+				return notDone("%s", missing), err
+			}
+		}
+	}
+	return l.actInPublic(m, id, st.lastAt.Seen, now.Head, step)
 }
 
 func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, error) {
@@ -127,7 +142,7 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	return ledger.Fact{Kind: "note-left", Text: "left at " + to.String()}, l.Wake(to)
 }
 
-func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Step) (ledger.Fact, error) {
+func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, head string, step Step) (ledger.Fact, error) {
 	if !l.World.CanAct(m.Repo) {
 		return notDone("only recorded as a proposal"), nil
 	}
@@ -146,7 +161,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Ste
 	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
-	outcome, err := l.World.Act(l.ctx, m, id, since, step)
+	outcome, err := l.World.Act(l.ctx, m, id, since, head, step)
 	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}

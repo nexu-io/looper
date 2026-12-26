@@ -99,6 +99,31 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
 }
 
+// reviewMissing says what the independent review of this commit lacks for approving or merging it.
+func (l *Loop) reviewMissing(m ledger.Matter, head string) (string, error) {
+	reviews, err := l.facts(m, kindReview)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range slices.Backward(reviews) {
+		if f.Commit != l.Review.covers(head) {
+			continue
+		}
+		var o codexrpc.Opinion
+		if err := json.Unmarshal([]byte(f.Text), &o); err != nil {
+			return "", err
+		}
+		switch {
+		case o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }):
+			return "the independent review does not approve this commit", nil
+		case o.Decider != "looper":
+			return "the independent review leaves the decision to a person", nil
+		}
+		return "", nil
+	}
+	return "this commit has no independent review yet", nil
+}
+
 // failed reports whether a requested review ended without an opinion.
 func (l *Loop) failed(m ledger.Matter, askedID string) (bool, error) {
 	entries, err := l.Ledger.Entries(m)
