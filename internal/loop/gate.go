@@ -210,6 +210,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return l.askReview(m, now)
 	case needs != ghclient.Nothing && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
+	case needs == ghclient.Reviewed && !step.AfterReview && slices.ContainsFunc(st.news, st.wakes):
+		return notDone("something else happened since this was decided"), nil // which wakes the model already
 	case needs == ghclient.Reviewed:
 		if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
 			return notDone("%s", missing), err

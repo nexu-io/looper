@@ -1,6 +1,7 @@
 package loop
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -88,4 +89,62 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Whoever asks to wait after the decision, but before it is carried out, is heard first.
+func TestNoMergeOverNews(t *testing.T) {
+	for name, want := range map[string][]string{"while deciding": nil, "after approving": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFake(t)
+			quietRepo(f)
+			f.review = func() (*codexrpc.Opinion, error) {
+				return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper"}, nil
+			}
+			l := f.loop()
+			wait := func() { f.add(l, pr, "wait", "comment", "please wait") }
+			w := &interrupted{fake: f}
+			if name == "after approving" {
+				w.after = wait
+			}
+			l.World = w
+			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+				switch n {
+				case 1:
+					return review(""), nil
+				case 2:
+					if name == "while deciding" {
+						wait()
+					}
+					return Judgment{Steps: []Step{ask("approve"), ask("merge")}}, nil
+				}
+				return Judgment{}, nil
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer func() { cancel(); l.Wait() }()
+			if err := l.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			f.add(l, pr, "c", "comment", "")
+			pass(time.Hour)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if !slices.Equal(f.acted, want) {
+				t.Errorf("%s: %v", name, f.acted)
+			}
+		})
+	}
+}
+
+type interrupted struct {
+	*fake
+	after func()
+}
+
+func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
+	did, err := w.fake.Act(ctx, m, now, s)
+	if w.after != nil {
+		w.after()
+		w.after = nil
+	}
+	return did, err
 }

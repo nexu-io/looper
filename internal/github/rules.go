@@ -320,7 +320,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
-		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryMerge ||
+		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryUses || in.Query == queryMerge ||
 			mayMerge && slices.Contains([]string{mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query) ||
 			slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == in.Query }))
 	case path == "check-runs":

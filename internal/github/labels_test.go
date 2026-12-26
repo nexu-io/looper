@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -32,6 +33,20 @@ func (h *labelHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/access_tokens"):
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+		return
+	}
+	if r.URL.Path == "/graphql" { // one label per page
+		names := slices.Sorted(maps.Keys(h.labels))
+		var in struct{ Variables struct{ After string } }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		i := slices.Index(names, in.Variables.After) + 1
+		n := 0
+		for _, has := range h.on {
+			if slices.Contains(has, names[i]) {
+				n++
+			}
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"repository":{"labels":{"pageInfo":{"hasNextPage":%v,"endCursor":%q},"nodes":[{"name":%q,"issues":{"totalCount":%d},"pullRequests":{"totalCount":1}}]}}}}`, i+1 < len(names), names[i], h.labels[names[i]]["name"], n)
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -198,9 +213,8 @@ func TestLabelChangesSeeEachOther(t *testing.T) {
 	if err := mergeLabels(t, c, "defect", "bug"); !Final(err) {
 		t.Fatalf("a removed label came back: %v", err)
 	}
-	labels := []Label{{Name: "Defect"}, {Name: "new"}}
-	looked, err := c.countUses(t.Context(), "o", "r", labels)
-	if err != nil || looked != 4 || *labels[0].Uses != 4 || *labels[1].Uses != 0 {
-		t.Fatal(looked, err, h)
+	labels := []Label{{Name: "looper:up"}, {Name: "Defect"}, {Name: "new"}}
+	if err := c.countUses(t.Context(), "o", "r", labels); err != nil || *labels[0].Uses != 2 || *labels[1].Uses != 5 || labels[2].Uses != nil {
+		t.Fatal(err, labels, h)
 	}
 }
