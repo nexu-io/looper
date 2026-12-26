@@ -83,6 +83,9 @@ func runServe(args []string) error {
 		return err
 	}
 
+	if *callsPerHour < 2 {
+		return errors.New("--calls-per-hour must be at least 2, the cost of one review")
+	}
 	appCredsExplicit := flagWasExplicitlySet(fs, "app-creds")
 	appCreds, credsFile, err := ghclient.ResolveAppCredentials(*appCredsPath, appCredsExplicit)
 	if err != nil {
@@ -134,9 +137,9 @@ func runServe(args []string) error {
 		}
 	}
 	// What happened before this is history the first time it is read; the rest is news.
-	boundary := time.Now()
+	boundary := time.Now().Truncate(time.Second) // as precise as GitHub's times
 	if puller != nil && puller.cursor.Before(boundary.Add(deliveryOverlap)) {
-		boundary = puller.cursor.Add(-deliveryOverlap)
+		boundary = puller.cursor.Add(-deliveryOverlap).Truncate(time.Second)
 	}
 	catchUp := func() (err error) {
 		for _, slug := range l.Repos {

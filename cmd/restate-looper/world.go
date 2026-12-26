@@ -84,11 +84,13 @@ func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err er
 	return s, final(err)
 }
 
+var refusals = []int{http.StatusForbidden, http.StatusNotFound, http.StatusNotAcceptable, http.StatusGone, http.StatusUnprocessableEntity}
+
 // final marks what GitHub refused for good. Rate limits have their own error types.
 func final(err error) error {
 	var refused *gh.ErrorResponse
 	if errors.Is(err, ghclient.ErrWriteBlocked) || errors.Is(err, ghclient.ErrUnknownLabel) ||
-		errors.As(err, &refused) && refused.Response.StatusCode/100 == 4 && refused.Response.StatusCode != http.StatusTooManyRequests {
+		errors.As(err, &refused) && slices.Contains(refusals, refused.Response.StatusCode) {
 		return errors.Join(loop.ErrFinal, err)
 	}
 	return err
@@ -104,6 +106,11 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 	}
 	url, err := w.CommentOnce(ctx, owner, repo, m.Number, key, since, step.Text)
 	return url + "\n" + step.Text, final(err)
+}
+
+func (w world) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
+	diff, err := w.Client.FetchPRDiff(ctx, owner, repo, number)
+	return diff, final(err)
 }
 
 // judgmentSchema is the shape of an answer, the same for every matter.
@@ -134,7 +141,7 @@ func newLoop(rt *appRuntime, facts *ledger.Ledger, policiesDir, model, workDir s
 		Ledger: facts, World: w,
 		Batch: 20 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 30,
 		Review: loop.Reviewer{
-			Observer: rt.GHClient, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
+			Observer: w, Worktrees: rt.Mirrors, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.ReviewReport, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.

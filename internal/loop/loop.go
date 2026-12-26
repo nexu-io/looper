@@ -47,6 +47,7 @@ const (
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
 	kindNotDone      = "not-done"
+	kindMovedOn      = "moved-on" // not done because of a new commit; the matter is judged again
 	kindReviewAsked  = "review-asked"
 	kindReviewRun    = "review-run" // written before paying for it
 	kindReview       = "review"
@@ -391,10 +392,16 @@ func (l *Loop) count(repos []string, since time.Time, weight func(kind string) i
 	return n, nil
 }
 
+func callCost(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 2}[kind] }
+
+// spent is the number of model calls in the last hour.
+func (l *Loop) spent() (int, error) {
+	return l.count(l.Repos, time.Now().Add(-time.Hour), callCost)
+}
+
 // payFor records a model call before it is made, if the hourly budget has room for it.
 func (l *Loop) payFor(m ledger.Matter, f ledger.Fact) (bool, error) {
-	cost := func(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 2}[kind] }
-	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, cost)
+	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, callCost)
 }
 
 // reserve records f unless that would take the total since then above the limit.

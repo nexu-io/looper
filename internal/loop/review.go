@@ -149,9 +149,6 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 		}
 		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Text: text})
 	}
-	if l.Review.covers(head) != asked.Commit {
-		return result(kindReviewFailed, "the review policy changed before the review started")
-	}
 	runs, err := l.facts(m, kindReviewRun, kindReview)
 	if err != nil {
 		return err
@@ -171,6 +168,9 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	if req.Instructions, err = l.instructions(m, asked.ID); err != nil {
 		return err
 	}
+	if used, err := l.spent(); err != nil || used+2 > l.CallsPerHour {
+		return errors.Join(err, errNoCalls) // cheaper to find out before preparing
+	}
 	if !l.slots.take(l.ctx) {
 		return l.ctx.Err()
 	}
@@ -183,17 +183,20 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 		return result(kindReviewFailed, stale)
 	}
 	if err != nil {
-		if errors.Is(err, ErrFinal) || time.Since(asked.Seen) > staleAfter {
+		if errors.Is(err, ErrFinal) {
 			return result(kindReviewFailed, "could not prepare the review: "+err.Error())
 		}
 		return err
+	}
+	if l.Review.covers(head) != asked.Commit {
+		return result(kindReviewFailed, "the review policy changed before the review started")
 	}
 	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return errors.New("no model calls left this hour")
+		return errNoCalls
 	}
 	report, err := l.Review.run(l.ctx, req)
 	if err != nil {
@@ -206,6 +209,8 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, report.TotalTokens)
 	return result(kindReview, string(raw))
 }
+
+var errNoCalls = errors.New("no model calls left this hour")
 
 // instructions finds the step that asked for a review.
 func (l *Loop) instructions(m ledger.Matter, askedID string) (string, error) {

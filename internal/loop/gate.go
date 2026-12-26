@@ -53,10 +53,11 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 		f = notDone("Looper was interrupted before it could record this step, and much time has passed. Check whether it happened, then decide again.")
 	} else {
 		var err error
-		if f, err = l.do(m, st, id, step); err != nil {
+		// Every try starts by reading the current state again.
+		if f, err = try(l, func() (ledger.Fact, error) { return l.do(m, st, id, step) }); err != nil {
 			return err
 		}
-		f.Quiet = true
+		f.Quiet = f.Kind != kindMovedOn
 	}
 	f.ID, f.Text = id, step.Action+": "+f.Text
 	return l.record(m, f)
@@ -77,7 +78,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case m.Number == 0:
 		return notDone("the repository itself has no thread or code; leave a note at the issue or pull request"), nil
 	}
-	now, err := try(l, func() (State, error) { return l.World.State(l.ctx, m) })
+	now, err := l.World.State(l.ctx, m)
 	switch {
 	case errors.Is(err, ErrFinal):
 		return notDone("could not read the current state: %v", err), nil
@@ -85,8 +86,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return ledger.Fact{}, err
 	case !now.Open:
 		return notDone("it is no longer open"), nil
-	case now.Head != st.last.Head: // the push itself wakes the matter
-		return notDone("new commits arrived after this was decided"), nil
+	case now.Head != st.last.Head:
+		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
 	}
 	if step.Action == "review" {
 		return l.askReview(m, now)
@@ -123,11 +124,12 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Ste
 	if !l.World.CanAct(m.Repo) {
 		return notDone("only recorded as a proposal"), nil
 	}
-	// Reserved before acting, so a crash in between cannot make room for one more.
-	reservation := ledger.Fact{ID: id + ".act", Kind: kindActing, Text: step.Action}
+	// Reserved before acting, so a crash in between cannot make room for one more. Each day it is
+	// tried on counts.
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	reservation := ledger.Fact{ID: id + ".act." + today.Format(time.DateOnly), Kind: kindActing, Text: step.Action}
 	reserved, err := l.Ledger.Has(m, reservation.ID)
 	if err == nil && !reserved {
-		today := time.Now().UTC().Truncate(24 * time.Hour)
 		one := func(kind string) int { return map[string]int{kindActing: 1}[kind] }
 		reserved, err = l.reserve(m, reservation, []string{m.Repo}, today, l.PublicPerDay, one)
 	}
@@ -137,7 +139,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Ste
 	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
-	outcome, err := try(l, func() (string, error) { return l.World.Act(l.ctx, m, id, since, step) })
+	outcome, err := l.World.Act(l.ctx, m, id, since, step)
 	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}

@@ -659,8 +659,69 @@ func TestStepsBelongToTheCommitTheyWereDecidedFor(t *testing.T) {
 		defer stop()
 		f.add(l, pr, "c", "comment", "")
 		pass(time.Hour)
-		if f.public() != 0 || f.reviews() != 0 || f.count(pr, kindNotDone) != 2 {
+		if f.public() != 0 || f.reviews() != 0 || f.count(pr, kindMovedOn) != 2 || f.judgments() != 2 {
 			t.Fatal(f.public(), f.reviews(), f.kinds(pr))
+		}
+	})
+}
+
+func TestALongOutageDoesNotUseUpTheAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				return review(""), nil
+			}
+			return Judgment{}, nil
+		}
+		start := time.Now()
+		f.during = func() { f.setDown(time.Since(start) < 5*time.Hour) }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		pass(6 * time.Hour)
+		if f.reviews() != 1 || f.judgments() != 2 {
+			t.Fatal(f.reviews(), f.judgments(), f.kinds(pr))
+		}
+	})
+}
+
+// A step tried before midnight and done after it uses up the new day's room.
+func TestAStepCountsOnTheDayItHappens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		l.PublicPerDay = 1
+		pass(23*time.Hour + 55*time.Minute)
+		f.cut = func() error {
+			if time.Now().UTC().Day() == 1 {
+				return errors.New("502")
+			}
+			return nil
+		}
+		// The fake uses cut for the model as well; judge first, then lose GitHub.
+		judged := l.Judge
+		l.Judge = func(ctx context.Context, m ledger.Matter, p string) (Judgment, int64, error) {
+			cut := f.cut
+			f.cut = func() error { return nil }
+			defer func() { f.cut = cut }()
+			return judged(ctx, m, p)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(30 * time.Minute)
+		if f.public() != 1 {
+			t.Fatal("not recovered", f.kinds(pr))
+		}
+		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c", "comment", "")
+		pass(time.Hour)
+		if f.public() != 1 {
+			t.Fatal(f.public())
 		}
 	})
 }
