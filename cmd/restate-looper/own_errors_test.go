@@ -73,14 +73,14 @@ func TestAFailedStartIsReported(t *testing.T) {
 // Other repositories may be private, and what is recorded here can become a public issue.
 func TestOwnErrorsDoNotNameOtherRepositories(t *testing.T) {
 	c, _ := newTestChannel(t)
-	c.repos["acme/secret.plan"] = true
+	c.repos["acme/secret.plan"], c.repos["acme/api"], c.repos["acme/api-hidden"] = true, true, true
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.report(errors.New("review of acme/secret.plan#3: open " + home + "/data/worktrees/Acme__Secret.Plan/x: no such file; see nexu-io/looper#1"))
+	c.report(errors.New("review of acme/secret.plan#3: open " + home + "/data/worktrees/Acme__Secret.Plan/x: no such file; git --git-dir m/acme/api-hidden.git https://github.com/acme/api-hidden; see nexu-io/looper#1"))
 	text := factsOf(t, c, 0)[0].Text
-	if strings.Contains(strings.ToLower(text), "secret") || strings.Contains(text, home) || !strings.Contains(text, "nexu-io/looper#1") {
+	if strings.Contains(strings.ToLower(text), "secret") || strings.Contains(text, "hidden") || strings.Contains(text, home) || !strings.Contains(text, "nexu-io/looper#1") {
 		t.Fatal(text)
 	}
 }

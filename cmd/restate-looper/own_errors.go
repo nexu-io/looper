@@ -60,8 +60,8 @@ func (c *channel) withoutNames(text string) string {
 	}
 	for slug := range c.repos {
 		if slug != ownRepo {
-			name := strings.ReplaceAll(regexp.QuoteMeta(slug), "/", "(/|__)") // __ in local paths
-			text = regexp.MustCompile(`(?i)`+name).ReplaceAllString(text, "another-repository")
+			name := strings.ReplaceAll(regexp.QuoteMeta(slug), "/", "(/|__)") // __ in local paths; a longer name may start the same
+			text = regexp.MustCompile(`(?i)`+name+`[\w.-]*`).ReplaceAllString(text, "another-repository")
 		}
 	}
 	return text
