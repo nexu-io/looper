@@ -16,8 +16,9 @@ type RepoSnapshot struct {
 	DefaultBranch string         `json:"defaultBranch"`
 	OpenPRs       []PRState      `json:"openPullRequests"`
 	OpenIssues    []IssueSummary `json:"openIssues"`
-	Labels        []Label        `json:"labels"`    // every label that exists here
-	Truncated     bool           `json:"truncated"` // more open items exist than listed
+	Labels        []Label        `json:"labels"`              // every label that exists here
+	LabelUseFrom  int            `json:"labelUseCountedOver"` // the most recently updated issues and pull requests, closed ones too
+	Truncated     bool           `json:"truncated"`           // more open items exist than listed
 	TakenAt       time.Time      `json:"takenAt"`
 }
 
@@ -63,6 +64,7 @@ type PRNeighbour struct {
 
 const (
 	snapshotItems   = 100
+	labelUsePages   = 10 // of 100
 	snapshotPRs     = 20
 	snapshotBody    = 1200
 	snapshotFiles   = 40
@@ -92,7 +94,10 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		return nil, err
 	}
 	s.Truncated = len(items) == snapshotItems
-	if s.Labels, err = c.labels(ctx, owner, repo); err != nil {
+	if s.Labels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
+		return nil, err
+	}
+	if s.LabelUseFrom, err = c.countUses(ctx, owner, repo, s.Labels); err != nil {
 		return nil, err
 	}
 	for _, it := range items {
@@ -159,7 +164,7 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	if m.Merged {
 		v.State = "merged"
 	}
-	if v.RepoLabels, err = c.labels(ctx, owner, repo); err != nil {
+	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
 	mine := map[string]bool{}
@@ -201,7 +206,7 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	}
 	v := &IssueView{IssueSummary: issueSummary(it)}
 	v.Body = "" // the ledger has it
-	v.RepoLabels, err = c.labels(ctx, owner, repo)
+	v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo)
 	return v, err
 }
 

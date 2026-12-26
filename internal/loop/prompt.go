@@ -71,7 +71,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 		acts = append(acts, "review")
 	}
 	for _, a := range publicActions {
-		if l.World.CanAct(m.Repo) && (a == openIssue) == (m.Number == 0) {
+		if l.World.CanAct(m.Repo) && slices.Contains(repoActions, a) == (m.Number == 0) {
 			acts = append(acts, a)
 		}
 	}

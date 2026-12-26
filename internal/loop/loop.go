@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
 
@@ -26,6 +27,8 @@ type Step struct {
 	Why    string   `json:"why"`
 	Text   string   `json:"text"`
 	Labels []string `json:"labels,omitempty"` // for label; a leading "-" removes
+
+	LabelChange *ghclient.LabelChange `json:"labelChange,omitempty"` // for edit_label
 }
 
 // Judgment is the model's answer each time it looks at a matter.
