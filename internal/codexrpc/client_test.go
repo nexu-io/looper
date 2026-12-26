@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -36,6 +38,33 @@ func TestRealCodex(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Error(err)
+	}
+}
+
+// Whatever codex does with its input and output, closing it ends in time.
+func TestCloseEndsCodex(t *testing.T) {
+	t.Parallel()
+	for name, then := range map[string]string{
+		"ends by itself": "cat >/dev/null", "stays": "sleep 60", "stays without output": "exec >&-; sleep 60", "ignores being told to stop": "exec >&-; trap '' TERM; sleep 60 & wait; sleep 60",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			bin := filepath.Join(t.TempDir(), "codex")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\nread x\necho '{\"id\":1,\"result\":{}}'\n"+then+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			c, err := Start(t.Context(), bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			if err := c.Close(); err != nil || time.Since(start) > 9*time.Second {
+				t.Error(err, time.Since(start))
+			}
+			if syscall.Kill(c.cmd.Process.Pid, 0) == nil {
+				t.Error("it is still there")
+			}
+		})
 	}
 }
 

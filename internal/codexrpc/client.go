@@ -141,19 +141,26 @@ func (c *Client) Close() error {
 		<-c.gone
 		return nil
 	}
+	var err error
+	exited := make(chan struct{})
+	go func() {
+		<-c.gone // reading must end before Wait
+		err = c.cmd.Wait()
+		close(exited)
+	}()
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		select {
-		case <-c.gone:
+		case <-exited:
 		case <-time.After(3 * time.Second):
 			_ = syscall.Kill(-c.cmd.Process.Pid, sig)
 		}
 	}
-	<-c.gone // reading must end before Wait
+	<-exited
 	var exit *exec.ExitError
-	if err := c.cmd.Wait(); !errors.As(err, &exit) {
-		return err
+	if errors.As(err, &exit) {
+		return nil
 	}
-	return nil
+	return err
 }
 
 func (c *Client) write(m message) error {

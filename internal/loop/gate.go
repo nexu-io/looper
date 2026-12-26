@@ -137,6 +137,10 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 		var err error
 		// Every try starts by reading the current state again.
 		if f, err = try(l, func() (ledger.Fact, error) {
+			st, err := l.load(m)
+			if err != nil {
+				return ledger.Fact{}, err
+			}
 			if step.AfterReview {
 				why, err := l.held(m, id)
 				if errors.Is(err, ErrFinal) {

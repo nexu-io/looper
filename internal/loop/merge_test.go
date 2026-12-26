@@ -2,6 +2,7 @@ package loop
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -93,7 +94,7 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 
 // Whoever asks to wait after the decision, but before it is carried out, is heard first.
 func TestNoMergeOverNews(t *testing.T) {
-	for name, want := range map[string][]string{"while deciding": nil, "after approving": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
+	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "after approving": {"approve@A"}, "never": {"approve@A", "merge@A"}} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFake(t)
 			quietRepo(f)
@@ -112,8 +113,11 @@ func TestNoMergeOverNews(t *testing.T) {
 				case 1:
 					return review(""), nil
 				case 2:
-					if name == "while deciding" {
+					switch name {
+					case "while deciding":
 						wait()
+					case "while GitHub is down":
+						w.down = wait
 					}
 					return Judgment{Steps: []Step{ask("approve"), ask("merge")}}, nil
 				}
@@ -137,7 +141,16 @@ func TestNoMergeOverNews(t *testing.T) {
 
 type interrupted struct {
 	*fake
-	after func()
+	after, down func()
+}
+
+func (w *interrupted) State(ctx context.Context, m ledger.Matter) (State, error) {
+	if w.down != nil {
+		w.down()
+		w.down = nil
+		return State{}, errors.New("no answer")
+	}
+	return w.fake.State(ctx, m)
 }
 
 func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
