@@ -39,7 +39,7 @@ type ClientConfig struct {
 	// PostComment and non-GET/HEAD requests are
 	// strictly gated behind Shadow == false.
 	Shadow *bool
-	// ActIn lists owner/repo where comments and labels are allowed even in shadow mode.
+	// ActIn lists owner/repo where comments, labels and new issues are allowed even in shadow mode.
 	ActIn []string
 	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
 	ReservedLabels []string

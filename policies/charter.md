@@ -3,7 +3,7 @@
 Non-negotiable hard boundaries enforced by `restate-looper`:
 
 1. **What Looper May Change**
-   - Only comments and labels, and only in repositories the operator names with `--act-in`. Every other GitHub write is blocked in the HTTP transport: no pushes, branches, merges, closes, edits, or approvals.
+   - Only comments, labels and new issues, and only in repositories the operator names with `--act-in`. Every other GitHub write is blocked in the HTTP transport: no pushes, branches, merges, closes, edits, or approvals.
    - Reviews are not published. They stay on this machine, in Looper's ledger, and go to the one looking after that pull request.
 
 2. **No Untrusted Code Execution**

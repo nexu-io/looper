@@ -69,8 +69,10 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text, head string, err error)
 	acts := []string{"note"}
 	if m.Number != 0 {
 		acts = append(acts, "review")
-		if l.World.CanAct(m.Repo) {
-			acts = append(acts, publicActions...)
+	}
+	for _, a := range publicActions {
+		if l.World.CanAct(m.Repo) && (a == openIssue) == (m.Number == 0) {
+			acts = append(acts, a)
 		}
 	}
 	now, err := json.Marshal(map[string]any{"you": present.You, "people": present.People, "actionsThatHappen": acts, "github": present.Now})

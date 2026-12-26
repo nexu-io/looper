@@ -26,9 +26,9 @@ func TestActInNeverUsesAPersonalToken(t *testing.T) {
 	}
 }
 
-func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
+func TestActInAllowsOnlyCommentsLabelsAndIssues(t *testing.T) {
 	var mu sync.Mutex
-	var writes, comments []string
+	var writes, comments []string // and new issues
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -55,7 +55,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 			return
 		}
 		writes = append(writes, r.Method+" "+r.URL.EscapedPath())
-		if strings.HasSuffix(r.URL.Path, "/comments") {
+		if strings.HasSuffix(r.URL.Path, "/comments") || strings.HasSuffix(r.URL.Path, "/issues") {
 			var in struct{ Body string }
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			comments = append(comments, in.Body)
@@ -75,6 +75,11 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 			t.Fatalf("comment: %q %v", url, err)
 		}
 	}
+	for range 2 {
+		if url, err := c.OpenIssueOnce(ctx, "o", "r", "1-0", time.Now(), "it breaks", "often"); err != nil || url != "first" {
+			t.Fatalf("issue: %q %v", url, err)
+		}
+	}
 	if err := c.ChangeLabels(ctx, "o", "r", 5, []string{"bug", "-a/b c"}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +88,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 			t.Fatalf("label %q was accepted", l)
 		}
 	}
-	want := []string{"POST /repos/o/r/issues/5/comments", "POST /repos/o/r/issues/5/labels", "DELETE /repos/o/r/issues/5/labels/a%2Fb%20c"}
+	want := []string{"POST /repos/o/r/issues/5/comments", "POST /repos/o/r/issues", "POST /repos/o/r/issues/5/labels", "DELETE /repos/o/r/issues/5/labels/a%2Fb%20c"}
 	if !slices.Equal(writes, want) {
 		t.Fatalf("writes %q", writes)
 	}
@@ -91,11 +96,14 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", time.Now(), "hello"); !errors.Is(err, ErrWriteBlocked) {
 		t.Fatalf("commented in another repository: %v", err)
 	}
+	if _, err := c.OpenIssueOnce(ctx, "o", "other", "k", time.Now(), "a", "b"); !errors.Is(err, ErrWriteBlocked) {
+		t.Fatalf("opened an issue in another repository: %v", err)
+	}
 	if c.CanAct("") {
 		t.Fatal("an empty name must not match")
 	}
 	for _, req := range [][2]string{
-		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/r/issues/5"}, {"POST", "repos/o/r/issues"}, {"POST", "repos/o/r/pulls/5/reviews"},
+		{"PUT", "repos/o/r/pulls/5/merge"}, {"PATCH", "repos/o/r/issues/5"}, {"POST", "repos/o/other/issues"}, {"POST", "repos/o/r/issues/5"}, {"POST", "repos/o/r/pulls/5/reviews"},
 		{"DELETE", "repos/o/r/issues/5/labels"}, {"DELETE", "repos/o/r/issues/comments/5"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"},
 		{"POST", "repos/o/r/issues/5/labels/../../../../other/r/issues/5/comments"}, {"POST", "repos/o%2Fr/x/issues/5/comments"},
 	} {

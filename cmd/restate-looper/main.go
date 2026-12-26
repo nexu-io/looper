@@ -64,7 +64,7 @@ Examples:
 
 // --- serve subcommand ---
 
-func runServe(args []string) error {
+func runServe(args []string) (err error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle; events from other repos are ignored")
 	pollEvery := fs.Duration("poll-deliveries", 15*time.Second, "How often to pull App webhook deliveries from GitHub (0 disables; needs App credentials)")
@@ -73,11 +73,11 @@ func runServe(args []string) error {
 	workDir := fs.String("work-dir", ".restate-looper", "Local working directory for mirrors, worktrees, and shadow artifacts")
 	policiesDir := fs.String("policies-dir", "policies", "Directory containing charter.md, policy.md, review.md")
 	shadow := fs.Bool("shadow", true, "Enforce read-only shadow mode (mutating GitHub actions forbidden)")
-	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments and change labels, even in shadow mode")
+	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may post comments, change labels and open issues, even in shadow mode")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	callsPerHour := fs.Int("calls-per-hour", 60, "Model calls allowed per hour for all repositories together; a review counts twice")
+	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts twice")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -86,14 +86,31 @@ func runServe(args []string) error {
 	if *callsPerHour < 2 {
 		return errors.New("--calls-per-hour must be at least 2, the cost of one review")
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	facts, err := ledger.Open(filepath.Join(*workDir, "ledger"))
+	if err != nil {
+		return err
+	}
+	ch := &channel{ledger: facts, repos: map[string]bool{}}
+	for _, slug := range strings.Split(*repos, ",") {
+		ch.repos[strings.ToLower(strings.TrimSpace(slug))] = true
+	}
+	defer func() {
+		if err != nil && ctx.Err() == nil {
+			ch.report(fmt.Errorf("could not start: %w", err))
+		}
+	}()
+	if err := ch.watchForCrash(filepath.Join(*workDir, "crash")); err != nil {
+		return err
+	}
+
 	appCredsExplicit := flagWasExplicitlySet(fs, "app-creds")
 	appCreds, credsFile, err := ghclient.ResolveAppCredentials(*appCredsPath, appCredsExplicit)
 	if err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	rt, err := buildRuntime(ctx, runtimeConfig{
 		AppCreds:       appCreds,
@@ -109,16 +126,12 @@ func runServe(args []string) error {
 	}
 	defer rt.Close()
 
-	facts, err := ledger.Open(filepath.Join(*workDir, "ledger"))
-	if err != nil {
-		return err
-	}
-	ch := &channel{ledger: facts, self: rt.GHClient.Login(), repos: map[string]bool{}}
+	ch.self = rt.GHClient.Login()
 	l := newLoop(rt, facts, *policiesDir, *model, *workDir)
+	l.Report = ch.report
 	l.CallsPerHour = *callsPerHour
 	repoIDs := map[int64]bool{}
-	for _, slug := range strings.Split(*repos, ",") {
-		slug = strings.ToLower(strings.TrimSpace(slug))
+	for slug := range ch.repos {
 		owner, repo, err := splitRepoSlug(slug)
 		if err != nil {
 			return err
@@ -127,7 +140,7 @@ func runServe(args []string) error {
 		if err != nil {
 			return err
 		}
-		repoIDs[id], ch.repos[slug], l.Repos = true, true, append(l.Repos, slug)
+		repoIDs[id], l.Repos = true, append(l.Repos, slug)
 	}
 	// From here on every delivery is kept until it is read, so nothing falls in between.
 	var puller *deliveryPuller
@@ -150,12 +163,12 @@ func runServe(args []string) error {
 	if err := catchUp(); err != nil {
 		return err
 	}
+	ch.wake = l.Wake
 	if err := l.Start(ctx); err != nil {
 		return err
 	}
 	defer l.Wait()
 	defer stop()
-	ch.wake = l.Wake
 	fmt.Printf("[serve] looking after %s (auth=%s shadow=%v policy=%s)\n", strings.Join(l.Repos, ", "), rt.GHClient.AuthMode(), *shadow, l.Review.PolicyHash())
 	if credsFile != "" {
 		fmt.Printf("[serve] loaded GitHub App credentials from %s (%s)\n", credsFile, appCreds.RedactedSummary())
@@ -166,8 +179,8 @@ func runServe(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if err := catchUp(); err != nil {
-					fmt.Fprintf(os.Stderr, "[events] catch-up failed, will retry tomorrow: %v\n", err)
+				if err := catchUp(); err != nil && ctx.Err() == nil {
+					ch.report(fmt.Errorf("daily catch-up, will retry tomorrow: %w", err))
 				}
 			}
 		}

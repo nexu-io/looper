@@ -219,7 +219,8 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 
 func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) {
 	f.Source = "github"
-	f.Quiet = quiet || c.self != "" && f.By == c.self
+	// An issue Looper opened gets somebody to look after it, like any other.
+	f.Quiet = quiet || c.self != "" && f.By == c.self && f.Kind != "opened"
 	isNew, err := c.ledger.Add(m, f)
 	if err != nil || !isNew || f.Quiet || c.wake == nil {
 		return isNew, err
@@ -438,7 +439,7 @@ func (p *deliveryPuller) Run(ctx context.Context, every time.Duration) {
 	defer tick.Stop()
 	for {
 		if _, err := p.Poll(ctx, time.Now()); err != nil && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "[events] poll failed, will retry: %v\n", err)
+			p.channel.report(fmt.Errorf("reading GitHub events, will retry: %w", err))
 		}
 		select {
 		case <-ctx.Done():

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -97,7 +98,7 @@ func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error)
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
 
 func (f *fake) loop() *Loop {
-	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, PublicPerDay: 30,
+	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 20 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, PublicPerDay: 30, Report: func(error) {},
 		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
 			if err := f.cut(); err != nil {
 				return Judgment{}, 0, err
@@ -793,4 +794,99 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 			t.Fatalf("%s %v", index, err)
 		}
 	})
+}
+
+// Only the repository opens issues, once each, and nobody else does it for it.
+func TestOnlyTheRepositoryOpensIssues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
+			if strings.Contains(prompt, `"open_issue"`) != (m == home) {
+				t.Errorf("%s was told the wrong actions", m)
+			}
+			if n > 1 {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{{Action: "open_issue", Text: "it breaks\n\noften"}}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c", "comment", "")
+		f.add(l, home, "e", "own-error", "EOF")
+		pass(time.Hour)
+		if f.public() != 1 || f.count(home, "did-open-issue") != 1 || f.count(pr, kindNotDone) != 1 {
+			t.Fatal(f.public(), f.kinds(home), f.kinds(pr))
+		}
+	})
+}
+
+// A failure of the model is reported, and so is a failed review.
+func TestFailuresAreReported(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			switch n {
+			case 1:
+				return Judgment{}, errors.New("EOF")
+			case 2:
+				return review(""), nil
+			}
+			return Judgment{}, nil
+		}
+		f.review = func() (*codexrpc.Opinion, error) { return nil, errors.New("no answer") }
+		l := f.loop()
+		var reported []string
+		l.Report = func(err error) { reported = append(reported, err.Error()) }
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(time.Hour)
+		cancel()
+		l.Wait()
+		if len(reported) != 2 || !strings.HasSuffix(reported[0], "EOF") || !strings.HasSuffix(reported[1], "no answer") {
+			t.Fatal(reported)
+		}
+	})
+}
+
+// When GitHub does not answer, it may still be about to do it. Asking again at once could do it twice.
+func TestAnUnansweredPublicStepIsNotRepeatedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+		}
+		l, w := f.loop(), &unsure{fake: f}
+		l.World = w
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); l.Wait() }()
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(5 * time.Minute)
+		if w.tries.Load() != 1 {
+			t.Fatal(w.tries.Load())
+		}
+		pass(10 * time.Minute)
+		if w.tries.Load() != 2 || f.count(pr, "did-reply") != 1 {
+			t.Fatal(w.tries.Load(), f.kinds(pr))
+		}
+	})
+}
+
+type unsure struct {
+	*fake
+	tries atomic.Int32
+}
+
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, s Step) (string, error) {
+	if u.tries.Add(1) == 1 {
+		return "", errors.New("timeout")
+	}
+	return u.fake.Act(ctx, m, key, since, s)
 }

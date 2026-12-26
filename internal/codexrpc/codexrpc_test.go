@@ -651,7 +651,7 @@ func TestConcurrentMultiThreadTurnAndFailClosedApprovals(t *testing.T) {
 		if len(rep.Findings) != 1 || rep.Findings[0].File != fmt.Sprintf("pkg/%s.go", rep.ThreadID) {
 			t.Fatalf("review %d: unexpected findings: %+v", i, rep.Findings)
 		}
-		if rep.TotalTokens <= 0 || rep.InputTokens <= 0 || rep.OutputTokens <= 0 {
+		if rep.Tokens <= 0 {
 			t.Fatalf("review %d: expected non-zero token counts, got %+v", i, rep)
 		}
 		if len(rep.BlockedApprovals) != 6 {

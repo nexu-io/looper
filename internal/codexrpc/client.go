@@ -969,9 +969,7 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 	trace = append(trace, fmt.Sprintf("-> %s (thread=%s)", MethodThreadUnsubscribe, threadID))
 	report.ProtocolTrace = trace
 	if turnRes.TokenUsage != nil {
-		report.InputTokens = turnRes.TokenUsage.Total.InputTokens
-		report.OutputTokens = turnRes.TokenUsage.Total.OutputTokens
-		report.TotalTokens = turnRes.TokenUsage.Total.TotalTokens
+		report.Tokens = turnRes.TokenUsage.Total.Fresh()
 	}
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report, nil

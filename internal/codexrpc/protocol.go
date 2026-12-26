@@ -303,6 +303,9 @@ type TokenUsageBreakdown struct {
 	TotalTokens           int64 `json:"totalTokens"`
 }
 
+// Fresh leaves out what was read from the cache: every call of a turn sends the whole thread again.
+func (b TokenUsageBreakdown) Fresh() int64 { return b.TotalTokens - b.CachedInputTokens }
+
 // ThreadTokenUsage matches ThreadTokenUsage in v2/ThreadTokenUsageUpdatedNotification.json.
 type ThreadTokenUsage struct {
 	Total              TokenUsageBreakdown `json:"total"`
