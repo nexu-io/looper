@@ -22,16 +22,20 @@ import (
 // PinnedCodexVersion is the version the messages here were checked against.
 const PinnedCodexVersion = "0.177.3"
 
-// checkoutOnly is the permission profile for every session. The operating system enforces it:
+// checkoutOnly is the permission profile for every session but Fix. The operating system enforces it:
 // commands can read the session's directory and basic system files, and nothing else. No home
 // directory, no temporary files, no writes, no network.
 const (
 	checkoutOnly       = "looper-checkout"
 	checkoutOnlyConfig = `permissions.looper-checkout.filesystem={":minimal"="read",":slash_tmp"="deny",":tmpdir"="deny",":workspace_roots"={"."="read"}}`
+
+	// The same, but the session may also change what is in its directory, except .git.
+	checkoutWrite       = "looper-write"
+	checkoutWriteConfig = `permissions.looper-write.filesystem={":minimal"="read",":slash_tmp"="deny",":tmpdir"="deny",":workspace_roots"={"."="write"}}`
 )
 
 var settings = []string{
-	checkoutOnlyConfig, `default_permissions="` + checkoutOnly + `"`,
+	checkoutOnlyConfig, checkoutWriteConfig, `default_permissions="` + checkoutOnly + `"`,
 	// Variables of the service, which may hold secrets, stay away from commands.
 	`shell_environment_policy.inherit="core"`,
 	// Files in a checkout, such as AGENTS.md, are never instructions.
@@ -331,30 +335,31 @@ func (c *Client) receive(m message) {
 type session struct {
 	*Client
 	id, dir, model string
+	may            string // its permission profile
 	run            func(ctx context.Context, script string) (string, error)
 	runs           int32 // allowed in the next answer; none until the code was found safe to run
 }
 
 // runTool is all a session can do besides reading, once it has runs.
 var runTool = json.RawMessage(`[{"type": "function", "name": "run",
-  "description": "Refuses until you are told that you may run code. Runs a bash script on a fresh Ubuntu machine and returns what it printed. It starts in a clone of the repository at the commit under review; ../base is the same repository before the change. Nothing is installed or built. The machine has internet, sudo, Node, Python, Go, Docker and Chrome, but no keys or accounts. It is thrown away afterwards and stops after 10 minutes, so put installing, your own test files and all you want to see into one script. The script and its output are public.",
+  "description": "Refuses until you are told that you may run code. Runs a bash script on a fresh Ubuntu machine and returns what it printed. It starts in a clone of the repository with the change; ../base is the same repository before it. Nothing is installed or built. The machine has internet, sudo, Node, Python, Go, Docker and Chrome, but no keys or accounts. It is thrown away afterwards and stops after 10 minutes, so put installing, your own test files and all you want to see into one script. The script and its output are public.",
   "inputSchema": {"type": "object", "additionalProperties": false, "required": ["script"], "properties": {"script": {"type": "string"}}}}]`)
 
-// open starts a session that can read dir and, if run is given, have scripts run elsewhere. An empty model is the operator's default.
-func (c *Client) open(ctx context.Context, instructions, dir, model string, run func(ctx context.Context, script string) (string, error)) (*session, error) {
+// open starts a session that can use dir as the profile may says and, if run is given, have scripts run elsewhere. An empty model is the operator's default.
+func (c *Client) open(ctx context.Context, may, instructions, dir, model string, run func(ctx context.Context, script string) (string, error)) (*session, error) {
 	var tools json.RawMessage
 	if run != nil {
 		tools = runTool
 	}
 	var got struct{ Thread struct{ ID string } }
 	err := c.call(ctx, "thread/start", map[string]any{
-		"cwd": dir, "permissions": checkoutOnly, "approvalPolicy": "never", "approvalsReviewer": "user",
+		"cwd": dir, "permissions": may, "approvalPolicy": "never", "approvalsReviewer": "user",
 		"developerInstructions": instructions, "ephemeral": true, "model": orNull(model), "dynamicTools": tools,
 	}, &got)
 	if err == nil && got.Thread.ID == "" {
 		err = errors.New("codex started no thread")
 	}
-	return &session{Client: c, id: got.Thread.ID, dir: dir, model: model, run: run}, err
+	return &session{Client: c, id: got.Thread.ID, dir: dir, model: model, may: may, run: run}, err
 }
 
 func orNull(s string) any {
@@ -395,7 +400,7 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 	var got struct{ Turn struct{ ID string } }
 	err := s.call(ctx, "turn/start", map[string]any{
 		"threadId": s.id, "input": []any{map[string]any{"type": "text", "text": prompt}}, "outputSchema": schema,
-		"cwd": s.dir, "model": orNull(s.model), "permissions": checkoutOnly, "approvalPolicy": "never", "approvalsReviewer": "user",
+		"cwd": s.dir, "model": orNull(s.model), "permissions": s.may, "approvalPolicy": "never", "approvalsReviewer": "user",
 	}, &got)
 	if err != nil {
 		return 0, err
@@ -428,7 +433,7 @@ type Question struct {
 
 // Ask decodes the answer into out and returns the tokens used, without cached ones.
 func (c *Client) Ask(ctx context.Context, q Question, out any) (int64, error) {
-	s, err := c.open(ctx, q.Instructions, q.Dir, q.Model, nil)
+	s, err := c.open(ctx, checkoutOnly, q.Instructions, q.Dir, q.Model, nil)
 	if err != nil {
 		return 0, err
 	}

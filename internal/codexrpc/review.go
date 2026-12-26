@@ -95,7 +95,7 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
-	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model, req.Run)
+	s, err := c.open(ctx, checkoutOnly, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model, req.Run)
 	if err != nil {
 		return nil, 0, err
 	}

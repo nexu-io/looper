@@ -21,7 +21,7 @@ type Present struct {
 	Head   string            // the current commit of a pull request
 
 	Requests []string // what may be done to it on GitHub
-
+	MayFix   bool     // whether a change can be written for it
 }
 
 const (
@@ -72,6 +72,9 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	acts := []string{"note"}
 	if m.Number != 0 {
 		acts = append(acts, "review")
+	}
+	if present.MayFix {
+		acts = append(acts, "fix")
 	}
 	if len(present.Requests) > 0 {
 		acts = append(acts, "github")

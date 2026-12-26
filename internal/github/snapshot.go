@@ -90,6 +90,7 @@ type IssueSummary struct {
 type IssueView struct {
 	IssueSummary
 	Setup
+	Body       string      `json:"-"` // the model that looks after it has read it as a fact
 	RepoLabels []Label     `json:"repositoryLabels"`
 	Milestones []Milestone `json:"repositoryMilestones"`
 }
@@ -370,7 +371,7 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	if err != nil {
 		return nil, fmt.Errorf("get issue: %w", err)
 	}
-	v := &IssueView{IssueSummary: issueSummary(it)}
+	v := &IssueView{IssueSummary: issueSummary(it), Body: it.GetBody()}
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}

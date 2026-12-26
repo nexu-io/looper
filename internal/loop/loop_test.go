@@ -34,6 +34,7 @@ type fake struct {
 	actOff  bool
 	base    string
 	draft   bool
+	issue   bool           // it is no pull request
 	unheard []ledger.Fact  // on GitHub, but no event has told it yet
 	agreed  string         // the commit a person approves
 	noMerge bool           // people merge into this branch
@@ -86,7 +87,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -621,6 +622,60 @@ func TestTheGate(t *testing.T) {
 }
 
 // All matters of a repository share one limit, counted on the UTC day a step is carried out.
+// A fix is paid for once, whatever comes of it, and only for an open issue.
+func TestAFixIsWrittenOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pull, closed, off bool
+		calls             int
+		result            func() (bool, string, error)
+		runs              int
+		want              string
+	}{
+		"opened":       {calls: 60, result: func() (bool, string, error) { return true, "opened #9", nil }, runs: 1, want: "did-fix"},
+		"nothing to":   {calls: 60, result: func() (bool, string, error) { return false, "no fix: it works", nil }, runs: 1, want: kindNotDone},
+		"failed":       {calls: 60, result: func() (bool, string, error) { return false, "", errors.New("502") }, runs: 1, want: kindNotDone},
+		"no calls":     {calls: 3, want: kindNotDone},
+		"pull request": {calls: 60, pull: true, want: kindNotDone},
+		"closed":       {calls: 60, closed: true, want: kindNotDone},
+		"turned off":   {calls: 60, off: true, want: kindNotDone},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				f.issue, f.open = !tc.pull, !tc.closed
+				f.judge = func(_ ledger.Matter, nth int, _ string) (Judgment, error) {
+					if nth > 1 {
+						return Judgment{}, nil
+					}
+					return Judgment{Steps: []Step{{Action: "fix", Text: "the brief"}}}, nil
+				}
+				l, runs := f.loop(), 0
+				l.CallsPerHour = tc.calls
+				if !tc.off {
+					l.Fix = func(_ context.Context, m ledger.Matter, brief string) (bool, string, error) {
+						if runs++; brief != "the brief" || m != pr {
+							t.Errorf("%s: %q", m, brief)
+						}
+						return tc.result()
+					}
+				}
+				quietRepo(f)
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				f.add(l, pr, "c1", "comment", "it is broken")
+				time.Sleep(time.Hour / 2)
+				if runs != tc.runs || f.count(pr, tc.want) != 1 {
+					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
+				}
+				cancel()
+				l.Wait()
+			})
+		})
+	}
+}
+
 func TestPublicStepsPerDay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)

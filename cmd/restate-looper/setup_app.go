@@ -27,9 +27,10 @@ import (
 type setup struct {
 	org, name, webhookURL, callbackURL, out string
 
-	port int
-	api  *gh.Client
-	say  io.Writer
+	fixer bool
+	port  int
+	api   *gh.Client
+	say   io.Writer
 }
 
 func runSetupApp(args []string) error {
@@ -39,6 +40,7 @@ func runSetupApp(args []string) error {
 	fs.StringVar(&s.name, "name", "looper-rsi", "Name of the GitHub App")
 	fs.StringVar(&s.webhookURL, "webhook-url", "", "Public address for webhooks, e.g. https://looper.example.com")
 	fs.StringVar(&s.callbackURL, "callback-url", "", "Where your browser reaches this program, if not at http://127.0.0.1:<port>/callback")
+	fs.BoolVar(&s.fixer, "fixer", false, "Create the App that only opens pull requests with fixes (serve --fix-as); needs no --webhook-url")
 	fs.IntVar(&s.port, "port", 18990, "Local port to listen on")
 	fs.StringVar(&s.out, "out", ghclient.DefaultAppPath(), "Where to save the App's credentials")
 	if err := fs.Parse(args); err != nil {
@@ -51,6 +53,12 @@ func runSetupApp(args []string) error {
 
 // manifest is what the App asks for, in GitHub's words.
 func (s *setup) manifest() (map[string]any, error) {
+	if s.fixer {
+		return map[string]any{
+			"name": s.name, "url": "https://github.com/nexu-io/looper", "public": false, "redirect_url": s.callbackURL,
+			"default_permissions": map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
+		}, nil
+	}
 	u, err := url.Parse(s.webhookURL)
 	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("--webhook-url must be an http(s) address, not %q", s.webhookURL)

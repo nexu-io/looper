@@ -111,4 +111,9 @@ func TestSetupAppWantsAWebhookAddress(t *testing.T) {
 	if err != nil || m["hook_attributes"].(map[string]any)["url"] != "https://x/webhooks/github" {
 		t.Error(m, err)
 	}
+	// The one that only opens pull requests asks for nothing more, and hears nothing.
+	m, err = (&setup{fixer: true}).manifest()
+	if err != nil || len(m["default_permissions"].(map[string]string)) != 3 || m["hook_attributes"] != nil || m["default_events"] != nil {
+		t.Error(m, err)
+	}
 }
