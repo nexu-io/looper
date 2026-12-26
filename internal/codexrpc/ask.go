@@ -37,6 +37,9 @@ func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) 
 	if err != nil {
 		return 0, err
 	}
+	for _, b := range res.BlockedApprovals {
+		fmt.Printf("[codex] refused in %s: %s\n", req.Cwd, b.Command)
+	}
 	var tokens int64
 	if res.TokenUsage != nil {
 		tokens = res.TokenUsage.Total.TotalTokens
