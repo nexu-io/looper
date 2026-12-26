@@ -67,7 +67,7 @@ Usage:
 
 Examples:
   restate-looper setup-app --org nexu-io --name looper-rsi --webhook-url https://looper.example.com --port 18990 --out ~/.restate-looper/secrets/github-app.json
-  restate-looper serve --repos nexu-io/looper --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true --live-codex=false
+  restate-looper serve --repos nexu-io/looper --restate-ingress http://127.0.0.1:8080 --app-creds ~/.restate-looper/secrets/github-app.json --shadow=true
 `)
 }
 
@@ -127,16 +127,18 @@ func runServe(args []string) error {
 	}
 	defer rt.Close()
 
-	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
-	if rt.CodexClient != nil {
-		restateobj.BindSteward(restateSrv, newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash))
-	} else {
-		return errors.New("serve needs --live-codex=true: the model decides what to do")
-	}
 	forwarder := newEventForwarder(*restateIngress)
 	forwarder.repos = map[string]bool{}
 	for _, slug := range strings.Split(*repos, ",") {
 		forwarder.repos[strings.ToLower(strings.TrimSpace(slug))] = true
+	}
+	restateSrv := restateobj.BindObjects(server.NewRestate(), rt.Ledger, rt.Limiter)
+	if rt.CodexClient != nil {
+		steward := newSteward(rt, *policiesDir, *model, *workDir, restateobj.AcquireReq{Tokens: 1, Capacity: *rlCapacity, RefillPerHour: *rlRefill}, policyHash)
+		steward.Manages = func(repo string) bool { return forwarder.repos[strings.ToLower(repo)] }
+		restateobj.BindSteward(restateSrv, steward)
+	} else {
+		return errors.New("serve needs --live-codex=true: the model decides what to do")
 	}
 	webhookHandler := newWebhookHandler(forwarder, effectiveSecret)
 	webhookHTTP := &http.Server{

@@ -98,9 +98,10 @@ type Steward struct {
 	Snapshot    func(ctx context.Context, owner, repo string) (*ghclient.RepoSnapshot, error)
 	Permission  func(ctx context.Context, owner, repo, login string) (string, error)
 	Decide      DecideFn
-	Dir         string        // journal files for humans
-	Batch       time.Duration // how long to gather events before deciding; 0 means 20s
-	Retry       time.Duration // wait after a failure; 0 means 10m
+	Manages     func(repo string) bool // false stops the timers of a repo no longer configured; nil means all
+	Dir         string                 // journal files for humans
+	Batch       time.Duration          // how long to gather events before deciding; 0 means 20s
+	Retry       time.Duration          // wait after a failure; 0 means 10m
 	LimitBucket string
 	PolicyHash  string      // a new review policy makes old commits reviewable again
 	Limit       *AcquireReq // shared model quota; nil means none
@@ -169,6 +170,19 @@ func (s *Steward) Think(ctx restate.ObjectContext, w wake) error {
 	owner, repo, ok := strings.Cut(repoKey, "/")
 	if !ok {
 		return restate.TerminalErrorf("bad steward key %q", repoKey)
+	}
+	if s.Manages != nil {
+		managed, err := restate.Run(ctx, func(restate.RunContext) (bool, error) { return s.Manages(repoKey), nil }, restate.WithName("managed"))
+		if err != nil {
+			return err
+		}
+		if !managed {
+			// Keep the memory: once configured again, the next event resumes it.
+			st.Turn++
+			st.Queued = false
+			restate.Set(ctx, stewardStateKey, st)
+			return nil
+		}
 	}
 	// next ends this turn. With hold, new events wait for that wake-up instead of causing an earlier one.
 	next := func(delay time.Duration, hold bool) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,6 +150,51 @@ func TestE2EStewardLateResultForOldCommit(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatal("a review for a commit that is no longer the head was not reported as stale")
+}
+
+func TestE2EStewardStopsForRemovedRepo(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var managed atomic.Bool
+	var decisions atomic.Int32
+	steward := &restateobj.Steward{
+		Dir: t.TempDir(), Batch: 50 * time.Millisecond, Retry: 50 * time.Millisecond,
+		Manages: func(string) bool { return managed.Load() },
+		Snapshot: func(context.Context, string, string) (*ghclient.RepoSnapshot, error) {
+			return &ghclient.RepoSnapshot{}, nil
+		},
+		// A failed decision schedules the next one after Retry, so timers fire quickly here.
+		Decide: func(context.Context, restateobj.DecideInput) (restateobj.Decision, int64, error) {
+			decisions.Add(1)
+			return restateobj.Decision{}, 0, errors.New("not now")
+		},
+	}
+	managed.Store(true)
+	ingress, stop := startRestateTestEnv(t, ctx, requireRestateServerBin(t), approvingLedger(t), restateobj.NewRateLimiter(), steward)
+	defer stop()
+	send := func(id string) {
+		mustPostJSON(t, ctx, ingress+"/Steward/o%2Fr/OnEvent", id, restateobj.Signal{DeliveryID: id, Event: "issues"}, nil)
+	}
+	waitPast := func(n int32) {
+		for decisions.Load() <= n {
+			if ctx.Err() != nil {
+				t.Fatalf("still at %d decisions", decisions.Load())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	send("1")
+	waitPast(2)
+	managed.Store(false)
+	time.Sleep(500 * time.Millisecond) // let a decision already under way finish
+	before := decisions.Load()
+	time.Sleep(time.Second)
+	if got := decisions.Load(); got != before {
+		t.Fatalf("a removed repository kept deciding: %d -> %d", before, got)
+	}
+	managed.Store(true)
+	send("2")
+	waitPast(before)
 }
 
 // approvingLedger reviews a PR whose head is always "abc" and approves it.
