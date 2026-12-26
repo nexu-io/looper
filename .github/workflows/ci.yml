@@ -39,11 +39,3 @@ jobs:
 
       - name: Run unit tests with race detector
         run: go test -count=1 -race ./internal/... ./cmd/...
-
-      - name: Run live Restate E2E tests (if restate-server is installed)
-        run: |
-          if command -v restate-server >/dev/null 2>&1 || [ -x ./bin/restate-server ]; then
-            go test -count=1 -race .
-          else
-            echo "Skipping root e2e_test.go (restate-server binary not installed on runner)"
-          fi

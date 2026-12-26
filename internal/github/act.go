@@ -54,15 +54,16 @@ func (c *Client) Login() string {
 	return c.appCreds.Slug + "[bot]"
 }
 
-// CommentOnce posts body unless a recent comment already carries key, so a retry after a lost
-// response does not post twice.
-func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int, key, body string) (string, error) {
+// CommentOnce posts body unless a comment made after since already carries key, so a retry after
+// a lost response does not post twice.
+func (c *Client) CommentOnce(ctx context.Context, owner, repo string, number int, key string, since time.Time, body string) (string, error) {
 	if !c.CanAct(owner + "/" + repo) {
 		return "", fmt.Errorf("%w: commenting in %s/%s", ErrWriteBlocked, owner, repo)
 	}
 	marker := "<!-- looper:" + key + " -->"
 	recent, _, err := c.writeGH.Issues.ListComments(ctx, owner, repo, number, &gh.IssueListCommentsOptions{
-		Since: gh.Ptr(time.Now().Add(-24 * time.Hour)), ListOptions: gh.ListOptions{PerPage: 100},
+		Since:       gh.Ptr(since.Add(-time.Minute)), // clocks differ a little
+		ListOptions: gh.ListOptions{PerPage: 100},
 	})
 	if err != nil {
 		return "", fmt.Errorf("check for an earlier comment: %w", err)
@@ -141,23 +142,4 @@ func (c *Client) labels(ctx context.Context, owner, repo string) ([]Label, error
 		}
 		opts.Page = resp.NextPage
 	}
-}
-
-// issueComments returns the repo's 100 newest issue and PR comments, oldest first, by number.
-func (c *Client) issueComments(ctx context.Context, owner, repo string) (map[int][]CommentSummary, error) {
-	page, _, err := c.gh.Issues.ListComments(ctx, owner, repo, 0, &gh.IssueListCommentsOptions{
-		Sort: gh.Ptr("created"), Direction: gh.Ptr("desc"), ListOptions: gh.ListOptions{PerPage: 100},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("list recent comments: %w", err)
-	}
-	out := map[int][]CommentSummary{}
-	for _, cm := range slices.Backward(page) {
-		var n int
-		if _, err := fmt.Sscanf(cm.GetIssueURL()[strings.LastIndex(cm.GetIssueURL(), "/")+1:], "%d", &n); err != nil {
-			continue
-		}
-		out[n] = append(out[n], CommentSummary{ID: cm.GetID(), Author: cm.GetUser().GetLogin(), Body: clip(cm.GetBody(), snapshotBody), CreatedAt: cm.GetCreatedAt().Time})
-	}
-	return out, nil
 }

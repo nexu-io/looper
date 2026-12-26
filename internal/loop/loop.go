@@ -1,0 +1,399 @@
+// Package loop wakes a model when a matter needs a look, and carries out what it decides.
+//
+//	new fact, or time is up -> model judges -> the gate acts -> both are recorded as facts
+//
+// A repository, a pull request and an issue are all matters and run through the same code.
+// Everything here is worked out from the ledger, so a restart only has to read it again.
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"restate-looper/internal/ledger"
+)
+
+// Step is one thing the model wants done.
+type Step struct {
+	Action string   `json:"action"`
+	To     string   `json:"to,omitempty"` // for note: "repo" or a number
+	Why    string   `json:"why"`
+	Text   string   `json:"text"`
+	Labels []string `json:"labels,omitempty"` // for label; a leading "-" removes
+}
+
+// Judgment is the model's answer each time it looks at a matter.
+type Judgment struct {
+	Assessment       string   `json:"assessment"`
+	Steps            []Step   `json:"steps"`
+	WaitingFor       []string `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
+	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
+	Through          string   `json:"through"`          // set by code: the last fact it could know of
+	Tokens           int64    `json:"tokens"`           // set by code
+}
+
+// Kinds of facts written here. The rest come from channels.
+const (
+	kindJudgment     = "judgment"
+	kindFailed       = "judgment-failed"
+	kindNote         = "note"
+	kindNotDone      = "not-done"
+	kindReviewAsked  = "review-asked"
+	kindReviewRun    = "review-run" // written before paying for it
+	kindReview       = "review"
+	kindReviewFailed = "review-failed"
+	didPrefix        = "did-" // a step the public can see
+)
+
+// Loop looks after every matter of the listed repositories.
+type Loop struct {
+	Ledger *ledger.Ledger
+	Repos  []string // lowercase owner/repo
+	World  World
+	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
+	Review Reviewer
+
+	Batch        time.Duration // lets a burst of events become one judgment
+	Retry        time.Duration // wait after a failure
+	CallsPerHour int           // model calls for all matters together; a review counts twice
+	PublicPerDay int           // public steps per repository and UTC day
+
+	ctx     context.Context
+	mu      sync.Mutex
+	alarms  map[ledger.Matter]*time.Timer
+	busy    map[ledger.Matter]lock
+	reviews map[string]bool // running now, by the ID of the fact that asked
+	waking  sync.Mutex
+	public  lock // around counting, acting and recording
+	slots   lock
+	work    sync.WaitGroup
+}
+
+// lock lets as many in as it has room for. Waiting for it ends with ctx.
+type lock chan struct{}
+
+func (l lock) take(ctx context.Context) bool {
+	select {
+	case l <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (l lock) free() { <-l }
+
+const (
+	minCheck   = 30 * time.Minute
+	maxCheck   = 24 * time.Hour
+	staleAfter = time.Hour // a step this old is judged again instead of carried out late
+)
+
+// Start picks up everything the ledger says is unfinished. Work stops when ctx ends; Wait
+// returns when it has.
+func (l *Loop) Start(ctx context.Context) error {
+	l.ctx = ctx
+	l.alarms, l.busy, l.reviews = map[ledger.Matter]*time.Timer{}, map[ledger.Matter]lock{}, map[string]bool{}
+	l.slots, l.public = make(lock, 4), make(lock, 1)
+	for _, repo := range l.Repos {
+		matters, err := l.Ledger.Matters(repo)
+		if err != nil {
+			return err
+		}
+		for _, m := range matters {
+			if err := l.Wake(m); err != nil { // one damaged folder must not stop the rest
+				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (l *Loop) Wait() { l.work.Wait() }
+
+// Wake sets the matter's alarm from its facts. Call it whenever a fact was added.
+func (l *Loop) Wake(m ledger.Matter) error {
+	l.waking.Lock() // otherwise an older reading could replace a newer alarm
+	defer l.waking.Unlock()
+	st, err := l.load(m)
+	if err != nil {
+		return err
+	}
+	for _, asked := range st.openReviews() {
+		l.startReview(m, asked)
+	}
+	l.alarm(m, l.due(m, st))
+	return nil
+}
+
+func (l *Loop) alarm(m ledger.Matter, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if t := l.alarms[m]; t != nil {
+		t.Stop()
+		delete(l.alarms, m)
+	}
+	if at.IsZero() || l.ctx.Err() != nil {
+		return
+	}
+	if l.busy[m] == nil {
+		l.busy[m] = make(lock, 1)
+	}
+	busy := l.busy[m]
+	l.alarms[m] = time.AfterFunc(time.Until(at), func() {
+		l.goDo(func() {
+			if !busy.take(l.ctx) {
+				return
+			}
+			again, err := l.look(m)
+			busy.free()
+			if err != nil && l.ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				again = time.Now().Add(l.Retry)
+			}
+			if !again.IsZero() {
+				l.alarm(m, again)
+			} else if err := l.Wake(m); err != nil {
+				fmt.Fprintf(os.Stderr, "[loop] %s: %v\n", m, err)
+				l.alarm(m, time.Now().Add(l.Retry))
+			}
+		})
+	})
+}
+
+func (l *Loop) goDo(f func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ctx.Err() != nil {
+		return
+	}
+	l.work.Add(1)
+	go func() { defer l.work.Done(); f() }()
+}
+
+// state is what the ledger says about one matter.
+type state struct {
+	entries []ledger.Entry
+	last    *Judgment
+	lastAt  ledger.Entry
+	news    []ledger.Fact // recorded since the last judgment looked
+	failed  time.Time     // the latest failed judgment since then
+}
+
+func (l *Loop) load(m ledger.Matter) (*state, error) {
+	entries, err := l.Ledger.Entries(m)
+	if err != nil {
+		return nil, err
+	}
+	st := &state{entries: entries}
+	from := 0
+	for i, e := range slices.Backward(entries) {
+		if e.Kind != kindJudgment {
+			continue
+		}
+		if st.last, err = l.readJudgment(m, e); err != nil {
+			return nil, err
+		}
+		st.lastAt = e
+		// Facts recorded while it was thinking come before it, but it did not see them.
+		from = i
+		for from > 0 && entries[from-1].Name > st.last.Through {
+			from--
+		}
+		break
+	}
+	for _, e := range entries[from:] {
+		if e.Kind == kindFailed {
+			st.failed = e.Seen
+			continue
+		}
+		f, err := l.Ledger.Read(m, e)
+		if err != nil {
+			return nil, err
+		}
+		if !f.Quiet {
+			st.news = append(st.news, f)
+		}
+	}
+	return st, nil
+}
+
+func (l *Loop) readJudgment(m ledger.Matter, e ledger.Entry) (*Judgment, error) {
+	f, err := l.Ledger.Read(m, e)
+	if err != nil {
+		return nil, err
+	}
+	j := &Judgment{}
+	if err := json.Unmarshal([]byte(f.Text), j); err != nil {
+		return nil, fmt.Errorf("%s: %w", e.Name, err)
+	}
+	return j, nil
+}
+
+func (st *state) has(id string) bool {
+	return slices.ContainsFunc(st.entries, func(e ledger.Entry) bool { return e.ID == id })
+}
+
+func stepID(judgment string, i int) string { return fmt.Sprintf("%s.%d", judgment, i) }
+
+// unfinished lists the last judgment's steps without a recorded outcome.
+func (st *state) unfinished() (out []int) {
+	if st.last != nil {
+		for i := range st.last.Steps {
+			if !st.has(stepID(st.lastAt.ID, i)) {
+				out = append(out, i)
+			}
+		}
+	}
+	return out
+}
+
+func isCI(kind string) bool { return strings.HasPrefix(kind, "ci-") }
+
+// wakes says whether a fact is worth a judgment now. Only CI results can be waited out.
+func (st *state) wakes(f ledger.Fact) bool {
+	return st.last == nil || !isCI(f.Kind) || slices.Contains(st.last.WaitingFor, f.Kind)
+}
+
+// due is when the matter needs the model next; zero is never.
+func (l *Loop) due(m ledger.Matter, st *state) time.Time {
+	if len(st.unfinished()) > 0 {
+		return time.Now()
+	}
+	var at time.Time
+	if m.Number == 0 && st.last == nil {
+		at = time.Now() // a repository nobody has looked at yet
+	}
+	if i := slices.IndexFunc(st.news, st.wakes); i >= 0 && at.IsZero() {
+		at = st.news[i].Seen.Add(l.Batch)
+	}
+	if st.last != nil && st.last.NextCheckMinutes > 0 {
+		check := st.lastAt.Seen.Add(min(max(time.Duration(st.last.NextCheckMinutes)*time.Minute, minCheck), maxCheck))
+		if at.IsZero() || check.Before(at) {
+			at = check
+		}
+	}
+	if again := st.failed.Add(l.Retry); !st.failed.IsZero() && !at.IsZero() && again.After(at) {
+		at = again
+	}
+	return at
+}
+
+// look finishes what was left over and then, if it is time, takes one judgment. A time means
+// come back then whatever the ledger says.
+func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
+	st, err := l.load(m)
+	if err != nil {
+		return again, err
+	}
+	if len(st.unfinished()) > 0 {
+		return again, l.finish(m, st)
+	}
+	if at := l.due(m, st); at.IsZero() || at.After(time.Now()) {
+		return again, nil
+	}
+	if !l.slots.take(l.ctx) {
+		return again, l.ctx.Err()
+	}
+	defer l.slots.free()
+	if ok, err := l.affordable(1); err != nil || !ok {
+		return time.Now().Add(l.Retry), err
+	}
+	var through string
+	if n := len(st.entries); n > 0 {
+		through = st.entries[n-1].Name
+	}
+	prompt, err := l.prompt(m, st)
+	if err != nil {
+		return again, err // GitHub could not be read; nothing was spent
+	}
+	j, tokens, err := l.judge(m, prompt)
+	if l.ctx.Err() != nil {
+		return again, l.ctx.Err() // shutting down is not a failure of the model
+	}
+	// The number of facts only grows, so two judgments never share an ID, whatever the clock says.
+	id := fmt.Sprintf("%s-%d", strconv.FormatInt(time.Now().Unix(), 36), len(st.entries))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[loop] %s: judgment failed: %v\n", m, err)
+		return again, l.record(m, ledger.Fact{ID: id, Kind: kindFailed, Quiet: true, Text: err.Error()})
+	}
+	if m.Number == 0 && j.NextCheckMinutes <= 0 {
+		j.NextCheckMinutes = int(maxCheck / time.Minute) // a repository is never over
+	}
+	j.Through, j.Tokens = through, tokens
+	raw, err := json.MarshalIndent(j, "", " ")
+	if err != nil {
+		return again, err
+	}
+	if err := l.record(m, ledger.Fact{ID: id, Kind: kindJudgment, Quiet: true, Text: string(raw)}); err != nil {
+		return again, err
+	}
+	fmt.Printf("[loop] %s: %d new facts -> %d steps, %d tokens\n", m, len(st.news), len(j.Steps), tokens)
+	if st, err = l.load(m); err != nil {
+		return again, err
+	}
+	return again, l.finish(m, st)
+}
+
+// judge turns a panic into an error, so one bad answer cannot restart the process forever.
+func (l *Loop) judge(m ledger.Matter, prompt string) (j Judgment, tokens int64, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("panic: %v", p)
+		}
+	}()
+	return l.Judge(l.ctx, m, prompt)
+}
+
+func (l *Loop) record(m ledger.Matter, f ledger.Fact) error {
+	f.Source, f.By = "looper", "looper"
+	if f.At.IsZero() {
+		f.At = time.Now().UTC()
+	}
+	_, err := l.Ledger.Add(m, f)
+	return err
+}
+
+// count adds up the facts of the given kinds recorded since then.
+func (l *Loop) count(repos []string, since time.Time, weight func(kind string) int) (n int, err error) {
+	for _, repo := range repos {
+		matters, err := l.Ledger.Matters(repo)
+		if err != nil {
+			return 0, err
+		}
+		for _, m := range matters {
+			entries, err := l.Ledger.Entries(m)
+			if err != nil {
+				return 0, err
+			}
+			for _, e := range slices.Backward(entries) {
+				if e.Seen.Before(since) {
+					break
+				}
+				n += weight(e.Kind)
+			}
+		}
+	}
+	return n, nil
+}
+
+// affordable reports whether the hourly budget has room for n more model calls.
+func (l *Loop) affordable(n int) (bool, error) {
+	used, err := l.count(l.Repos, time.Now().Add(-time.Hour), func(kind string) int {
+		switch kind {
+		case kindJudgment, kindFailed:
+			return 1
+		case kindReviewRun:
+			return 2
+		}
+		return 0
+	})
+	return used+n <= l.CallsPerHour, err
+}

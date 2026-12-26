@@ -3,15 +3,49 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	ghclient "restate-looper/internal/github"
+	"restate-looper/internal/ledger"
 )
+
+const slug = "nexu-io/looper"
+
+func newTestChannel(t *testing.T) (*channel, *[]string) {
+	t.Helper()
+	l, err := ledger.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var woken []string
+	return &channel{ledger: l, self: "looper[bot]", repos: map[string]bool{slug: true}, wake: func(m ledger.Matter) error {
+		woken = append(woken, m.String())
+		return nil
+	}}, &woken
+}
+
+func factsOf(t *testing.T, c *channel, n int) (out []ledger.Fact) {
+	t.Helper()
+	m := ledger.Matter{Repo: slug, Number: n}
+	es, err := c.ledger.Entries(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		f, err := c.ledger.Read(m, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, f)
+	}
+	return out
+}
 
 type fakeDeliveries struct{ all []ghclient.Delivery }
 
@@ -29,32 +63,18 @@ func (f *fakeDeliveries) DeliveryPayload(_ context.Context, id int64) (json.RawM
 	if id == 40 {
 		return nil, ghclient.ErrNoPayload
 	}
-	return json.RawMessage(fmt.Sprintf(`{"action":"opened","pull_request":{"number":%d,"head":{"sha":"abc"}},"repository":{"full_name":"nexu-io/looper"}}`, id)), nil
+	return json.RawMessage(fmt.Sprintf(`{"action":"synchronize","pull_request":{"number":%d,"head":{"sha":"abc"}},"repository":{"full_name":"nexu-io/looper"}}`, id)), nil
 }
 
 func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	t.Parallel()
-	down := false
-	var keys []string
-	restate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if down {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		keys = append(keys, r.Header.Get("idempotency-key"))
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer restate.Close()
-
-	ctx := context.Background()
-	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	ctx, t0 := context.Background(), time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
 	cursor := filepath.Join(t.TempDir(), "cursor")
-	src := &fakeDeliveries{all: []ghclient.Delivery{
-		{ID: 1, GUID: "before-first-run", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: t0.Add(-time.Second)},
-	}}
-	fwd := newEventForwarder(restate.URL)
+	src := &fakeDeliveries{all: []ghclient.Delivery{{ID: 1, GUID: "before-first-run", Event: "pull_request", RepoID: 7, DeliveredAt: at(-1)}}}
+	c, _ := newTestChannel(t)
 	open := func() *deliveryPuller {
-		p, err := newDeliveryPuller(src, fwd, map[int64]bool{7: true}, cursor, t0)
+		p, err := newDeliveryPuller(src, c, map[int64]bool{7: true}, cursor, t0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,99 +84,128 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	if n, err := p.Poll(ctx, t0); err != nil || n != 0 {
 		t.Fatalf("first run must not replay history: n=%d err=%v", n, err)
 	}
-
-	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
 	src.all = append(src.all,
-		ghclient.Delivery{ID: 2, GUID: "other-repo", Event: "pull_request", Action: "opened", RepoID: 8, DeliveredAt: at(1)},
-		ghclient.Delivery{ID: 3, GUID: "want-closed", Event: "pull_request", Action: "closed", RepoID: 7, DeliveredAt: at(1)},
-		ghclient.Delivery{ID: 40, GUID: "no-payload", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
-		ghclient.Delivery{ID: 4, GUID: "want-a", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
-		ghclient.Delivery{ID: 5, GUID: "want-b", Event: "pull_request", Action: "synchronize", RepoID: 7, DeliveredAt: at(10)},
+		ghclient.Delivery{ID: 10, GUID: "a", Event: "pull_request", RepoID: 7, DeliveredAt: at(5)},
+		ghclient.Delivery{ID: 20, GUID: "other-repo", Event: "pull_request", RepoID: 8, DeliveredAt: at(6)},
+		ghclient.Delivery{ID: 40, GUID: "no-payload", Event: "pull_request", RepoID: 7, DeliveredAt: at(7)},
+		ghclient.Delivery{ID: 50, GUID: "b", Event: "pull_request", RepoID: 7, DeliveredAt: at(8)},
 	)
-	down = true
-	if _, err := p.Poll(ctx, at(11)); err == nil {
-		t.Fatal("expected an error while Restate is down")
+	write := c.ledger.Write
+	c.ledger.Write = func(path string, raw []byte) error {
+		if strings.Contains(path, "_b.md") {
+			return errors.New("disk full")
+		}
+		return write(path, raw)
 	}
-
-	// A new process resumes from the saved cursor and delivers what was missed.
-	down = false
-	p = open()
-	if n, err := p.Poll(ctx, at(12)); err != nil || n != 3 {
-		t.Fatalf("resume: n=%d err=%v", n, err)
+	if n, err := p.Poll(ctx, at(9)); err == nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
 	}
-	if n, err := p.Poll(ctx, at(13)); err != nil || n != 0 {
-		t.Fatalf("already seen events were sent again: n=%d err=%v", n, err)
-	}
-	if fmt.Sprint(keys) != "[want-closed want-a want-b]" {
-		t.Fatalf("unexpected events: %v", keys)
+	c.ledger.Write = write
+	if n, err := open().Poll(ctx, at(10)); err != nil || len(factsOf(t, c, 50)) != 1 || len(factsOf(t, c, 10)) != 1 || len(factsOf(t, c, 20)) != 0 {
+		t.Fatalf("after a restart the failed one is read again and nothing twice: n=%d err=%v", n, err)
 	}
 }
 
-func TestLocalServiceURL(t *testing.T) {
+func TestEventsBecomeFacts(t *testing.T) {
 	t.Parallel()
-	for in, want := range map[string]string{
-		":9080":          "http://127.0.0.1:9080",
-		"0.0.0.0:9080":   "http://127.0.0.1:9080",
-		"[::]:9080":      "http://127.0.0.1:9080",
-		"10.0.0.5:9080":  "http://10.0.0.5:9080",
-		"127.0.0.1:9080": "http://127.0.0.1:9080",
+	c, woken := newTestChannel(t)
+	const repo = `,"repository":{"full_name":"Nexu-IO/looper"}}`
+	for i, e := range []struct{ event, body string }{
+		{"pull_request", `{"action":"opened","sender":{"login":"ann"},"pull_request":{"number":7,"title":"T","body":"B","user":{"login":"ann"}}`},
+		{"issue_comment", `{"action":"created","sender":{"login":"bob"},"issue":{"number":7,"title":"T","pull_request":{}},"comment":{"id":5,"body":"please\nlook","user":{"login":"bob"},"html_url":"L"}`},
+		{"issue_comment", `{"action":"created","sender":{"login":"looper[bot]"},"issue":{"number":7,"title":"T"},"comment":{"id":6,"body":"mine","user":{"login":"looper[bot]"}}`},
+		{"issue_comment", `{"action":"edited","sender":{"login":"bob"},"issue":{"number":7},"comment":{"id":5,"body":"changed","updated_at":"2026-01-01T00:00:01Z","user":{"login":"bob"}}`},
+		{"pull_request_review_comment", `{"action":"created","sender":{"login":"bob"},"pull_request":{"number":7},"comment":{"id":5,"body":"why","path":"a.go","line":3,"user":{"login":"bob"}}`},
+		{"pull_request_review", `{"action":"submitted","sender":{"login":"bob"},"pull_request":{"number":7},"review":{"id":9,"state":"changes_requested","body":"no"}`},
+		{"pull_request", `{"action":"closed","sender":{"login":"ann"},"pull_request":{"number":7,"title":"T","closed_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T00:00:00Z"}`},
+		// A stack of pull requests can share one check run; a fork's has none.
+		{"check_run", `{"action":"completed","check_run":{"name":"lint","status":"completed","conclusion":"failure","pull_requests":[{"number":8},{"number":9}]}`},
+		{"check_suite", `{"action":"completed","check_suite":{"status":"completed","conclusion":"success","pull_requests":[]}`},
+		{"check_run", `{"action":"created","check_run":{"name":"lint","status":"in_progress","pull_requests":[{"number":8}]}`},
+		{"push", `{"ref":"refs/heads/main","commits":[{"id":"abc","message":"fix"}]`},
 	} {
-		if got, err := localServiceURL(in); err != nil || got != want {
-			t.Errorf("localServiceURL(%q) = %q, %v; want %q", in, got, err, want)
+		for range 2 { // GitHub may deliver twice
+			if ok, err := c.Receive(e.event, fmt.Sprint("guid", i), []byte(e.body+repo), time.Now()); err != nil || !ok {
+				t.Fatalf("%s: %v %v", e.event, ok, err)
+			}
 		}
 	}
-}
-
-func TestToSignalKeepsTheNewestWords(t *testing.T) {
-	t.Parallel()
-	var p eventPayload
-	raw := `{"action":"created","sender":{"login":"ann"},"issue":{"number":5,"title":"Crash"},"comment":{"body":"still broken"}}`
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
-		t.Fatal(err)
+	show := func(n int) (out []string) {
+		for _, f := range factsOf(t, c, n) {
+			out = append(out, fmt.Sprintf("%s by %s quiet=%v: %s", f.Kind, f.By, f.Quiet, f.Text))
+		}
+		return out
 	}
-	s := toSignal("issue_comment", "g", p, time.Now())
-	if s.Number != 5 || s.Text != "still broken" || s.Sender != "ann" {
-		t.Fatalf("comment signal: %+v", s)
-	}
-	p = eventPayload{}
-	if err := json.Unmarshal([]byte(`{"action":"completed","check_run":{"name":"CI","status":"completed","conclusion":"failure","pull_requests":[{"number":9}]}}`), &p); err != nil {
-		t.Fatal(err)
-	}
-	if s = toSignal("check_run", "g", p, time.Now()); s.Number != 9 || s.Text != "CI completed failure" {
-		t.Fatalf("check signal: %+v", s)
-	}
-}
-
-func TestEventsGoToTheMatterTheyBelongTo(t *testing.T) {
-	t.Parallel()
-	const pull, repo = "Matter/o%2Fr%239", "Steward/o%2Fr"
-	for _, c := range []struct{ event, payload, target, kind string }{
-		{"pull_request", `{"pull_request":{"number":9}}`, pull, ""},
-		{"issue_comment", `{"issue":{"number":9,"pull_request":{"url":"x"}},"comment":{"body":"hi"}}`, pull, ""},
-		{"issue_comment", `{"issue":{"number":9},"comment":{"body":"hi"}}`, repo, ""},
-		{"push", `{}`, repo, ""},
-		{"check_run", `{"check_run":{"status":"in_progress","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
-		{"check_run", `{"check_run":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_progress"},
-		{"check_run", `{"check_run":{"status":"completed","conclusion":"failure","pull_requests":[{"number":9}]}}`, pull, "ci_failed"},
-		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9}]}}`, pull, "ci_passed"},
-		{"check_suite", `{"check_suite":{"status":"completed","conclusion":"timed_out"}}`, repo, "ci_failed"},
+	for n, want := range map[int][]string{
+		7: {
+			"opened by ann quiet=false: T\n\nB", "comment by bob quiet=false: please\nlook", "comment by looper[bot] quiet=true: mine",
+			"comment-edited by bob quiet=false: changed", "line-comment by bob quiet=false: a.go:3\nwhy",
+			"review-submitted by bob quiet=false: changes_requested\nno", "merged by ann quiet=false: T",
+		},
+		8: {"ci-failed by  quiet=false: check_run lint completed failure", "ci-progress by  quiet=false: check_run lint in_progress"},
+		9: {"ci-failed by  quiet=false: check_run lint completed failure"},
+		0: {"ci-passed by  quiet=false: check_suite completed success", "push by  quiet=false: refs/heads/main\nabc fix"},
 	} {
-		var p eventPayload
-		if err := json.Unmarshal([]byte(c.payload), &p); err != nil {
-			t.Fatal(err)
-		}
-		s := toSignal(c.event, "g", p, time.Now())
-		to := address("o/r", p, s)
-		if _, ok := to[c.target]; !ok || len(to) != 1 || s.Kind != c.kind {
-			t.Errorf("%s %s went to %v as %q", c.event, c.payload, to, s.Kind)
+		if got := show(n); !slices.Equal(got, want) {
+			t.Errorf("#%d:\n%s", n, strings.Join(got, "\n"))
 		}
 	}
-	var p eventPayload
-	if err := json.Unmarshal([]byte(`{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9},{"number":10}]}}`), &p); err != nil {
+	if len(*woken) != 11 {
+		t.Errorf("woken %d: %v", len(*woken), *woken)
+	}
+	if ok, err := c.Receive("push", "x", []byte(`{"repository":{"full_name":"other/repo"}}`), time.Now()); ok || err != nil {
+		t.Error("recorded an event of another repository", err)
+	}
+	if _, err := c.Receive("push", "x", []byte(`{`), time.Now()); !errors.Is(err, errBadEvent) {
+		t.Error(err)
+	}
+}
+
+type fakeChanges struct {
+	since []time.Time
+	items [][2]string
+}
+
+func (f *fakeChanges) Changed(_ context.Context, _ string, since time.Time, each func(string, json.RawMessage) error) error {
+	f.since = append(f.since, since)
+	for _, it := range f.items {
+		if err := each(it[0], json.RawMessage(it[1])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestCatchUpReadsHistoryQuietlyThenOnlyWhatWasMissed(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	c, woken := newTestChannel(t)
+	src := &fakeChanges{items: [][2]string{
+		{"issue", `{"number":3,"title":"Old","body":"b","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","user":{"login":"ann"},"pull_request":{"merged_at":"2026-01-02T00:00:00Z"}}`},
+		{"comment", `{"id":5,"body":"words","issue_url":"https://x/issues/3","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T09:00:00Z","user":{"login":"bob"}}`},
+		{"line_comment", `{"id":5,"body":"why","path":"a.go","line":2,"pull_request_url":"https://x/pulls/3","user":{"login":"bob"}}`},
+	}}
+	if err := c.CatchUp(ctx, src, slug); err != nil {
 		t.Fatal(err)
 	}
-	to := address("o/r", p, toSignal("check_suite", "g", p, time.Now()))
-	if len(to) != 2 || to[pull].Number != 9 || to["Matter/o%2Fr%2310"].Number != 10 {
-		t.Errorf("one commit in two pull requests went to %v", to)
+	var kinds []string
+	for _, f := range factsOf(t, c, 3) {
+		kinds = append(kinds, f.Kind)
+	}
+	if !slices.Equal(kinds, []string{"opened", "merged", "comment", "line-comment"}) || len(*woken) != 0 {
+		t.Fatal(kinds, *woken)
+	}
+	src.items = append(src.items,
+		[2]string{"comment", `{"id":6,"body":"missed","issue_url":"https://x/issues/3","user":{"login":"bob"}}`},
+		[2]string{"comment", `{"id":5,"body":"edited","issue_url":"https://x/issues/3","updated_at":"2026-01-03T00:00:00Z","user":{"login":"bob"}}`})
+	src.items = slices.Delete(src.items, 1, 2)
+	if err := c.CatchUp(ctx, src, slug); err != nil {
+		t.Fatal(err)
+	}
+	if fs := factsOf(t, c, 3); len(fs) != 6 || fs[4].Text != "missed" || fs[5].Kind != "comment-edited" || len(*woken) != 2 {
+		t.Fatal(fs, *woken)
+	}
+	if !src.since[0].IsZero() || time.Since(src.since[1]) > 2*time.Hour {
+		t.Fatal(src.since)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestActInNeverUsesAPersonalToken(t *testing.T) {
@@ -70,7 +71,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", "hello"); err != nil || url != "first" {
+		if url, err := c.CommentOnce(ctx, "o", "r", 5, "1-5-reply", time.Now(), "hello"); err != nil || url != "first" {
 			t.Fatalf("comment: %q %v", url, err)
 		}
 	}
@@ -87,7 +88,7 @@ func TestActInAllowsOnlyCommentsAndLabels(t *testing.T) {
 		t.Fatalf("writes %q", writes)
 	}
 
-	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", "hello"); !errors.Is(err, ErrWriteBlocked) {
+	if _, err := c.CommentOnce(ctx, "o", "other", 5, "k", time.Now(), "hello"); !errors.Is(err, ErrWriteBlocked) {
 		t.Fatalf("commented in another repository: %v", err)
 	}
 	if c.CanAct("") {

@@ -20,7 +20,6 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
 		"/repos/o/r/pulls/7/comments":      `[]`,
 		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[]}`,
-		"/repos/o/r/issues/comments":       `[{"issue_url":"https://x/repos/o/r/issues/7","body":"hi","user":{"login":"ann"}},{"issue_url":"https://x/repos/o/r/issues/8","body":"other","user":{"login":"ann"}}]`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
 		"/repos/o/r/pulls":                 "[" + strings.Join([]string{merged, pr("8", "next", "o/r", "feat"), pr("9", "base-work", "o/r", "main"), pr("10", "base-work", "fork/r", "main")}, ",") + "]",
 		"/repos/o/r/pulls/8/files":         `[{"filename":"b.go"},{"filename":"c.go"}]`,
@@ -45,7 +44,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.State != "merged" || len(v.Labels) != 1 || len(v.Conversation) != 1 || v.Conversation[0].Body != "hi" || len(v.Neighbours) != 3 {
+	if v.State != "merged" || len(v.Labels) != 1 || len(v.Neighbours) != 3 {
 		t.Fatalf("view: %+v", v)
 	}
 	next, below, fork := v.Neighbours[0], v.Neighbours[1], v.Neighbours[2]
