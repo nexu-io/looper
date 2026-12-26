@@ -16,8 +16,7 @@ type RepoSnapshot struct {
 	DefaultBranch string         `json:"defaultBranch"`
 	OpenPRs       []PRState      `json:"openPullRequests"`
 	OpenIssues    []IssueSummary `json:"openIssues"`
-	Labels        []Label        `json:"labels"`              // every label that exists here
-	LabelUseFrom  int            `json:"labelUseCountedOver"` // the most recently updated issues and pull requests, closed ones too
+	Labels        []Label        `json:"labels"` // every label that exists here
 	Milestones    []Milestone    `json:"milestones"`
 	Truncated     bool           `json:"truncated"` // more open items exist than listed
 	TakenAt       time.Time      `json:"takenAt"`
@@ -87,7 +86,6 @@ type PRNeighbour struct {
 
 const (
 	snapshotItems   = 100
-	labelUsePages   = 10 // of 100
 	snapshotPRs     = 20
 	snapshotBody    = 1200
 	snapshotFiles   = 40
@@ -123,8 +121,10 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 	if s.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
-	if s.LabelUseFrom, err = c.countUses(ctx, owner, repo, s.Labels); err != nil {
-		return nil, err
+	if c.CanAct(owner + "/" + repo) {
+		if err := c.countUses(ctx, owner, repo, s.Labels); err != nil {
+			return nil, err
+		}
 	}
 	for _, it := range items {
 		if !it.IsPullRequest {

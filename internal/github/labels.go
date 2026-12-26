@@ -14,7 +14,7 @@ type Label struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Color       string `json:"color,omitempty"`
-	Uses        *int   `json:"uses,omitempty"` // issues and pull requests that have it
+	Uses        *int   `json:"uses,omitempty"` // issues and pull requests that have it, closed ones too
 }
 
 // labels lists what Looper may use, without the reserved labels, such as those that start other
@@ -54,30 +54,40 @@ func findLabel(in []Label, name string) *Label {
 	return &in[i]
 }
 
-// countUses says how many of the most recently updated issues and pull requests have each label,
-// and how many it looked at.
-func (c *Client) countUses(ctx context.Context, owner, repo string, labels []Label) (looked int, err error) {
-	for i := range labels {
-		labels[i].Uses = new(int)
-	}
-	opts := &gh.IssueListByRepoOptions{State: "all", Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: 100}}
-	for page := 1; page > 0 && page <= labelUsePages; {
-		opts.Page = page
-		items, resp, err := c.gh.Issues.ListByRepo(ctx, owner, repo, opts)
-		if err != nil {
-			return 0, fmt.Errorf("count label use: %w", err)
-		}
-		looked += len(items)
-		for _, it := range items {
-			for _, l := range it.Labels {
-				if known := findLabel(labels, l.GetName()); known != nil {
-					*known.Uses++
+const queryUses = `query($owner:String!,$repo:String!,$after:String){repository(owner:$owner,name:$repo){labels(first:100,after:$after){
+pageInfo{hasNextPage endCursor} nodes{name issues{totalCount} pullRequests{totalCount}}}}}`
+
+// countUses says how many issues and pull requests have each label, closed ones too.
+func (c *Client) countUses(ctx context.Context, owner, repo string, labels []Label) error {
+	for vars := map[string]any{"owner": owner, "repo": repo}; ; {
+		var got struct {
+			Repository struct {
+				Labels struct {
+					PageInfo struct {
+						HasNextPage bool
+						EndCursor   string
+					}
+					Nodes []struct {
+						Name                 string
+						Issues, PullRequests struct{ TotalCount int }
+					}
 				}
 			}
 		}
-		page = resp.NextPage
+		if err := c.graphQL(ctx, owner+"/"+repo, queryUses, vars, &got); err != nil {
+			return fmt.Errorf("count label use: %w", err)
+		}
+		found := got.Repository.Labels
+		for _, l := range found.Nodes {
+			if known := findLabel(labels, l.Name); known != nil {
+				known.Uses = gh.Ptr(l.Issues.TotalCount + l.PullRequests.TotalCount)
+			}
+		}
+		if !found.PageInfo.HasNextPage {
+			return nil
+		}
+		vars["after"] = found.PageInfo.EndCursor
 	}
-	return looked, nil
 }
 
 // Milestone is a milestone of the repository.
