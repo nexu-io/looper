@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -849,4 +850,43 @@ func TestFailuresAreReported(t *testing.T) {
 			t.Fatal(reported)
 		}
 	})
+}
+
+// When GitHub does not answer, it may still be about to do it. Asking again at once could do it twice.
+func TestAnUnansweredPublicStepIsNotRepeatedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{{Action: "reply"}}}, nil
+		}
+		l, w := f.loop(), &unsure{fake: f}
+		l.World = w
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() { cancel(); l.Wait() }()
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c", "comment", "")
+		pass(5 * time.Minute)
+		if w.tries.Load() != 1 {
+			t.Fatal(w.tries.Load())
+		}
+		pass(10 * time.Minute)
+		if w.tries.Load() != 2 || f.count(pr, "did-reply") != 1 {
+			t.Fatal(w.tries.Load(), f.kinds(pr))
+		}
+	})
+}
+
+type unsure struct {
+	*fake
+	tries atomic.Int32
+}
+
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, key string, since time.Time, s Step) (string, error) {
+	if u.tries.Add(1) == 1 {
+		return "", errors.New("timeout")
+	}
+	return u.fake.Act(ctx, m, key, since, s)
 }

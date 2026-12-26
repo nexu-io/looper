@@ -150,13 +150,19 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, since time.Time, step Ste
 	if errors.Is(err, ErrFinal) {
 		return notDone("failed: %v", err), nil
 	}
-	return ledger.Fact{Kind: "did-" + strings.ReplaceAll(step.Action, "_", "-"), Text: outcome}, err
+	if err != nil {
+		return ledger.Fact{}, errors.Join(errUnsure, err)
+	}
+	return ledger.Fact{Kind: "did-" + strings.ReplaceAll(step.Action, "_", "-"), Text: outcome}, nil
 }
+
+// errUnsure: GitHub may still be working on it, so look for the result later instead of asking again at once.
+var errUnsure = errors.New("no answer to a public step")
 
 // try gives GitHub three chances.
 func try[T any](l *Loop, f func() (T, error)) (out T, err error) {
 	for wait := time.Second; ; wait *= 4 {
-		if out, err = f(); err == nil || wait > 4*time.Second || errors.Is(err, ErrFinal) {
+		if out, err = f(); err == nil || wait > 4*time.Second || errors.Is(err, ErrFinal) || errors.Is(err, errUnsure) {
 			return out, err
 		}
 		select {

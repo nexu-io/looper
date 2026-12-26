@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -19,36 +20,47 @@ const ownRepo = "nexu-io/looper"
 // changing matches the parts of a message that differ each time: IDs, numbers, addresses.
 var changing = regexp.MustCompile(`[^\s"'/:=(){}\[\],]*[0-9][^\s"'/:=(){}\[\],]*`)
 
-// report logs an error of Looper itself and records it. The same error is kept once an hour, to
-// show how long it lasts, and wakes the repository only when it was not there the day before.
+// report logs an error of Looper itself and records it.
 func (c *channel) report(err error) {
 	fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+	if err := c.recordOwn(err); err != nil {
+		fmt.Fprintf(os.Stderr, "[error] could not record it: %v\n", err)
+	}
+}
+
+// recordOwn keeps the same error once an hour, to show how long it lasts, and wakes the
+// repository only when it was not there the day before.
+func (c *channel) recordOwn(err error) error {
 	home, now := ledger.Matter{Repo: ownRepo}, time.Now().UTC()
 	if !c.repos[ownRepo] {
-		return
+		return nil
 	}
 	first, _, _ := strings.Cut(err.Error(), "\n")
 	same := fmt.Sprintf("own-error-%x-", sha256.Sum256([]byte(changing.ReplaceAllString(first, "#"))))[:23]
-	entries, rerr := c.ledger.Entries(home)
-	if rerr == nil {
-		known := slices.ContainsFunc(entries, func(e ledger.Entry) bool {
-			return strings.HasPrefix(e.ID, same) && now.Sub(e.Seen) < 24*time.Hour
-		})
-		var isNew bool
-		isNew, rerr = c.ledger.Add(home, ledger.Fact{ID: same + now.Format("-2006010215"), Kind: "own-error", Source: "looper", By: "looper", At: now, Quiet: known, Text: err.Error()})
-		if rerr == nil && isNew && !known && c.wake != nil {
-			rerr = c.wake(home)
-		}
+	entries, lerr := c.ledger.Entries(home)
+	if lerr != nil {
+		return lerr
 	}
-	if rerr != nil {
-		fmt.Fprintf(os.Stderr, "[error] could not record it: %v\n", rerr)
+	known := slices.ContainsFunc(entries, func(e ledger.Entry) bool {
+		return strings.HasPrefix(e.ID, same) && now.Sub(e.Seen) < 24*time.Hour
+	})
+	isNew, lerr := c.ledger.Add(home, ledger.Fact{ID: same + now.Format("-2006010215"), Kind: "own-error", Source: "looper", By: "looper", At: now, Quiet: known, Text: err.Error()})
+	if lerr != nil || !isNew || known || c.wake == nil {
+		return lerr
 	}
+	return c.wake(home)
 }
 
 // watchForCrash reports a crash of the previous process and keeps the last words of this one.
 func (c *channel) watchForCrash(path string) error {
-	if raw, err := os.ReadFile(path); err == nil && len(raw) > 0 {
-		c.report(fmt.Errorf("the previous process crashed: %s", strings.ToValidUTF8(string(raw[:min(len(raw), 4000)]), "")))
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(raw) > 0 { // emptied only once it is recorded
+		if err := c.recordOwn(fmt.Errorf("the previous process crashed: %s", strings.ToValidUTF8(string(raw[:min(len(raw), 4000)]), ""))); err != nil {
+			return err
+		}
 	}
 	f, err := os.Create(path)
 	if err != nil {

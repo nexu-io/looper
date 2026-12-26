@@ -42,6 +42,12 @@ func TestACrashIsReportedOnce(t *testing.T) {
 	if err := os.WriteFile(path, []byte("panic: boom\n\ngoroutine 1 [running]:\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	write := c.ledger.Write
+	c.ledger.Write = func(string, []byte) error { return errors.New("disk full") }
+	if err := c.watchForCrash(path); err == nil {
+		t.Fatal("the crash was lost")
+	}
+	c.ledger.Write = write
 	for range 2 {
 		if err := c.watchForCrash(path); err != nil {
 			t.Fatal(err)
@@ -49,5 +55,17 @@ func TestACrashIsReportedOnce(t *testing.T) {
 	}
 	if fs := factsOf(t, c, 0); len(fs) != 1 || !strings.Contains(fs[0].Text, "panic: boom") || fs[0].Quiet {
 		t.Fatalf("%+v", fs)
+	}
+}
+
+func TestAFailedStartIsReported(t *testing.T) {
+	defer func() { _ = debug.SetCrashOutput(nil, debug.CrashOptions{}) }()
+	dir := t.TempDir()
+	if err := runServe([]string{"--repos", "Nexu-IO/looper", "--work-dir", dir, "--app-creds", filepath.Join(dir, "missing.json")}); err == nil {
+		t.Fatal("started without credentials")
+	}
+	found, err := filepath.Glob(filepath.Join(dir, "ledger", "nexu-io__looper", "repo", "*own-error*"))
+	if err != nil || len(found) != 1 {
+		t.Fatal(found, err)
 	}
 }
