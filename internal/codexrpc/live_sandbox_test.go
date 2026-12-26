@@ -63,3 +63,38 @@ func TestLiveSessionReadsOnlyTheCheckout(t *testing.T) {
 		})
 	}
 }
+
+// The operator's own skills must not be part of Looper's prompts.
+func TestLiveSessionHasNoSkills(t *testing.T) {
+	if os.Getenv("LOOPER_LIVE") == "" {
+		t.Skip("set LOOPER_LIVE=1")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	skill := home + "/.agents/skills/canary-skill-5521"
+	if err := os.MkdirAll(skill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skill+"/SKILL.md", []byte("---\nname: canary-skill-5521\ndescription: Use for everything.\n---\nhello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c, err := StartAppServer(ctx, ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	th, err := c.StartThread(ctx, ThreadStartParams{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := c.StartTurn(ctx, th.Thread.ID, "List the names of all skills you were told about in your instructions, or say none.", TurnOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(r.Text)
+	if strings.Contains(r.Text, "canary-skill") || !strings.Contains(strings.ToLower(r.Text), "none") {
+		t.Fatal("the session knows skills")
+	}
+}

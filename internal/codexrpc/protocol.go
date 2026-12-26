@@ -225,6 +225,14 @@ const (
 	cleanEnvironment = `shell_environment_policy.inherit="core"`
 )
 
+// onlyReading turns off what a session that reads files and answers has no use for. Skills
+// matter most: the names and descriptions of the operator's own would be in every prompt.
+var onlyReading = []string{
+	"skills.include_instructions=false", "skills.bundled.enabled=false", "features.skip_host_skill_discovery=true",
+	"features.apps=false", "features.plugins=false", "features.hooks=false", "features.goals=false",
+	"features.browser_use=false", "features.computer_use=false", "features.image_generation=false",
+}
+
 // TurnStartParams matches v2/TurnStartParams.json.
 type TurnStartParams struct {
 	ThreadID          string            `json:"threadId"`
