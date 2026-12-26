@@ -110,6 +110,13 @@ func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signa
 	return sig
 }
 
+func (c *checkItem) pulls() (out []int) {
+	for _, p := range c.PullRequests {
+		out = append(out, p.Number)
+	}
+	return out
+}
+
 // ciKind sorts CI events into progress and results. A suite passes once; its runs pass one by one.
 func ciKind(event string, c *checkItem) string {
 	switch {
@@ -124,14 +131,27 @@ func ciKind(event string, c *checkItem) string {
 	}
 }
 
-// matterOf returns the Restate object that looks after this event: a pull request's own
-// matter, or the repository for everything else.
-func matterOf(repo string, p eventPayload, number int) string {
-	onPull := p.PullRequest != nil || (p.Issue != nil && p.Issue.PullRequest != nil) || ((p.CheckRun != nil || p.CheckSuite != nil) && number > 0)
-	if onPull {
-		return "Matter/" + url.PathEscape(restateobj.PullKey(repo, number))
+// address returns the signal once for each Restate object that looks after it: every pull
+// request concerned, or else the repository.
+func address(repo string, p eventPayload, sig restateobj.Signal) map[string]restateobj.Signal {
+	var pulls []int
+	switch {
+	case p.PullRequest != nil, p.Issue != nil && p.Issue.PullRequest != nil:
+		pulls = []int{sig.Number}
+	case p.CheckRun != nil:
+		pulls = p.CheckRun.pulls()
+	case p.CheckSuite != nil:
+		pulls = p.CheckSuite.pulls()
 	}
-	return "Steward/" + url.PathEscape(repo)
+	if len(pulls) == 0 {
+		return map[string]restateobj.Signal{"Steward/" + url.PathEscape(repo): sig}
+	}
+	to := map[string]restateobj.Signal{}
+	for _, n := range pulls {
+		sig.Number = n
+		to["Matter/"+url.PathEscape(restateobj.PullKey(repo, n))] = sig
+	}
+	return to
 }
 
 // Forward queues the event for the matter it belongs to (/send returns at once, well inside
@@ -148,28 +168,36 @@ func (f *eventForwarder) Forward(ctx context.Context, event, guid string, body [
 	if f.self != "" && p.Sender.Login == f.self {
 		return forwardIgnored, nil
 	}
-	sig := toSignal(event, guid, p, at)
+	for object, sig := range address(repo, p, toSignal(event, guid, p, at)) {
+		// If one fails, the whole delivery is tried again; the GUID keeps the others from repeating.
+		if err := f.send(ctx, object, sig); err != nil {
+			return 0, err
+		}
+	}
+	return forwardAccepted, nil
+}
+
+func (f *eventForwarder) send(ctx context.Context, object string, sig restateobj.Signal) error {
 	raw, err := json.Marshal(sig)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	target := fmt.Sprintf("%s/%s/OnEvent/send", f.ingress, matterOf(repo, p, sig.Number))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/%s/OnEvent/send", f.ingress, object), bytes.NewReader(raw))
 	if err != nil {
-		return 0, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("idempotency-key", guid)
+	req.Header.Set("idempotency-key", sig.DeliveryID)
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("restate ingress: %w", err)
+		return fmt.Errorf("restate ingress: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return 0, fmt.Errorf("restate ingress returned %d: %s", resp.StatusCode, msg)
+		return fmt.Errorf("restate ingress returned %d: %s", resp.StatusCode, msg)
 	}
-	return forwardAccepted, nil
+	return nil
 }
 
 const (

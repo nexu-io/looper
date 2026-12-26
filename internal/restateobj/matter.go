@@ -362,7 +362,7 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 		}
 	}
 	st.Ended = st.Ended && closed
-	if closed && !slices.ContainsFunc(batch, Signal.spoken) {
+	if closed && !slices.ContainsFunc(st.Pending, Signal.spoken) {
 		end() // nothing left to decide here; what it means for other work is the repository's call
 		st.Pending = nil
 		rest()
@@ -414,7 +414,7 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 			})
 			step.Outcome = "started"
 		default:
-			step.Outcome, err = m.actInPublic(ctx, repoKey, owner, repo, fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action), *step)
+			step.Outcome, err = m.actInPublic(ctx, st.Day, repoKey, owner, repo, fmt.Sprintf("%d-%d-%s", st.Turn, step.Number, step.Action), *step)
 			if err != nil {
 				return err
 			}
@@ -445,12 +445,14 @@ func (m *Matter) Think(ctx restate.ObjectContext, w wake) error {
 		}
 		tellRepo(up)
 	}
-	switch {
-	case closed:
+	if closed {
 		end()
-		rest()
+	}
+	switch {
 	case len(st.Pending) > 0:
 		next(time.Second, true)
+	case closed:
+		rest()
 	default:
 		next(checkDelay(d.NextCheckMinutes), false)
 	}
@@ -561,7 +563,7 @@ func (m *Matter) judge(step Step, v View, review ReviewState) string {
 		switch {
 		case step.Action == "review" && v.PullRequest.State != "open":
 			return "rejected: the pull request is closed"
-		case step.Action == "review" && review.Asked == m.Reviewer.id(v.PullRequest.HeadSHA):
+		case step.Action == "review" && slices.Contains([]string{review.Asked, review.Done}, m.Reviewer.id(v.PullRequest.HeadSHA)):
 			return "skipped: this commit was already sent for review"
 		}
 	} else {
@@ -584,9 +586,9 @@ func (m *Matter) judge(step Step, v View, review ReviewState) string {
 }
 
 // actInPublic carries out a step everyone on GitHub can see.
-func (m *Matter) actInPublic(ctx restate.ObjectContext, repoKey, owner, repo, key string, step Step) (string, restate.TerminalError) {
-	// One bucket per repository, however many matters it has.
-	got, err := restate.Object[AcquireResp](ctx, "RateLimiter", "public:"+repoKey, "Acquire").Request(AcquireReq{Tokens: 1, Capacity: publicCap, RefillPerHour: publicCap / 24.0})
+func (m *Matter) actInPublic(ctx restate.ObjectContext, day, repoKey, owner, repo, key string, step Step) (string, restate.TerminalError) {
+	// One bucket per repository and day, however many matters there are. It never refills.
+	got, err := restate.Object[AcquireResp](ctx, "RateLimiter", "public:"+repoKey+":"+day, "Acquire").Request(AcquireReq{Tokens: 1, Capacity: publicCap})
 	if err != nil {
 		return "", err
 	}

@@ -109,7 +109,13 @@ func TestE2EReviewsPayOncePerAttemptAndRemember(t *testing.T) {
 	if st = ask("stale"); calls() != 2 || st.Review.Asked != "" {
 		t.Fatalf("%d calls, review %+v", calls(), st.Review)
 	}
-	set(func() { view = "new" })
+	// Back at the reviewed commit: the stale answer in between must not make it pay again.
+	set(func() { view, real = "abc", "abc" })
+	c.send(restateobj.Signal{DeliveryID: "back", Event: "issue_comment"})
+	if got := outcomes(c.waitTurn(st.Turn + 1)); !strings.HasPrefix(got[0], "skipped") || calls() != 2 {
+		t.Fatalf("outcomes %q, %d calls", got, calls())
+	}
+	set(func() { view, real = "new", "new" })
 	ask("reviewed")
 	mu.Lock()
 	if last := seen[len(seen)-1]; last.HeadSHA != "new" || last.PreviousSHA != "abc" || !strings.Contains(last.Previous, "fine") || last.Instructions != "look at the lock" {

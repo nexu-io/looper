@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -306,5 +307,11 @@ func TestE2EActsInPublic(t *testing.T) {
 	}
 	if got := run(pull, "last", 2); !strings.HasPrefix(got[0], "not done: daily limit") {
 		t.Fatalf("no daily limit: %q", got)
+	}
+	// Used up means used up: nothing comes back later the same day.
+	var bucket restateobj.BucketState
+	mustPostJSON(t, ctx, env.ingress+"/RateLimiter/"+url.PathEscape("public:o/r:"+(client{t, ctx, env.ingress, pull}).state().Day)+"/GetBucket", "", nil, &bucket)
+	if bucket.TotalAllowed != 30 || bucket.RefillPerHour != 0 {
+		t.Fatalf("daily bucket: %+v", bucket)
 	}
 }

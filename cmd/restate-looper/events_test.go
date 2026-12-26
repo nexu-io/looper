@@ -146,8 +146,17 @@ func TestEventsGoToTheMatterTheyBelongTo(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := toSignal(c.event, "g", p, time.Now())
-		if got := matterOf("o/r", p, s.Number); got != c.target || s.Kind != c.kind {
-			t.Errorf("%s %s went to %s as %q", c.event, c.payload, got, s.Kind)
+		to := address("o/r", p, s)
+		if _, ok := to[c.target]; !ok || len(to) != 1 || s.Kind != c.kind {
+			t.Errorf("%s %s went to %v as %q", c.event, c.payload, to, s.Kind)
 		}
+	}
+	var p eventPayload
+	if err := json.Unmarshal([]byte(`{"check_suite":{"status":"completed","conclusion":"success","pull_requests":[{"number":9},{"number":10}]}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	to := address("o/r", p, toSignal("check_suite", "g", p, time.Now()))
+	if len(to) != 2 || to[pull].Number != 9 || to["Matter/o%2Fr%2310"].Number != 10 {
+		t.Errorf("one commit in two pull requests went to %v", to)
 	}
 }

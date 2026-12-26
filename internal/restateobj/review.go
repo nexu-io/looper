@@ -46,6 +46,7 @@ const maxAttempts = 3
 // ReviewState is the only record of what was reviewed.
 type ReviewState struct {
 	Asked    string            `json:"asked,omitempty"` // Reviewer.id of the last commit sent for review
+	Done     string            `json:"done,omitempty"`  // Reviewer.id of the last commit that got a review
 	Attempts map[string]int    `json:"attempts,omitempty"`
 	LastSHA  string            `json:"lastSha,omitempty"`
 	Last     *codexrpc.Opinion `json:"last,omitempty"`
@@ -124,7 +125,7 @@ func (m *Matter) Review(ctx restate.ObjectContext, order ReviewOrder) error {
 	}, restate.WithName("write-review"), restate.WithMaxRetryAttempts(3)); err != nil {
 		fmt.Fprintf(os.Stderr, "[review] file write failed: %v\n", err)
 	}
-	st.Review.Last, st.Review.LastSHA = &report.Opinion, order.HeadSHA
+	st.Review.Last, st.Review.LastSHA, st.Review.Done = &report.Opinion, order.HeadSHA, m.Reviewer.id(order.HeadSHA)
 	raw, _ := json.Marshal(st.Review.Last) // plain strings and numbers cannot fail
 	return finish("reviewed", fmt.Sprintf("commit %s: %s", order.HeadSHA, raw))
 }
