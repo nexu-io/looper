@@ -157,7 +157,7 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
-func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
+func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool) *loop.Loop {
 	w := world{client, workDir, ch}
 	return &loop.Loop{
 		Ledger: facts, World: w,
@@ -168,6 +168,13 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.
 				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
+				if runCode {
+					req.Run = func(ctx context.Context, script string) (string, error) {
+						out, err := client.RunCode(ctx, req.Repo, req.HeadSHA, req.BaseRef, script)
+						fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
+						return out, err
+					}
+				}
 				return codex.Review(ctx, req, policiesDir, model)
 			},
 		},

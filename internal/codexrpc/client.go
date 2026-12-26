@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -73,6 +74,7 @@ type turn struct {
 	status, text, failure string
 	tokens                int64
 	done                  chan struct{}
+	run                   func(script string) (string, error) // the tool, if the session has it
 }
 
 // Client is one codex process with any number of sessions at the same time.
@@ -255,6 +257,26 @@ func (c *Client) receive(m message) {
 		}
 		return
 	case m.ID != nil:
+		var call struct {
+			ThreadID, Tool string
+			Arguments      struct{ Script string }
+		}
+		if m.Method == "item/tool/call" && json.Unmarshal(m.Params, &call) == nil && call.Tool == "run" {
+			c.mu.Lock()
+			t := c.turns[call.ThreadID]
+			c.mu.Unlock()
+			if t != nil && t.run != nil {
+				go func() {
+					out, err := t.run(call.Arguments.Script)
+					if err != nil {
+						out = "It did not run: " + err.Error()
+					}
+					raw, _ := json.Marshal(map[string]any{"success": err == nil, "contentItems": []any{map[string]any{"type": "inputText", "text": out}}})
+					_ = c.write(message{ID: m.ID, Result: raw})
+				}()
+				return
+			}
+		}
 		fmt.Printf("[codex] refused %s\n", m.Method)
 		answer := message{ID: m.ID, Error: &rpcError{-32601, "only reading is allowed"}}
 		if refusal, ok := refusals[m.Method]; ok {
@@ -309,19 +331,30 @@ func (c *Client) receive(m message) {
 type session struct {
 	*Client
 	id, dir, model string
+	run            func(ctx context.Context, script string) (string, error)
+	runs           int32 // allowed in the next answer; none until the code was found safe to run
 }
 
-// open starts a session that can read dir and nothing else. An empty model is the operator's default.
-func (c *Client) open(ctx context.Context, instructions, dir, model string) (*session, error) {
+// runTool is all a session can do besides reading, once it has runs.
+var runTool = json.RawMessage(`[{"type": "function", "name": "run",
+  "description": "Refuses until you are told that you may run code. Runs a bash script on a fresh Ubuntu machine and returns what it printed. It starts in a clone of the repository at the commit under review; ../base is the same repository before the change. Nothing is installed or built. The machine has internet, sudo, Node, Python, Go, Docker and Chrome, but no keys or accounts. It is thrown away afterwards and stops after 10 minutes, so put installing, your own test files and all you want to see into one script. The script and its output are public.",
+  "inputSchema": {"type": "object", "additionalProperties": false, "required": ["script"], "properties": {"script": {"type": "string"}}}}]`)
+
+// open starts a session that can read dir and, if run is given, have scripts run elsewhere. An empty model is the operator's default.
+func (c *Client) open(ctx context.Context, instructions, dir, model string, run func(ctx context.Context, script string) (string, error)) (*session, error) {
+	var tools json.RawMessage
+	if run != nil {
+		tools = runTool
+	}
 	var got struct{ Thread struct{ ID string } }
 	err := c.call(ctx, "thread/start", map[string]any{
 		"cwd": dir, "permissions": checkoutOnly, "approvalPolicy": "never", "approvalsReviewer": "user",
-		"developerInstructions": instructions, "ephemeral": true, "model": orNull(model),
+		"developerInstructions": instructions, "ephemeral": true, "model": orNull(model), "dynamicTools": tools,
 	}, &got)
 	if err == nil && got.Thread.ID == "" {
 		err = errors.New("codex started no thread")
 	}
-	return &session{c, got.Thread.ID, dir, model}, err
+	return &session{Client: c, id: got.Thread.ID, dir: dir, model: model, run: run}, err
 }
 
 func orNull(s string) any {
@@ -341,6 +374,16 @@ func (s *session) close() {
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
 	t := &turn{done: make(chan struct{})}
+	if s.run != nil && s.runs > 0 {
+		left := atomic.Int32{}
+		left.Store(s.runs)
+		t.run = func(script string) (string, error) {
+			if left.Add(-1) < 0 {
+				return "", errors.New("no runs left, answer with what you have")
+			}
+			return s.run(ctx, script)
+		}
+	}
 	s.mu.Lock()
 	s.turns[s.id] = t
 	s.mu.Unlock()
@@ -385,7 +428,7 @@ type Question struct {
 
 // Ask decodes the answer into out and returns the tokens used, without cached ones.
 func (c *Client) Ask(ctx context.Context, q Question, out any) (int64, error) {
-	s, err := c.open(ctx, q.Instructions, q.Dir, q.Model)
+	s, err := c.open(ctx, q.Instructions, q.Dir, q.Model, nil)
 	if err != nil {
 		return 0, err
 	}

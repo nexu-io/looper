@@ -73,10 +73,11 @@ func runServe(args []string) (err error) {
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
+	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts twice")
+	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts three times")
 
 	atOnce := fs.Int("at-once", 40, "Judgments and reviews that may run at the same time; the model service refuses too many")
 
@@ -93,8 +94,8 @@ func runServe(args []string) (err error) {
 	if *atOnce < 1 {
 		return errors.New("--at-once must be at least 1")
 	}
-	if *callsPerHour < 2 {
-		return errors.New("--calls-per-hour must be at least 2, the cost of one review")
+	if *callsPerHour < 3 {
+		return errors.New("--calls-per-hour must be at least 3, the cost of one review")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -121,7 +122,7 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	client, err := ghclient.NewClient(ghclient.ClientConfig{
-		App: app, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","),
+		App: app, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
 	})
 	if err != nil {
 		return err
@@ -145,7 +146,7 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
-	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder)
+	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "")
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}
@@ -212,7 +213,7 @@ func runServe(args []string) (err error) {
 
 func computePolicyHash(policiesDir string) string {
 	h := sha256.New()
-	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
 		data, err := os.ReadFile(filepath.Join(policiesDir, name))
 		if err == nil {
 			_, _ = h.Write([]byte(name + "\n"))

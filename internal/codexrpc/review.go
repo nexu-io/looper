@@ -24,6 +24,9 @@ type ReviewRequest struct {
 	BaseRef      string
 	WorktreePath string // has the whole diff in .looper.diff
 	Diff         string // at least its beginning
+
+	// Run runs a script against the commit, away from this machine. Without it reviews only read.
+	Run func(ctx context.Context, script string) (string, error) `json:"-"`
 }
 
 // ReviewFinding is one problem.
@@ -74,28 +77,38 @@ var reviewSchema = json.RawMessage(`{
   }
 }`)
 
-// reviewTimeout is far above a normal review (about a minute) and only catches a dead session.
-const reviewTimeout = 15 * time.Minute
+// reviewTimeout is far above a normal review (minutes, if it runs something) and only catches a dead session.
+const reviewTimeout = 45 * time.Minute
+
+// maxRuns bounds the scripts of one review. In 46 trials all but two needed at most three.
+const maxRuns = 3
 
 // Review reviews a pull request in a session of its own and returns the tokens used.
 func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, model string) (*Opinion, int64, error) {
 	var policies []string
-	for _, name := range []string{"charter.md", "review.md", "settle.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
 		raw, err := os.ReadFile(filepath.Join(policiesDir, name))
-		if err != nil {
+		if err != nil && (name != "run.md" || req.Run != nil) {
 			return nil, 0, err
 		}
 		policies = append(policies, strings.TrimSpace(string(raw)))
 	}
 	ctx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
-	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model)
+	s, err := c.open(ctx, strings.Join(policies[:2], "\n\n---\n\n"), req.WorktreePath, model, req.Run)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer s.close()
 	first := &Opinion{}
 	tokens, err := s.ask(ctx, reviewPrompt(req), reviewSchema, first)
+	// The code is a stranger's, so it is read first and runs only if that found it safe.
+	if err == nil && req.Run != nil && first.SafeToRun {
+		s.runs = maxRuns
+		first = &Opinion{}
+		tokens, err = s.ask(ctx, policies[3], reviewSchema, first)
+		s.runs = 0
+	}
 	if err != nil || len(first.Findings) == 0 {
 		return first, tokens, err
 	}

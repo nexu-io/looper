@@ -287,6 +287,7 @@ func (c *Client) MayMerge(slug, branch string) bool {
 type actGuardTransport struct {
 	repos []string // lowercase owner/repo
 	merge []string // lowercase owner/repo:branch
+	runIn string   // lowercase owner/repo
 	next  http.RoundTripper
 }
 
@@ -311,6 +312,8 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	slug = strings.ToLower(slug)
 	mayMerge := slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, slug+":") })
 	switch {
+	case path == runCodePath: // only on the branch that has nothing to take
+		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == runCode
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
@@ -329,7 +332,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 }
 
 // peek reads the body of a request and puts it back.
-func peek(req *http.Request) (in struct{ Query, Event string }) {
+func peek(req *http.Request) (in struct{ Query, Event, Ref string }) {
 	if req.Body == nil {
 		return in
 	}
@@ -337,7 +340,7 @@ func peek(req *http.Request) (in struct{ Query, Event string }) {
 	_ = req.Body.Close()
 	req.Body = io.NopCloser(bytes.NewReader(raw))
 	if err != nil || json.Unmarshal(raw, &in) != nil {
-		return struct{ Query, Event string }{}
+		return struct{ Query, Event, Ref string }{}
 	}
 	return in
 }

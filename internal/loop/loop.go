@@ -75,7 +75,7 @@ type Loop struct {
 
 	Batch        time.Duration // lets a burst of events become one judgment
 	Retry        time.Duration // wait after a failure
-	CallsPerHour int           // model calls for all matters together; a review counts twice
+	CallsPerHour int           // model calls for all matters together; a review counts three times
 	AtOnce       int           // matters judged or reviewed at the same time
 	PublicPerDay int           // public steps per repository and UTC day
 
@@ -469,7 +469,7 @@ func (l *Loop) count(repos []string, since time.Time, weight func(kind string) i
 	return n, nil
 }
 
-func callCost(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 2}[kind] }
+func callCost(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 3}[kind] }
 
 // spent is the number of model calls in the last hour.
 func (l *Loop) spent() (int, error) {

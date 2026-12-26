@@ -27,6 +27,8 @@ type ClientConfig struct {
 	MergeInto []string
 	// ReservedLabels are name prefixes of labels Looper may neither add nor remove.
 	ReservedLabels []string
+	// RunIn is the owner/repo with the branch run-code, where code of pull requests may run.
+	RunIn string
 	// BaseURL is another address than api.github.com, for tests.
 	BaseURL string
 }
@@ -39,6 +41,8 @@ type Client struct {
 	actIn          []string
 	mergeInto      []string
 	reservedLabels []string
+	runIn          string
+	runPoll        time.Duration
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -70,7 +74,7 @@ func given(in []string) (out []string) {
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	c := &Client{reservedLabels: given(cfg.ReservedLabels)}
+	c := &Client{reservedLabels: given(cfg.ReservedLabels), runIn: strings.ToLower(cfg.RunIn), runPoll: 5 * time.Second}
 	for _, slug := range given(cfg.ActIn) {
 		c.actIn = append(c.actIn, strings.ToLower(slug))
 	}
@@ -101,7 +105,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
-	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, next: login})
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }
 
