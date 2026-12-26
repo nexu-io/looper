@@ -124,7 +124,9 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
 		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
 		{"approve once", open(nil), nil, approveTwice, []string{"POST /repos/o/r/pulls/5/reviews APPROVE H", "Looper: into v2/x H success", "Looper: into v2/x H success"}, "u", nil},
-		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"disablePullRequestAutoMerge ", "dequeuePullRequest ", "Looper: into v2/x H action_required"}, "will not", nil},
+		{"cancel", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), nil, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "will not", nil},
+		{"auto-merge stays on", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), map[string]string{"disablePullRequestAutoMerge": "UNPROCESSABLE"}, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "", ErrRefused},
+		{"stays in the queue", open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}}), map[string]string{"dequeuePullRequest": "UNPROCESSABLE"}, cancel, []string{"Looper: into v2/x H action_required", "disablePullRequestAutoMerge ", "dequeuePullRequest "}, "", ErrRefused},
 		{"cancel too late", open(map[string]any{"state": "MERGED"}), nil, cancel, nil, "", ErrRefused},
 	} {
 		t.Run(c.name, func(t *testing.T) {
