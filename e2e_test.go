@@ -141,7 +141,7 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 	ledger := restateobj.NewItemLedger(restateobj.ItemLedgerConfig{
 		Observer:        gh,
 		Worktrees:       mirrors,
-		Charter:         restateobj.DefaultCharterConfig(),
+		ShadowMode:      true,
 		PolicyHash:      "policy-e2e-v1",
 		ShadowDir:       shadowDir,
 		RateLimitBucket: "llm-global",

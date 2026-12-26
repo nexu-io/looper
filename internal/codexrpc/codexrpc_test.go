@@ -114,11 +114,8 @@ func TestRealCodexAppServerHandshake(t *testing.T) {
 	if report.CodexHandshake == nil || !strings.Contains(report.CodexHandshake.UserAgent, PinnedCodexVersion) {
 		t.Fatalf("expected CodexHandshake with %s, got %+v", PinnedCodexVersion, report.CodexHandshake)
 	}
-	if report.Verdict != "request_changes_advisory" {
-		t.Fatalf("expected request_changes_advisory for .github/workflows/ change, got %q", report.Verdict)
-	}
-	if len(report.Findings) < 2 {
-		t.Fatalf("expected >=2 deterministic findings, got %+v", report.Findings)
+	if report.Verdict != "comment" || len(report.Findings) != 0 {
+		t.Fatalf("a dry run must not judge the change, got %+v", report)
 	}
 }
 

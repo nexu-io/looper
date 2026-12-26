@@ -77,11 +77,8 @@ type ReviewReport struct {
 	GeneratedAt      time.Time                `json:"generated_at"`
 }
 
-// DryRunExecutor is a deterministic zero-token ReviewExecutor for offline and
-// quota-freeze verification. It inspects the real PR diff and changed files,
-// emits a valid structured ReviewReport, and when ProbeCodexBinary is true,
-// verifies a live `codex app-server` initialize + thread/list handshake with
-// ZERO LLM tokens.
+// DryRunExecutor checks the pipeline without spending model tokens. It never judges a change.
+// With ProbeCodexBinary it also does a real `codex app-server` handshake.
 type DryRunExecutor struct {
 	ProbeCodexBinary bool
 	CodexBinary      string
@@ -90,7 +87,7 @@ type DryRunExecutor struct {
 
 var _ ReviewExecutor = (*DryRunExecutor)(nil)
 
-// ReviewPR executes a deterministic zero-token review of req.
+// ReviewPR reports that no review took place.
 func (d *DryRunExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (*ReviewReport, error) {
 	start := time.Now()
 	report := &ReviewReport{
@@ -99,7 +96,7 @@ func (d *DryRunExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (*Revi
 		Repo:            req.Repo,
 		PRNumber:        req.PRNumber,
 		HeadSHA:         req.HeadSHA,
-		Verdict:         "approve_advisory",
+		Verdict:         "comment",
 		Findings:        []ReviewFinding{},
 		FilesReviewed:   dedupeFiles(req.ChangedFiles, req.Diff),
 		DryRun:          true,
@@ -129,121 +126,9 @@ func (d *DryRunExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (*Revi
 		}
 	}
 
-	findings := staticAnalyzePR(req, report.FilesReviewed)
-	report.Findings = findings
-	hasHigh := false
-	for _, f := range findings {
-		if f.Severity == "high" {
-			hasHigh = true
-			break
-		}
-	}
-	switch {
-	case hasHigh:
-		report.Verdict = "request_changes_advisory"
-	case len(findings) > 0:
-		report.Verdict = "comment"
-	default:
-		report.Verdict = "approve_advisory"
-	}
-
-	addedLines, removedLines := countDiffLines(req.Diff)
-	handshakeNote := "no live codex probe requested"
-	if report.CodexHandshake != nil {
-		handshakeNote = fmt.Sprintf("verified live codex app-server handshake (%s, 0 LLM tokens)", report.CodexHandshake.UserAgent)
-	}
-	report.Summary = fmt.Sprintf(
-		"Deterministic zero-token shadow review of %s PR #%d (%s): inspected %d file(s) (+%d/-%d diff lines), %d finding(s); %s.",
-		req.Repo, req.PRNumber, shortSHA(req.HeadSHA), len(report.FilesReviewed), addedLines, removedLines, len(findings), handshakeNote,
-	)
+	report.Summary = fmt.Sprintf("Dry run of %s PR #%d (%s): no model looked at this change, so there is no judgment.", req.Repo, req.PRNumber, shortSHA(req.HeadSHA))
 	report.DurationMs = time.Since(start).Milliseconds()
 	return report, nil
-}
-
-func staticAnalyzePR(req ReviewRequest, files []string) []ReviewFinding {
-	findings := make([]ReviewFinding, 0)
-	hasCodeChange := false
-	hasTestChange := false
-
-	for _, f := range files {
-		lf := strings.ToLower(f)
-		if strings.HasPrefix(lf, ".github/workflows/") {
-			findings = append(findings, ReviewFinding{
-				Severity:   "high",
-				File:       f,
-				Title:      "CI workflow changed",
-				Detail:     "The dry run cannot judge workflow changes; a live review can.",
-				Suggestion: "Verify permissions, pinned action SHAs, and secret exposure before merging.",
-			})
-		}
-		if strings.HasSuffix(lf, "_test.go") || strings.Contains(lf, ".test.") || strings.Contains(lf, ".spec.") || strings.HasPrefix(lf, "tests/") {
-			hasTestChange = true
-		} else if isCodeFile(lf) {
-			hasCodeChange = true
-		}
-	}
-
-	// Scan added lines in unified diff for high-signal markers.
-	var currentFile string
-	addedCount := 0
-	todoCount := 0
-	for _, line := range strings.Split(req.Diff, "\n") {
-		if strings.HasPrefix(line, "+++ b/") {
-			currentFile = strings.TrimPrefix(line, "+++ b/")
-			continue
-		}
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			addedCount++
-			body := line[1:]
-			if (strings.Contains(body, "TODO") || strings.Contains(body, "FIXME")) && todoCount < 3 {
-				todoCount++
-				findings = append(findings, ReviewFinding{
-					Severity:   "info",
-					File:       currentFile,
-					Title:      "Added TODO/FIXME marker in diff",
-					Detail:     strings.TrimSpace(body),
-					Suggestion: "Track follow-up work in an issue or resolve before merge if blocking.",
-				})
-			}
-		}
-	}
-
-	if hasCodeChange && !hasTestChange {
-		findings = append(findings, ReviewFinding{
-			Severity:   "low",
-			Title:      "Code changes without accompanying test updates",
-			Detail:     fmt.Sprintf("PR modifies %d file(s) including production code without modified test files.", len(files)),
-			Suggestion: "Confirm existing test coverage or add focused regression tests for changed behavior.",
-		})
-	}
-	if addedCount > 800 {
-		findings = append(findings, ReviewFinding{
-			Severity:   "info",
-			Title:      "Large diff footprint",
-			Detail:     fmt.Sprintf("PR adds %d lines across %d file(s); review carefully for hidden edge cases.", addedCount, len(files)),
-			Suggestion: "Consider splitting unrelated refactors from behavioral changes if practical.",
-		})
-	}
-	if req.WorktreePath != "" {
-		if st, err := os.Stat(req.WorktreePath); err != nil || !st.IsDir() {
-			findings = append(findings, ReviewFinding{
-				Severity: "info",
-				Title:    "Read-only worktree unavailable during dry-run",
-				Detail:   fmt.Sprintf("Worktree path %q was not readable; review relied solely on PR diff.", req.WorktreePath),
-			})
-		}
-	}
-
-	return findings
-}
-
-func isCodeFile(lowerPath string) bool {
-	for _, ext := range []string{".go", ".ts", ".tsx", ".js", ".jsx", ".py", ".rs", ".java", ".kt", ".rb", ".sh"} {
-		if strings.HasSuffix(lowerPath, ext) {
-			return true
-		}
-	}
-	return false
 }
 
 func dedupeFiles(changed []string, diff string) []string {
@@ -268,18 +153,6 @@ func dedupeFiles(changed []string, diff string) []string {
 		}
 	}
 	return out
-}
-
-func countDiffLines(diff string) (added, removed int) {
-	for _, line := range strings.Split(diff, "\n") {
-		switch {
-		case strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
-			added++
-		case strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
-			removed++
-		}
-	}
-	return added, removed
 }
 
 func shortSHA(sha string) string {

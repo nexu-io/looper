@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -324,67 +325,12 @@ func TestWebhookHandlerHMACFromAppCreds(t *testing.T) {
 	}
 }
 
-func TestRSIBacklogReportGenerationAndIssueTriage(t *testing.T) {
-	t.Parallel()
-
-	iss := ghclient.IssueSummary{
-		Number:  725,
-		Title:   "fix: harden auth token refresh under concurrency",
-		Body:    "Ensure GitHub App auth token refresh does not race.",
-		Author:  "alice",
-		Labels:  []string{"bug", "security"},
-		HTMLURL: "https://github.com/nexu-io/looper/issues/725",
-	}
-
-	triage, err := triageIssueReadOnly(context.Background(), "nexu-io", "looper", "v2/restate-looper", "", "", false, nil, iss)
+func findFreePort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("triageIssueReadOnly: %v", err)
+		return 0, err
 	}
-	if triage.Priority != "P0" || triage.Category != "security" || triage.BaseBranch != "v2/restate-looper" {
-		t.Fatalf("unexpected triage classification: %+v", triage)
-	}
-	if len(triage.PlanSteps) < 3 || len(triage.Risks) == 0 {
-		t.Fatalf("expected structured plan steps and auth risk warning, got %+v", triage)
-	}
-
-	rsiDir := filepath.Join(t.TempDir(), "rsi")
-	report := RSIBacklogReport{
-		SchemaVersion: "1.0",
-		Repo:          "nexu-io/looper",
-		BaseBranch:    "v2/restate-looper",
-		ShadowMode:    true,
-		LiveCodex:     false,
-		AuthMode:      "github-app:looper-rsi(id=12345)",
-		Limit:         10,
-		TotalItems:    1,
-		IssueCount:    1,
-		Items: []RSIBacklogItem{
-			{
-				Kind:               "issue",
-				Number:             725,
-				Title:              iss.Title,
-				Author:             iss.Author,
-				Status:             "triaged",
-				CharterDecision:    "ok",
-				RateLimitAllowed:   true,
-				RateLimitRemaining: 59,
-				IssueTriage:        triage,
-				ProcessedAt:        time.Now().UTC(),
-			},
-		},
-		GeneratedAt: time.Now().UTC(),
-	}
-
-	jsonPath, mdPath, err := writeRSIBacklogReports(rsiDir, report)
-	if err != nil {
-		t.Fatalf("writeRSIBacklogReports: %v", err)
-	}
-	jsonBytes, err := os.ReadFile(jsonPath)
-	if err != nil || !strings.Contains(string(jsonBytes), "v2/restate-looper") {
-		t.Fatalf("unexpected json report: err=%v content=%s", err, string(jsonBytes))
-	}
-	mdBytes, err := os.ReadFile(mdPath)
-	if err != nil || !strings.Contains(string(mdBytes), "#725") || !strings.Contains(string(mdBytes), "v2/restate-looper") {
-		t.Fatalf("unexpected markdown report: err=%v content=%s", err, string(mdBytes))
-	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
 }

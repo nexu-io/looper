@@ -79,7 +79,6 @@ type ReviewSummary struct {
 	Model            string          `json:"model,omitempty"`
 	InputTokens      int64           `json:"inputTokens"`
 	OutputTokens     int64           `json:"outputTokens"`
-	CostMicros       int64           `json:"costMicros"`
 	BlockedApprovals int             `json:"blockedApprovals,omitempty"`
 	CodexVersion     string          `json:"codexVersion,omitempty"`
 	GeneratedAt      time.Time       `json:"generatedAt"`
@@ -111,7 +110,6 @@ type ItemState struct {
 	LastETag           string         `json:"lastEtag,omitempty"`
 	PolicyHash         string         `json:"policyHash"`
 	AttemptsBySHA      map[string]int `json:"attemptsBySha"`
-	SpentMicros        int64          `json:"spentMicros"`
 	Status             string         `json:"status"`
 	LastReview         *ReviewSummary `json:"lastReview,omitempty"`
 	ShadowArtifactPath string         `json:"shadowArtifactPath,omitempty"`
@@ -121,16 +119,15 @@ type ItemState struct {
 
 // GitHubEvent is the input payload sent to ItemLedger/<EntityKey>/OnGitHubEvent.
 type GitHubEvent struct {
-	DeliveryID     string `json:"deliveryId"`
-	EventType      string `json:"eventType"`
-	Action         string `json:"action"`
-	Owner          string `json:"owner"`
-	Repo           string `json:"repo"`
-	PRNumber       int    `json:"prNumber"`
-	HeadSHA        string `json:"headSha,omitempty"`
-	PolicyHash     string `json:"policyHash,omitempty"`
-	RequestedWrite bool   `json:"requestedWrite,omitempty"`
-	Instructions   string `json:"instructions,omitempty"` // what the steward wants the review to focus on
+	DeliveryID   string `json:"deliveryId"`
+	EventType    string `json:"eventType"`
+	Action       string `json:"action"`
+	Owner        string `json:"owner"`
+	Repo         string `json:"repo"`
+	PRNumber     int    `json:"prNumber"`
+	HeadSHA      string `json:"headSha,omitempty"`
+	PolicyHash   string `json:"policyHash,omitempty"`
+	Instructions string `json:"instructions,omitempty"` // what the steward wants the review to focus on
 }
 
 // HandleResult is returned by ItemLedger.OnGitHubEvent.
@@ -165,12 +162,15 @@ type ShadowArtifact struct {
 	WrittenAt     time.Time            `json:"writtenAt"`
 }
 
+// maxAttemptsPerSHA bounds failed reviews of one commit.
+const maxAttemptsPerSHA = 3
+
 // ItemLedgerConfig configures the ItemLedger Virtual Object.
 type ItemLedgerConfig struct {
 	Observer         PRObserver
 	Worktrees        WorktreePreparer
 	ReviewFn         ReviewFn
-	Charter          CharterConfig
+	ShadowMode       bool // recorded in artifacts; the GitHub client is what blocks writes
 	PolicyHash       string
 	ShadowDir        string // Defaults to ".restate-looper/shadow"
 	RateLimitBucket  string // Defaults to "llm-global"
@@ -206,10 +206,6 @@ func NewItemLedger(cfg ItemLedgerConfig) *ItemLedger {
 	}
 	if cfg.MaxAuditEntries <= 0 {
 		cfg.MaxAuditEntries = 100
-	}
-	// If caller passed zero CharterConfig, populate safe read-only defaults.
-	if cfg.Charter.MaxAttemptsPerSHA == 0 && cfg.Charter.MaxBudgetMicros == 0 && !cfg.Charter.ShadowModeOnly {
-		cfg.Charter = DefaultCharterConfig()
 	}
 	return &ItemLedger{cfg: cfg}
 }
@@ -329,28 +325,18 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		}, nil
 	}
 
-	// Step 3: Hard CharterGuard check before spending rate-limit tokens or running review.
-	changedPaths := make([]string, 0, len(obs.Metadata.Files))
-	for _, f := range obs.Metadata.Files {
-		changedPaths = append(changedPaths, f.Filename)
-	}
-	decision := EvaluateCharter(l.cfg.Charter, CharterCheckInput{
-		Action:         ev.Action,
-		HeadSHA:        headSHA,
-		AttemptsForSHA: state.AttemptsBySHA[headSHA],
-		SpentMicros:    state.SpentMicros,
-		RequestedWrite: ev.RequestedWrite,
-	})
-	if !decision.Allowed {
-		state.Status = "blocked_charter"
+	// Step 3: Stop paying for a commit whose review keeps failing.
+	if attempts := state.AttemptsBySHA[headSHA]; attempts >= maxAttemptsPerSHA {
+		reason := fmt.Sprintf("head %s already had %d review attempts", headSHA, attempts)
+		state.Status = "attempts_exhausted"
 		l.appendAudit(&state, AuditEntry{
 			Timestamp:  obs.ObservedAt,
 			DeliveryID: ev.DeliveryID,
 			EventType:  ev.EventType,
 			HeadSHA:    headSHA,
-			Action:     "charter_guard",
+			Action:     "attempt_limit",
 			Outcome:    "blocked",
-			Detail:     decision.Code + ": " + decision.Reason,
+			Detail:     reason,
 		})
 		restate.Set(ctx, itemLedgerStateKey, state)
 		return HandleResult{
@@ -358,12 +344,16 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			DeliveryID:     ev.DeliveryID,
 			HeadSHA:        headSHA,
 			PolicyHash:     policyHash,
-			Status:         "blocked_charter",
+			Status:         "attempts_exhausted",
 			Skipped:        true,
-			Reason:         decision.Code + ": " + decision.Reason,
-			AttemptsForSHA: state.AttemptsBySHA[headSHA],
+			Reason:         reason,
+			AttemptsForSHA: attempts,
 			FromCache:      obs.Metadata.FromCache,
 		}, nil
+	}
+	changedPaths := make([]string, 0, len(obs.Metadata.Files))
+	for _, f := range obs.Metadata.Files {
+		changedPaths = append(changedPaths, f.Filename)
 	}
 
 	// Step 4: Enforce durable fine-grained rate limit via the RateLimiter Virtual Object.
@@ -460,7 +450,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	reviewRes.ArtifactPath, err = restate.Run(ctx, func(restate.RunContext) (string, error) {
 		return WriteShadowArtifact(l.cfg.ShadowDir, ShadowArtifact{
 			SchemaVersion: "1.0",
-			ShadowMode:    l.cfg.Charter.ShadowModeOnly,
+			ShadowMode:    l.cfg.ShadowMode,
 			EntityKey:     entityKey,
 			DeliveryID:    ev.DeliveryID,
 			Owner:         ev.Owner,
@@ -480,7 +470,6 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	// Step 6: Persist structured ReviewSummary + HeadSHA + AuditLog in Restate durable state.
 	state.LastReviewedSHA = headSHA
 	state.PolicyHash = policyHash
-	state.SpentMicros += reviewRes.Summary.CostMicros
 	state.Status = "reviewed"
 	state.LastReview = reviewRes.Summary
 	state.ShadowArtifactPath = reviewRes.ArtifactPath
@@ -492,7 +481,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		HeadSHA:    headSHA,
 		Action:     "shadow_review",
 		Outcome:    "reviewed",
-		Detail:     fmt.Sprintf("verdict=%s findings=%d costMicros=%d artifact=%s", reviewRes.Summary.Verdict, len(reviewRes.Summary.Findings), reviewRes.Summary.CostMicros, reviewRes.ArtifactPath),
+		Detail:     fmt.Sprintf("verdict=%s findings=%d artifact=%s", reviewRes.Summary.Verdict, len(reviewRes.Summary.Findings), reviewRes.ArtifactPath),
 	})
 	restate.Set(ctx, itemLedgerStateKey, state)
 
