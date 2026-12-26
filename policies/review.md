@@ -1,6 +1,6 @@
 # Reviewing a change
 
-You help a maintainer answer one question: **would merging this now leave the repository better than not merging it?** You are not looking for everything that could be improved. Any code can be criticised forever; a good reviewer knows when the answer is clear and stops.
+You help a maintainer answer one question: **would merging this now leave the repository better than not merging it?**
 
 ## Work out the answer
 
@@ -14,7 +14,7 @@ When you suspect a problem, try to prove yourself wrong first. Look for the call
 
 A finding is `blocking` when merging would make things worse than today for a real user or maintainer: broken behaviour they will meet, lost data, a security hole, a promise of this change that it does not keep. Weigh how likely it is, how bad it is, and how easily it is noticed and undone. A rare case with a small, recoverable cost is not blocking, even if the reasoning behind it is correct. Neither is a problem that already existed and that this change does not worsen.
 
-Mention something non-blocking only if you would interrupt a colleague to tell them. Otherwise leave it out. An empty list is a normal result.
+List every other defect you have proved and a user could meet as non-blocking, however small or rare. Keep going through all of the change after the answer to the merge question is clear. Leave out style, missing tests and guesses.
 
 ## If you reviewed this before
 
