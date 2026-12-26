@@ -66,6 +66,7 @@ type Loop struct {
 	Batch        time.Duration // lets a burst of events become one judgment
 	Retry        time.Duration // wait after a failure
 	CallsPerHour int           // model calls for all matters together; a review counts twice
+	AtOnce       int           // matters judged or reviewed at the same time
 	PublicPerDay int           // public steps per repository and UTC day
 
 	ctx     context.Context
@@ -104,7 +105,7 @@ const (
 func (l *Loop) Start(ctx context.Context) error {
 	l.ctx = ctx
 	l.alarms, l.busy, l.reviews = map[ledger.Matter]*time.Timer{}, map[ledger.Matter]lock{}, map[string]bool{}
-	l.slots = make(lock, 4)
+	l.slots = make(lock, l.AtOnce)
 	for _, repo := range l.Repos {
 		matters, err := l.Ledger.Matters(repo)
 		if err != nil {

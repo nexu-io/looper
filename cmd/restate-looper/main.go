@@ -79,6 +79,8 @@ func runServe(args []string) (err error) {
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
 	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts twice")
 
+	atOnce := fs.Int("at-once", 40, "Judgments and reviews that may run at the same time; the model service refuses too many")
+
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -106,6 +108,9 @@ func runServe(args []string) (err error) {
 		return err
 	}
 
+	if *atOnce < 1 {
+		return errors.New("--at-once must be at least 1")
+	}
 	appCredsExplicit := flagWasExplicitlySet(fs, "app-creds")
 	appCreds, credsFile, err := ghclient.ResolveAppCredentials(*appCredsPath, appCredsExplicit)
 	if err != nil {
@@ -129,7 +134,7 @@ func runServe(args []string) (err error) {
 	ch.self = rt.GHClient.Login()
 	l := newLoop(rt, facts, *policiesDir, *model, *workDir)
 	l.Report = ch.report
-	l.CallsPerHour = *callsPerHour
+	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}
 	for slug := range ch.repos {
 		owner, repo, err := splitRepoSlug(slug)

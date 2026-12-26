@@ -35,7 +35,7 @@ type Reviewer struct {
 }
 
 // maxAttempts bounds the reviews of one commit that may fail, paid or not.
-const maxAttempts = 3
+const maxAttempts = 100
 
 // covers names what a review was about: a commit, read under one version of the policy.
 func (r Reviewer) covers(head string) string { return head + "@" + r.PolicyHash() }
@@ -73,23 +73,27 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 		return notDone("only a pull request has code to review"), nil
 	}
 	subject := l.Review.covers(now.Head)
-	asked, err := l.facts(m, kindReviewAsked)
+	earlier, err := l.facts(m, kindReviewAsked, kindReviewRun)
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	n := 0
-	for _, f := range asked {
+	asked, runs := 0, 0
+	for _, f := range earlier {
 		if f.Commit != subject {
 			continue
 		}
-		n++
+		if f.Kind == kindReviewRun {
+			runs++
+			continue
+		}
+		asked++
 		if failed, err := l.failed(m, f.ID); err != nil {
 			return ledger.Fact{}, err
 		} else if !failed {
 			return notDone("this commit was already reviewed, or is being reviewed"), nil
 		}
 	}
-	if n >= maxAttempts {
+	if n := max(asked, runs); n >= maxAttempts {
 		return notDone("reviewing this commit already failed %d times", n), nil
 	}
 	return ledger.Fact{Kind: kindReviewAsked, Commit: subject, Text: "started for commit " + now.Head}, nil
@@ -199,10 +203,7 @@ func (l *Loop) review(m ledger.Matter, entry ledger.Entry) error {
 	}
 	report, err := l.Review.run(l.ctx, req)
 	if err != nil {
-		if l.ctx.Err() == nil {
-			l.Report(fmt.Errorf("review of %s failed: %w", m, err))
-		}
-		return result(kindReviewFailed, err.Error())
+		return err // like a failed judgment, tried again after a while
 	}
 	raw, err := json.MarshalIndent(report.Opinion, "", " ")
 	if err != nil {
