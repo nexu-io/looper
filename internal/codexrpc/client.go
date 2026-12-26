@@ -186,7 +186,7 @@ func normalizeClientOptions(opts ClientOptions) ClientOptions {
 		opts.Binary = DefaultCodexBinary()
 	}
 	if len(opts.Args) == 0 {
-		opts.Args = []string{"app-server"}
+		opts.Args = []string{"-c", checkoutOnlyConfig, "-c", `default_permissions="` + checkoutOnly + `"`, "app-server"}
 	}
 	if opts.ClientName == "" {
 		opts.ClientName = "restate-looper"
@@ -253,7 +253,7 @@ func (c *AppServerClient) Initialize(ctx context.Context) (*InitializeResponse, 
 			Version: c.opts.ClientVersion,
 		},
 		Capabilities: &InitializeCapabilities{
-			ExperimentalAPI: false,
+			ExperimentalAPI: true, // needed to select a permission profile
 		},
 	}
 	var resp InitializeResponse
@@ -284,7 +284,7 @@ func (c *AppServerClient) ListThreads(ctx context.Context, limit int) (*ThreadLi
 // reviewer (routing all escalations to our fail-closed handler), and ephemeral mode.
 func (c *AppServerClient) StartThread(ctx context.Context, params ThreadStartParams) (*ThreadStartResponse, error) {
 	// Hard fail-closed enforcement: read-only review mode can never be escalated.
-	params.Sandbox = SandboxReadOnly
+	params.Permissions = checkoutOnly
 	params.ApprovalPolicy = ApprovalUntrusted
 	params.ApprovalsReviewer = ReviewerUser
 	if params.Ephemeral == nil {
@@ -347,7 +347,7 @@ func (c *AppServerClient) StartTurn(ctx context.Context, threadID, prompt string
 		Model:             opts.Model,
 		ApprovalPolicy:    ApprovalUntrusted,
 		ApprovalsReviewer: ReviewerUser,
-		SandboxPolicy:     ReadOnlySandboxPolicy(),
+		Permissions:       checkoutOnly,
 		OutputSchema:      opts.OutputSchema,
 	}
 
@@ -912,7 +912,6 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 	ephemeral := true
 	threadResp, err := e.Client.StartThread(ctx, ThreadStartParams{
 		Cwd:                   req.WorktreePath,
-		Sandbox:               SandboxReadOnly,
 		ApprovalPolicy:        ApprovalUntrusted,
 		ApprovalsReviewer:     ReviewerUser,
 		DeveloperInstructions: sysInstructions,
@@ -978,7 +977,7 @@ func (e *CodexReviewExecutor) ReviewPR(ctx context.Context, req ReviewRequest) (
 	report.TurnID = turnRes.TurnID
 	report.BlockedApprovals = turnRes.BlockedApprovals
 	trace := make([]string, 0, len(turnRes.ProtocolTrace)+3)
-	trace = append(trace, fmt.Sprintf("-> %s (sandbox=%s approvalPolicy=%s approvalsReviewer=%s)", MethodThreadStart, SandboxReadOnly, ApprovalUntrusted, ReviewerUser))
+	trace = append(trace, fmt.Sprintf("-> %s (permissions=%s approvalPolicy=%s approvalsReviewer=%s)", MethodThreadStart, checkoutOnly, ApprovalUntrusted, ReviewerUser))
 	trace = append(trace, fmt.Sprintf("<- %s (thread=%s model=%s/%s)", MethodThreadStart, threadID, threadResp.ModelProvider, threadResp.Model))
 	trace = append(trace, turnRes.ProtocolTrace...)
 	trace = append(trace, fmt.Sprintf("-> %s (thread=%s)", MethodThreadUnsubscribe, threadID))

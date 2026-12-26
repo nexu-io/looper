@@ -285,8 +285,8 @@ func (m *mockAppServer) handleClientRequest(id json.RawMessage, method string, p
 		if err := json.Unmarshal(params, &p); err != nil {
 			m.recordViolation("invalid thread/start params: " + err.Error())
 		}
-		if p.Sandbox != SandboxReadOnly {
-			m.recordViolation(fmt.Sprintf("thread/start sandbox must be read-only, got %q", p.Sandbox))
+		if p.Permissions != checkoutOnly {
+			m.recordViolation(fmt.Sprintf("thread/start sandbox must be read-only, got %q", p.Permissions))
 		}
 		if p.ApprovalPolicy != ApprovalUntrusted {
 			m.recordViolation(fmt.Sprintf("thread/start approvalPolicy must be untrusted, got %q", p.ApprovalPolicy))
@@ -343,8 +343,8 @@ func (m *mockAppServer) handleClientRequest(id json.RawMessage, method string, p
 		if err := json.Unmarshal(params, &p); err != nil {
 			m.recordViolation("invalid turn/start params: " + err.Error())
 		}
-		if p.SandboxPolicy == nil || p.SandboxPolicy.Type != "readOnly" || p.SandboxPolicy.NetworkAccess {
-			m.recordViolation(fmt.Sprintf("turn/start must enforce readOnly/no-network SandboxPolicy, got %+v", p.SandboxPolicy))
+		if p.Permissions != checkoutOnly {
+			m.recordViolation(fmt.Sprintf("turn/start must use %s, got %q", checkoutOnly, p.Permissions))
 		}
 		if p.ApprovalPolicy != ApprovalUntrusted {
 			m.recordViolation(fmt.Sprintf("turn/start approvalPolicy must be untrusted, got %q", p.ApprovalPolicy))

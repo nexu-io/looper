@@ -22,7 +22,7 @@ type AskRequest struct {
 func (c *AppServerClient) AskJSON(ctx context.Context, req AskRequest, out any) (int64, error) {
 	ephemeral := true
 	th, err := c.StartThread(ctx, ThreadStartParams{
-		Cwd: req.Cwd, Sandbox: SandboxReadOnly, ApprovalPolicy: ApprovalUntrusted, ApprovalsReviewer: ReviewerUser,
+		Cwd: req.Cwd, ApprovalPolicy: ApprovalUntrusted, ApprovalsReviewer: ReviewerUser,
 		DeveloperInstructions: req.Instructions, Ephemeral: &ephemeral, Model: req.Model,
 	})
 	if err != nil {

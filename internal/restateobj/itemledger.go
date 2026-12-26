@@ -608,17 +608,17 @@ func BindSteward(srv *server.Restate, s *Steward) {
 }
 
 // BindObjects binds both ItemLedger and RateLimiter Virtual Objects onto a Restate server.
-// ItemLedger is configured with a 10m inactivity timeout and 24h idempotency retention so
-// long-running live Codex review turns inside restate.Run are not prematurely suspended.
+// The ItemLedger inactivity timeout must stay longer than a checkout plus the 15m review limit;
+// otherwise Restate stops a slow review and pays for it again.
 func BindObjects(srv *server.Restate, ledger *ItemLedger, limiter *RateLimiter) *server.Restate {
 	if srv == nil {
 		srv = server.NewRestate()
 	}
 	if ledger != nil {
 		srv.Bind(restate.Reflect(ledger,
-			restate.WithInactivityTimeout(10*time.Minute),
+			restate.WithInactivityTimeout(30*time.Minute),
 			restate.WithAbortTimeout(2*time.Minute),
-			restate.WithIdempotencyRetention(24*time.Hour),
+			restate.WithIdempotencyRetention(96*time.Hour), // longer than GitHub keeps deliveries
 		))
 	}
 	if limiter != nil {

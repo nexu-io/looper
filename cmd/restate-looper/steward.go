@@ -59,7 +59,12 @@ func newSteward(rt *appRuntime, policiesDir, model, workDir string, limit restat
 				return d, 0, err
 			}
 			// An empty directory: the model gets its facts from the prompt, not from this machine.
-			cwd, err := os.MkdirTemp("", "looper-steward-")
+			// Under the work directory, because the sandbox cannot read the system temp directory.
+			absWorkDir, err := filepath.Abs(workDir)
+			if err != nil {
+				return d, 0, err
+			}
+			cwd, err := os.MkdirTemp(absWorkDir, "steward-cwd-")
 			if err != nil {
 				return d, 0, err
 			}
