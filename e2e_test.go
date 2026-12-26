@@ -259,7 +259,7 @@ func TestE2ERestateLiveServerIdempotencyNoOpAndRateLimiter(t *testing.T) {
 	if reviewExecCalls.Load() != 1 {
 		t.Fatalf("expected reviewExecCalls=1, got %d", reviewExecCalls.Load())
 	}
-	if _, err := os.Stat(filepath.Join(shadowDir, "pr-719", "review.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(shadowDir, "nexu-io__looper", "pr-719", "review.json")); err != nil {
 		t.Fatalf("expected shadow artifact on disk: %v", err)
 	}
 

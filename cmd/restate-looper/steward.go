@@ -35,8 +35,9 @@ var decisionSchema = json.RawMessage(`{
 func newSteward(rt *appRuntime, policiesDir, model, workDir string) *restateobj.Steward {
 	dir := filepath.Join(workDir, "steward")
 	return &restateobj.Steward{
-		Snapshot: rt.GHClient.SnapshotRepo,
-		Dir:      dir,
+		Snapshot:   rt.GHClient.SnapshotRepo,
+		Permission: rt.GHClient.Permission,
+		Dir:        dir,
 		Decide: func(ctx context.Context, in restateobj.DecideInput) (restateobj.Decision, int64, error) {
 			var d restateobj.Decision
 			// Read each time, so editing the policy takes effect without a restart.

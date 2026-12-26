@@ -60,11 +60,10 @@ type eventPayload struct {
 }
 
 type eventItem struct {
-	Number      int    `json:"number"`
-	Title       string `json:"title"`
-	Body        string `json:"body"`
-	State       string `json:"state"`
-	Association string `json:"author_association"`
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	State  string `json:"state"`
 }
 
 type checkItem struct {
@@ -83,13 +82,13 @@ func toSignal(event, guid string, p eventPayload, at time.Time) restateobj.Signa
 	sig := restateobj.Signal{DeliveryID: guid, Event: event, Action: p.Action, Sender: p.Sender.Login, At: at.UTC()}
 	for _, it := range []*eventItem{p.PullRequest, p.Issue} {
 		if it != nil {
-			sig.Number, sig.Text, sig.Association = it.Number, it.Title, it.Association
+			sig.Number, sig.Text = it.Number, it.Title
 		}
 	}
 	// The newest words matter most: a comment or review replaces the item title.
 	for _, it := range []*eventItem{p.Review, p.Comment} {
 		if it != nil {
-			sig.Text, sig.Association = strings.TrimSpace(it.State+" "+it.Body), it.Association
+			sig.Text = strings.TrimSpace(it.State + " " + it.Body)
 		}
 	}
 	for _, c := range []*checkItem{p.CheckRun, p.CheckSuite} {

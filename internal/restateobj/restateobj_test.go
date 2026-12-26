@@ -216,7 +216,7 @@ func TestItemLedgerNoOpAndShadowArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteShadowArtifact: %v", err)
 	}
-	wantPath := filepath.Join(shadowDir, "pr-719", "review.json")
+	wantPath := filepath.Join(shadowDir, "nexu-io__looper", "pr-719", "review.json")
 	if writtenPath != wantPath {
 		t.Fatalf("expected shadow artifact path %q, got %q", wantPath, writtenPath)
 	}

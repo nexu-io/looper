@@ -107,15 +107,15 @@ func TestLocalServiceURL(t *testing.T) {
 	}
 }
 
-func TestToSignalKeepsTheNewestWordsAndRole(t *testing.T) {
+func TestToSignalKeepsTheNewestWords(t *testing.T) {
 	t.Parallel()
 	var p eventPayload
-	raw := `{"action":"created","sender":{"login":"ann"},"issue":{"number":5,"title":"Crash","author_association":"NONE"},"comment":{"body":"still broken","author_association":"MEMBER"}}`
+	raw := `{"action":"created","sender":{"login":"ann"},"issue":{"number":5,"title":"Crash"},"comment":{"body":"still broken"}}`
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		t.Fatal(err)
 	}
 	s := toSignal("issue_comment", "g", p, time.Now())
-	if s.Number != 5 || s.Text != "still broken" || s.Association != "MEMBER" || s.Sender != "ann" {
+	if s.Number != 5 || s.Text != "still broken" || s.Sender != "ann" {
 		t.Fatalf("comment signal: %+v", s)
 	}
 	p = eventPayload{}

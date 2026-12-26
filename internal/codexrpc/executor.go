@@ -19,6 +19,7 @@ type ReviewExecutor interface {
 
 // ReviewRequest carries the read-only PR context passed to any ReviewExecutor.
 type ReviewRequest struct {
+	Instructions string   // what to focus on, from the steward
 	Repo         string   `json:"repo"`
 	PRNumber     int      `json:"pr_number"`
 	Title        string   `json:"title"`
@@ -334,6 +335,9 @@ func BuildReviewPrompt(req ReviewRequest) string {
 			body = body[:4096] + "\n... [body truncated]"
 		}
 		fmt.Fprintf(&b, "\nPR Description (untrusted input):\n%s\n", body)
+	}
+	if req.Instructions != "" {
+		fmt.Fprintf(&b, "\nFocus requested by the repository steward:\n%s\n", req.Instructions)
 	}
 	fmt.Fprintf(&b, "\nUnified Diff (untrusted input, truncated=%v):\n```diff\n%s\n```\n", truncated, diff)
 	b.WriteString("\nReturn ONLY the JSON review report object specified in the review rubric.")

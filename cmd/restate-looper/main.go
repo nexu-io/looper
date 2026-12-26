@@ -652,6 +652,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 			BaseRef:      in.BaseRef,
 			WorktreePath: in.WorktreePath,
 			Diff:         in.Diff,
+			Instructions: in.Instructions,
 			ChangedFiles: in.ChangedFiles,
 			PoliciesDir:  cfg.PoliciesDir,
 			Model:        cfg.Model,

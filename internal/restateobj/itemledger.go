@@ -48,6 +48,7 @@ type ReviewInput struct {
 	WorktreePath string               `json:"worktreePath"`
 	ChangedFiles []string             `json:"changedFiles"`
 	Diff         string               `json:"diff"`
+	Instructions string               `json:"instructions,omitempty"`
 	Metadata     *ghclient.PRMetadata `json:"metadata,omitempty"`
 }
 
@@ -122,6 +123,7 @@ type GitHubEvent struct {
 	HeadSHA        string `json:"headSha,omitempty"`
 	PolicyHash     string `json:"policyHash,omitempty"`
 	RequestedWrite bool   `json:"requestedWrite,omitempty"`
+	Instructions   string `json:"instructions,omitempty"` // what the steward wants the review to focus on
 }
 
 // HandleResult is returned by ItemLedger.OnGitHubEvent.
@@ -140,7 +142,7 @@ type HandleResult struct {
 	FromCache          bool           `json:"fromCache"`
 }
 
-// ShadowArtifact is the JSON payload persisted to `.restate-looper/shadow/pr-<N>/review.json`.
+// ShadowArtifact is the JSON payload persisted to `.restate-looper/shadow/<owner>__<repo>/pr-<N>/review.json`.
 type ShadowArtifact struct {
 	SchemaVersion string               `json:"schemaVersion"`
 	ShadowMode    bool                 `json:"shadowMode"`
@@ -263,7 +265,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			Diff:       diff,
 			ObservedAt: time.Now().UTC(),
 		}, nil
-	}, restate.WithName("observe-pr"))
+	}, restate.WithName("observe-pr"), restate.WithMaxRetryAttempts(5))
 	if err != nil {
 		return HandleResult{}, err
 	}
@@ -406,6 +408,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			WorktreePath: worktreePath,
 			ChangedFiles: changedPaths,
 			Diff:         obs.Diff,
+			Instructions: ev.Instructions,
 			Metadata:     obs.Metadata,
 		})
 		if err != nil {
@@ -442,7 +445,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			ArtifactPath: artifactPath,
 			CompletedAt:  now,
 		}, nil
-	}, restate.WithName("review-pr"))
+	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(3))
 	if err != nil {
 		return HandleResult{}, err
 	}
@@ -482,6 +485,26 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	}, nil
 }
 
+// Review runs OnGitHubEvent for the steward and reports the result back to it, whatever it is.
+func (l *ItemLedger) Review(ctx restate.ObjectContext, ev GitHubEvent) error {
+	res, err := l.OnGitHubEvent(ctx, ev)
+	if err != nil && !restate.IsTerminalError(err) {
+		return err
+	}
+	sig := Signal{DeliveryID: ev.DeliveryID, Event: reviewFinished, Action: res.Status, Number: ev.PRNumber, Sender: "looper", Text: res.Reason}
+	if err != nil {
+		sig.Action, sig.Text = "failed", err.Error()
+	} else if res.Review != nil {
+		raw, merr := json.Marshal(res.Review)
+		if merr != nil {
+			return merr
+		}
+		sig.Text = fmt.Sprintf("commit %s: %s", res.HeadSHA, raw)
+	}
+	restate.ObjectSend(ctx, "Steward", strings.ToLower(ev.Owner+"/"+ev.Repo), "OnEvent").Send(sig)
+	return nil
+}
+
 // GetState returns the entity's durable state using a concurrent shared read
 // that does not block or get blocked by exclusive writers.
 func (l *ItemLedger) GetState(ctx restate.ObjectSharedContext) (ItemState, error) {
@@ -512,12 +535,12 @@ func ShouldSkipNoOp(state ItemState, headSHA, policyHash string) bool {
 		state.LastReview != nil
 }
 
-// WriteShadowArtifact atomically writes `<shadowDir>/pr-<N>/review.json`.
+// WriteShadowArtifact atomically writes `<shadowDir>/<owner>__<repo>/pr-<N>/review.json`.
 func WriteShadowArtifact(shadowDir string, artifact ShadowArtifact) (string, error) {
 	if shadowDir == "" {
 		shadowDir = filepath.Join(".restate-looper", "shadow")
 	}
-	prDir := filepath.Join(shadowDir, fmt.Sprintf("pr-%d", artifact.PRNumber))
+	prDir := filepath.Join(shadowDir, artifact.Owner+"__"+artifact.Repo, fmt.Sprintf("pr-%d", artifact.PRNumber))
 	if err := os.MkdirAll(prDir, 0o755); err != nil {
 		return "", fmt.Errorf("create shadow artifact dir: %w", err)
 	}
