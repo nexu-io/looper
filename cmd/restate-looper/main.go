@@ -90,6 +90,7 @@ func runServe(args []string) error {
 	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle; events from other repos are ignored")
 	pollEvery := fs.Duration("poll-deliveries", 15*time.Second, "How often to pull App webhook deliveries from GitHub (0 disables; needs App credentials)")
 	restateAdmin := fs.String("restate-admin", "http://127.0.0.1:9070", "Restate Admin URL used to register this service on startup (empty skips)")
+	advertiseURL := fs.String("advertise-url", "", "URL Restate uses to reach this service (default: derived from --listen)")
 	listenAddr := fs.String("listen", "127.0.0.1:9080", "Restate sdk-go service endpoint listen address")
 	webhookListen := fs.String("webhook-listen", "127.0.0.1:8081", "GitHub Webhook HTTP ingress listen address (empty disables push)")
 	restateIngress := fs.String("restate-ingress", "http://127.0.0.1:8080", "Restate Ingress base URL")
@@ -169,7 +170,14 @@ func runServe(args []string) error {
 		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
 			return err
 		}
-		names, err := registerRestateDeployment(ctx, *restateAdmin, "http://"+*listenAddr)
+		serviceURL := *advertiseURL
+		if serviceURL == "" {
+			var err error
+			if serviceURL, err = localServiceURL(*listenAddr); err != nil {
+				return err
+			}
+		}
+		names, err := registerRestateDeployment(ctx, *restateAdmin, serviceURL)
 		if err != nil {
 			return err
 		}
@@ -780,6 +788,18 @@ func newWebhookHandler(fwd *eventForwarder, secret string) http.Handler {
 	mux.HandleFunc("/webhook/github", handler)
 	mux.HandleFunc("/", handler)
 	return mux
+}
+
+// localServiceURL turns a listen address into a URL, using loopback for wildcard hosts.
+func localServiceURL(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", fmt.Errorf("invalid --listen %q: %w", listen, err)
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
 }
 
 func resolveWebhookSecret(flagOrEnvSecret string, appCreds *ghclient.AppCredentials) (secret string, source string) {

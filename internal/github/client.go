@@ -240,6 +240,10 @@ type outerMetricsTransport struct {
 
 func (t *outerMetricsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.metrics.requests.Add(1)
+	// GitHub marks responses fresh for 60s. Revalidate every read instead (a cheap ETag 304
+	// when unchanged), otherwise new events and new head commits show up a minute late.
+	req = req.Clone(req.Context())
+	req.Header.Set("Cache-Control", "max-age=0")
 	resp, err := t.next.RoundTrip(req)
 	if err != nil {
 		return nil, err

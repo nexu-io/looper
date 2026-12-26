@@ -173,17 +173,18 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 	for _, d := range deliveries {
 		if _, dup := p.seen[d.ID]; !dup {
 			if p.repoIDs[d.RepoID] && needsReview(d.Event, d.Action) {
+				var outcome forwardOutcome
 				body, ferr := p.source.DeliveryPayload(ctx, d.ID)
 				if ferr == nil {
-					_, ferr = p.forwarder.Forward(ctx, d.Event, d.GUID, body)
+					outcome, ferr = p.forwarder.Forward(ctx, d.Event, d.GUID, body)
 				}
-				if ferr != nil && !errors.Is(ferr, errBadEvent) {
+				if ferr != nil && !errors.Is(ferr, errBadEvent) && !errors.Is(ferr, ghclient.ErrNoPayload) {
 					err = fmt.Errorf("delivery %s: %w", d.GUID, ferr)
 					break
 				}
 				if ferr != nil {
 					fmt.Printf("[events] skipped delivery %s: %v\n", d.GUID, ferr)
-				} else {
+				} else if outcome == forwardAccepted {
 					accepted++
 					fmt.Printf("[events] %s.%s delivery=%s queued %s after GitHub recorded it\n",
 						d.Event, d.Action, d.GUID, now.Sub(d.DeliveredAt).Round(time.Second))

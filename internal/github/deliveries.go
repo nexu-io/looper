@@ -21,6 +21,9 @@ type Delivery struct {
 	DeliveredAt time.Time
 }
 
+// ErrNoPayload means GitHub has no body for a delivery; retrying cannot help.
+var ErrNoPayload = errors.New("delivery has no payload")
+
 // ErrNotApp is returned when App-only endpoints are used without App credentials.
 var ErrNotApp = errors.New("webhook deliveries require GitHub App credentials")
 
@@ -69,7 +72,7 @@ func (c *Client) DeliveryPayload(ctx context.Context, id int64) (json.RawMessage
 		return nil, fmt.Errorf("get app hook delivery %d: %w", id, err)
 	}
 	if d.Request == nil || d.Request.RawPayload == nil {
-		return nil, fmt.Errorf("app hook delivery %d has no payload", id)
+		return nil, fmt.Errorf("app hook delivery %d: %w", id, ErrNoPayload)
 	}
 	return *d.Request.RawPayload, nil
 }

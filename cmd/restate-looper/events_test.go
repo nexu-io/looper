@@ -26,6 +26,9 @@ func (f *fakeDeliveries) ListDeliveriesSince(_ context.Context, since time.Time)
 }
 
 func (f *fakeDeliveries) DeliveryPayload(_ context.Context, id int64) (json.RawMessage, error) {
+	if id == 40 {
+		return nil, ghclient.ErrNoPayload
+	}
 	return json.RawMessage(fmt.Sprintf(`{"action":"opened","pull_request":{"number":%d,"head":{"sha":"abc"}},"repository":{"name":"looper","owner":{"login":"nexu-io"}}}`, id)), nil
 }
 
@@ -66,6 +69,7 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	src.all = append(src.all,
 		ghclient.Delivery{ID: 2, GUID: "other-repo", Event: "pull_request", Action: "opened", RepoID: 8, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 3, GUID: "closed", Event: "pull_request", Action: "closed", RepoID: 7, DeliveredAt: at(1)},
+		ghclient.Delivery{ID: 40, GUID: "no-payload", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 4, GUID: "want-a", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 5, GUID: "want-b", Event: "pull_request", Action: "synchronize", RepoID: 7, DeliveredAt: at(10)},
 	)
@@ -85,5 +89,20 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	}
 	if fmt.Sprint(keys) != "[want-a want-b]" {
 		t.Fatalf("unexpected events: %v", keys)
+	}
+}
+
+func TestLocalServiceURL(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		":9080":          "http://127.0.0.1:9080",
+		"0.0.0.0:9080":   "http://127.0.0.1:9080",
+		"[::]:9080":      "http://127.0.0.1:9080",
+		"10.0.0.5:9080":  "http://10.0.0.5:9080",
+		"127.0.0.1:9080": "http://127.0.0.1:9080",
+	} {
+		if got, err := localServiceURL(in); err != nil || got != want {
+			t.Errorf("localServiceURL(%q) = %q, %v; want %q", in, got, err, want)
+		}
 	}
 }
