@@ -35,7 +35,7 @@ type Judgment struct {
 	Assessment       string   `json:"assessment"`
 	Steps            []Step   `json:"steps"`
 	WaitingFor       []string `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
-	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
+	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter with nothing left to learn from
 	Head             string   `json:"head,omitempty"`   // set by code: the commit it was looking at
 	Through          string   `json:"through"`          // set by code: the last fact it could know of
 	Tokens           int64    `json:"tokens"`           // set by code
@@ -105,9 +105,9 @@ func (l lock) take(ctx context.Context) bool {
 func (l lock) free() { <-l }
 
 const (
-	minCheck   = 30 * time.Minute
-	maxCheck   = 24 * time.Hour
-	staleAfter = time.Hour // a step this old is judged again instead of carried out late
+	minCheck   = 30           // minutes
+	maxCheck   = 30 * 24 * 60 // minutes
+	staleAfter = time.Hour    // a step this old is judged again instead of carried out late
 
 	// Someone who pushes again this soon is probably not done, so wait until they stop, but not forever.
 	pushAgain = 2 * time.Minute
@@ -298,7 +298,7 @@ func (l *Loop) due(m ledger.Matter, st *state) time.Time {
 		at = l.settled(st)
 	}
 	if st.last != nil && st.last.NextCheckMinutes > 0 {
-		check := st.lastAt.Seen.Add(min(max(time.Duration(st.last.NextCheckMinutes)*time.Minute, minCheck), maxCheck))
+		check := st.lastAt.Seen.Add(time.Duration(min(max(st.last.NextCheckMinutes, minCheck), maxCheck)) * time.Minute)
 		if at.IsZero() || check.Before(at) {
 			at = check
 		}
@@ -413,7 +413,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, l.record(m, ledger.Fact{ID: id, Kind: kindFailed, Quiet: true, Text: err.Error()})
 	}
 	if m.Number == 0 && j.NextCheckMinutes <= 0 {
-		j.NextCheckMinutes = int(maxCheck / time.Minute) // a repository is never over
+		j.NextCheckMinutes = 24 * 60 // a repository is never over
 	}
 	j.Through, j.Tokens, j.Head = through, tokens, present.Head
 	raw, err := json.MarshalIndent(j, "", " ")
