@@ -144,7 +144,7 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
-	l := newLoop(client, codex, facts, *policiesDir, *model, folder)
+	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder)
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}

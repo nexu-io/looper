@@ -35,14 +35,13 @@ type Step struct {
 
 // Judgment is the model's answer each time it looks at a matter.
 type Judgment struct {
-	Assessment       string    `json:"assessment"`
-	Steps            []Step    `json:"steps"`
-	WaitingFor       []string  `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
-	NextCheckMinutes int       `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
-	Head             string    `json:"head,omitempty"`   // set by code: the commit it was looking at
-	Updated          time.Time `json:"updated,omitzero"` // set by code: when that pull request had last changed
-	Through          string    `json:"through"`          // set by code: the last fact it could know of
-	Tokens           int64     `json:"tokens"`           // set by code
+	Assessment       string   `json:"assessment"`
+	Steps            []Step   `json:"steps"`
+	WaitingFor       []string `json:"waitingFor"`       // CI results worth waking up for; everything else always wakes
+	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter that is over
+	Head             string   `json:"head,omitempty"`   // set by code: the commit it was looking at
+	Through          string   `json:"through"`          // set by code: the last fact it could know of
+	Tokens           int64    `json:"tokens"`           // set by code
 }
 
 // Kinds of facts written here. The rest come from channels.
@@ -291,8 +290,8 @@ func (st *state) wakes(f ledger.Fact) bool {
 
 // due is when the matter needs the model next; zero is never.
 func (l *Loop) due(m ledger.Matter, st *state) time.Time {
-	if len(st.unfinished()) > 0 && !st.waiting() {
-		return time.Now()
+	if open := st.unfinished(); len(open) > 0 && !st.waiting() {
+		return l.goOn(m, st, open[0])
 	}
 	var at time.Time
 	if m.Number == 0 && st.last == nil {
@@ -311,6 +310,25 @@ func (l *Loop) due(m ledger.Matter, st *state) time.Time {
 		at = again
 	}
 	return at
+}
+
+// goOn is when to carry out a step: now, unless it was sent and got no answer. GitHub may need a
+// moment to show what it did. Taking a merge back does not wait.
+func (l *Loop) goOn(m ledger.Matter, st *state, i int) time.Time {
+	now := time.Now()
+	for _, e := range slices.Backward(st.entries) {
+		if !strings.HasPrefix(e.ID, stepID(st.lastAt.ID, i)+".act.") {
+			continue
+		}
+		if needs, err := l.World.Needs(m, st.last.Steps[i]); err != nil || needs == ghclient.Branch {
+			return now
+		}
+		if at := e.Seen.Add(l.Retry); at.After(now) {
+			return at
+		}
+		return now
+	}
+	return now
 }
 
 // settled is when the news is worth a judgment: at once for the result of a review, which comes
@@ -359,11 +377,11 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if err != nil {
 		return again, err
 	}
-	if len(st.unfinished()) > 0 && !st.waiting() {
-		return again, l.finish(m)
-	}
 	if at := l.due(m, st); at.IsZero() || at.After(time.Now()) {
 		return again, nil
+	}
+	if len(st.unfinished()) > 0 && !st.waiting() {
+		return again, l.finish(m)
 	}
 	if !l.slots.take(l.ctx) {
 		return again, l.ctx.Err()
@@ -371,7 +389,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	defer l.slots.free()
 	// What waited for the review was decided without knowing the news, so it is decided again.
 	for _, i := range st.unfinished() {
-		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": not done, " + overtaken}); err != nil {
+		if err := l.record(m, ledger.Fact{ID: stepID(st.lastAt.ID, i), Kind: kindNotDone, Quiet: true, Text: st.last.Steps[i].Action + ": not done, " + newsFirst}); err != nil {
 			return again, err
 		}
 	}
@@ -406,7 +424,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if m.Number == 0 && j.NextCheckMinutes <= 0 {
 		j.NextCheckMinutes = int(maxCheck / time.Minute) // a repository is never over
 	}
-	j.Through, j.Tokens, j.Head, j.Updated = through, tokens, present.Head, present.Updated
+	j.Through, j.Tokens, j.Head = through, tokens, present.Head
 	raw, err := json.MarshalIndent(j, "", " ")
 	if err != nil {
 		return again, err

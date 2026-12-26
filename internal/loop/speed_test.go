@@ -81,7 +81,7 @@ func TestADecisionMadeEarlyNeedsACleanReview(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		}},
-		"a comment not reported yet": {during: func(f *fake, _ *Loop) { f.mu.Lock(); defer f.mu.Unlock(); f.updated = time.Now() }},
+		"a comment not reported yet": {during: func(f *fake, _ *Loop) { f.says("wait") }},
 		"a comment":                  {during: func(f *fake, l *Loop) { f.add(l, pr, "c", "comment", "wait, do not merge") }},
 		"a comment at the last moment": {during: func(f *fake, l *Loop) {
 			time.Sleep(14*time.Second + 999*time.Millisecond)
@@ -155,7 +155,8 @@ func TestOnlyTheNewestCodeIsReviewed(t *testing.T) {
 
 // Between approving and merging Looper can be interrupted, by a restart or by GitHub, and somebody can object.
 func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
-	for name, restart := range map[string]bool{"restart": true, "GitHub is down": false} {
+	for name, away := range map[string]time.Duration{"restart": 5 * time.Minute, "quick restart": time.Second, "GitHub is down": 0} {
+		restart := away > 0
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
@@ -182,10 +183,8 @@ func TestAnObjectionBetweenApprovingAndMerging(t *testing.T) {
 				f.l.Write = write
 				if restart {
 					l.Wait()
-					time.Sleep(5 * time.Minute)
-					f.mu.Lock()
-					f.updated = time.Now() // said, but not reported yet
-					f.mu.Unlock()
+					time.Sleep(away)
+					f.says("wait")
 					_, stop = f.run()
 				} else {
 					f.add(l, pr, "c", "comment", "wait, do not merge")

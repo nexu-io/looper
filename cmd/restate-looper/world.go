@@ -22,6 +22,11 @@ import (
 type world struct {
 	*ghclient.Client
 	workDir string
+	heard   *channel
+}
+
+func (w world) Hear(ctx context.Context, m ledger.Matter, since time.Time) error {
+	return final(w.heard.Hear(ctx, w.Client, m, since))
 }
 
 func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop.Present, error) {
@@ -41,7 +46,6 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		if now, err = w.Status(ctx, owner, repo, m.Number); err != nil {
 			return p, err
 		}
-		p.Updated = now.Updated // read before the rest, so nothing in between is missed
 	}
 	switch {
 	case m.Number == 0:
@@ -152,8 +156,8 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
-func newLoop(client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
-	w := world{client, workDir}
+func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string) *loop.Loop {
+	w := world{client, workDir, ch}
 	return &loop.Loop{
 		Ledger: facts, World: w,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,

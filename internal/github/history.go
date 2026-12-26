@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
+
+	gh "github.com/google/go-github/v68/github"
 )
 
 // Changed passes on every issue, pull request and comment changed since then, as GitHub's own
@@ -15,26 +18,41 @@ func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each
 	for _, list := range []struct{ what, path string }{
 		{"issue", "issues?state=all&"}, {"comment", "issues/comments?"}, {"line_comment", "pulls/comments?"},
 	} {
-		for page := 1; page > 0; {
-			path := fmt.Sprintf("repos/%s/%ssort=updated&direction=asc&per_page=100&page=%d", slug, list.path, page)
-			if !since.IsZero() {
-				path += "&since=" + since.UTC().Format(time.RFC3339)
-			}
-			req, err := c.gh.NewRequest(http.MethodGet, path, nil)
-			if err != nil {
-				return err
-			}
-			var items []json.RawMessage
-			resp, err := c.gh.Do(ctx, req, &items)
-			if err != nil {
-				return fmt.Errorf("list %ss of %s: %w", strings.ReplaceAll(list.what, "_", " "), slug, err)
-			}
-			for _, raw := range items {
-				if err := each(list.what, raw); err != nil {
-					return err
-				}
-			}
-			page = resp.NextPage
+		path := list.path + "sort=updated&direction=asc&"
+		if !since.IsZero() {
+			path += "since=" + since.UTC().Format(time.RFC3339) + "&"
+		}
+		if err := c.each(ctx, slug, path, func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
+			return fmt.Errorf("list %ss of %s: %w", strings.ReplaceAll(list.what, "_", " "), slug, err)
+		}
+	}
+	return nil
+}
+
+// Reviews passes on every review of a pull request.
+func (c *Client) Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error {
+	if err := c.each(ctx, slug, fmt.Sprintf("pulls/%d/reviews?", number), each); err != nil {
+		return fmt.Errorf("list reviews of %s#%d: %w", slug, number, err)
+	}
+	return nil
+}
+
+// each reads a list without the cache, which would keep every one of these addresses forever.
+func (c *Client) each(ctx context.Context, slug, path string, each func(raw json.RawMessage) error) error {
+	all, err := pages(math.MaxInt, func(at gh.ListOptions) (items []json.RawMessage, resp *gh.Response, err error) {
+		req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%sper_page=100&page=%d", slug, path, at.Page), nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		resp, err = c.writeGH.Do(ctx, req, &items)
+		return items, resp, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, raw := range all {
+		if err := each(raw); err != nil {
+			return err
 		}
 	}
 	return nil
