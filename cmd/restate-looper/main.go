@@ -147,6 +147,15 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	if *restateAdmin != "" {
+		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
+			return err
+		}
+		if err := restartWorkOfOlderBuild(ctx, *restateAdmin, filepath.Join(*workDir, "build")); err != nil {
+			return err
+		}
+	}
+
 	errCh := make(chan error, 2)
 	go func() {
 		fmt.Printf("[serve] Restate service endpoint listening on %s (ItemLedger, RateLimiter; auth=%s shadow=%v live-codex=%v policy=%s)\n",
@@ -160,9 +169,6 @@ func runServe(args []string) error {
 	}()
 	if *restateAdmin != "" {
 		if err := waitForTCP(ctx, *listenAddr, 15*time.Second); err != nil {
-			return err
-		}
-		if err := waitForHTTPHealth(ctx, *restateAdmin+"/health", time.Minute); err != nil {
 			return err
 		}
 		serviceURL := *advertiseURL
@@ -574,6 +580,31 @@ func computePolicyHash(policiesDir string, liveCodex bool) string {
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// restartWorkOfOlderBuild does nothing when the last start used this same executable.
+func restartWorkOfOlderBuild(ctx context.Context, adminURL, buildFile string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	build := fmt.Sprintf("%x", sha256.Sum256(raw))
+	if last, err := os.ReadFile(buildFile); err == nil && string(last) == build {
+		return nil
+	}
+	n, err := restateobj.RestartUnfinished(ctx, adminURL)
+	if err != nil {
+		return fmt.Errorf("restart work left by an older build: %w", err)
+	}
+	fmt.Printf("[serve] new build: restarted %d unfinished tasks\n", n)
+	if err := os.MkdirAll(filepath.Dir(buildFile), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(buildFile, []byte(build), 0o644)
 }
 
 func splitRepoSlug(slug string) (string, string, error) {

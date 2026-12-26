@@ -405,7 +405,38 @@ func requireRestateServerBin(t *testing.T) string {
 	return ""
 }
 
+func serveObjects(t *testing.T, addr string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) context.CancelFunc {
+	t.Helper()
+	srv := restateobj.BindObjects(server.NewRestate(), ledger, limiter)
+	for _, st := range stewards {
+		restateobj.BindSteward(srv, st)
+	}
+	handler, err := srv.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var protocols http.Protocols
+	protocols.SetUnencryptedHTTP2(true)
+	// Stopping cuts connections at once, like a killed process.
+	h := &http.Server{Addr: addr, Handler: handler, Protocols: &protocols}
+	go func() { _ = h.ListenAndServe() }()
+	waitTCP(t, addr, 5*time.Second)
+	return func() { _ = h.Close() }
+}
+
 func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) (string, func()) {
+	t.Helper()
+	env := startRestateEnv(t, ctx, restateBin, ledger, limiter, stewards...)
+	return env.ingress, env.stop
+}
+
+type restateEnv struct {
+	ingress, admin, service string
+	stopService             context.CancelFunc
+	stop                    func()
+}
+
+func startRestateEnv(t *testing.T, ctx context.Context, restateBin string, ledger *restateobj.ItemLedger, limiter *restateobj.RateLimiter, stewards ...*restateobj.Steward) restateEnv {
 	t.Helper()
 
 	svcPort := freePort(t)
@@ -414,15 +445,7 @@ func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, l
 	fabricPort := freePort(t)
 
 	svcAddr := fmt.Sprintf("127.0.0.1:%d", svcPort)
-	svcCtx, svcCancel := context.WithCancel(ctx)
-	srv := restateobj.BindObjects(server.NewRestate(), ledger, limiter)
-	for _, st := range stewards {
-		restateobj.BindSteward(srv, st)
-	}
-	go func() {
-		_ = srv.Start(svcCtx, svcAddr)
-	}()
-	waitTCP(t, svcAddr, 5*time.Second)
+	svcCancel := serveObjects(t, svcAddr, ledger, limiter, stewards...)
 
 	baseDir := t.TempDir()
 	cmd := exec.Command(restateBin,
@@ -501,7 +524,7 @@ func startRestateTestEnv(t *testing.T, ctx context.Context, restateBin string, l
 		t.Fatalf("register deployment failed (%d): %s", resp.StatusCode, string(b))
 	}
 
-	return ingressURL, cleanup
+	return restateEnv{ingressURL, adminURL, svcAddr, svcCancel, cleanup}
 }
 
 func startMockCodexAppServer(t *testing.T, ctx context.Context) (*codexrpc.AppServerClient, func()) {
