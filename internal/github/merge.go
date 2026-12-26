@@ -165,6 +165,10 @@ func (c *Client) Merge(ctx context.Context, owner, repo string, number int, head
 		} else if !errors.Is(notReady, ErrRefused) {
 			return "", notReady
 		}
+		// The queue may have refused because the pull request changed.
+		if _, err := c.mergeable(ctx, owner, repo, number, head, base); err != nil {
+			return "", err
+		}
 	}
 	if err := c.graphQL(ctx, owner+"/"+repo, mutAutoMerge, vars, nil); err != nil {
 		if notReady != nil {

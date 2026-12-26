@@ -55,6 +55,9 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+		if s.refuse[name] == "MOVED" { // to another branch, just now
+			s.pr["baseRefName"], s.refuse[name] = "main", "UNPROCESSABLE"
+		}
 		if kind := s.refuse[name]; kind != "" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{"type": kind, "message": name + " says no"}}})
 			return
@@ -107,6 +110,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, nil, "GitHub merges it", nil},
 		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "merged", nil},
 		{"new commit", open(map[string]any{"headRefOid": "I"}), nil, merge, nil, "", ErrRefused},
+		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, []string{enqueue + " H"}, "", ErrWriteBlocked},
 		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
 		{"approve other branch", open(map[string]any{"baseRefName": "main"}), nil, approveTwice, nil, "", ErrWriteBlocked},
