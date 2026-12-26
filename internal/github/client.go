@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -170,16 +171,17 @@ type PublishedComment struct {
 // and gregjones/httpcache for automatic ETag / 304 Not Modified revalidation.
 // By default Shadow is true (strictly read-only); write methods require Shadow == false.
 type Client struct {
-	Shadow   bool
-	gh       *gh.Client
-	diffGH   *gh.Client
-	writeGH  *gh.Client
-	maxFiles int
-	stats    *clientMetrics
-	appAuth  *AppAuthTransport
-	appCreds *AppCredentials
-	token    string
-	authMode string
+	permissions sync.Map // owner/repo/login -> cachedPermission
+	Shadow      bool
+	gh          *gh.Client
+	diffGH      *gh.Client
+	writeGH     *gh.Client
+	maxFiles    int
+	stats       *clientMetrics
+	appAuth     *AppAuthTransport
+	appCreds    *AppCredentials
+	token       string
+	authMode    string
 }
 
 type clientMetrics struct {

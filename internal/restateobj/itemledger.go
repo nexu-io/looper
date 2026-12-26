@@ -48,12 +48,16 @@ type ReviewInput struct {
 	WorktreePath string               `json:"worktreePath"`
 	ChangedFiles []string             `json:"changedFiles"`
 	Diff         string               `json:"diff"`
+	Instructions string               `json:"instructions,omitempty"`
+	Previous     *ReviewSummary       `json:"previous,omitempty"` // this PR's last review
+	PreviousSHA  string               `json:"previousSha,omitempty"`
 	Metadata     *ghclient.PRMetadata `json:"metadata,omitempty"`
 }
 
 // ReviewFinding is a single structured review finding.
 type ReviewFinding struct {
 	Severity   string `json:"severity"`
+	Blocking   bool   `json:"blocking"`
 	File       string `json:"file,omitempty"`
 	Line       int    `json:"line,omitempty"`
 	Title      string `json:"title"`
@@ -66,6 +70,10 @@ type ReviewFinding struct {
 type ReviewSummary struct {
 	Verdict          string          `json:"verdict"`
 	Summary          string          `json:"summary"`
+	Enough           bool            `json:"enough"`
+	EnoughWhy        string          `json:"enoughWhy,omitempty"`
+	Decider          string          `json:"decider,omitempty"` // who should decide the merge: looper or human
+	DeciderWhy       string          `json:"deciderWhy,omitempty"`
 	Findings         []ReviewFinding `json:"findings"`
 	Executor         string          `json:"executor"`
 	Model            string          `json:"model,omitempty"`
@@ -122,6 +130,7 @@ type GitHubEvent struct {
 	HeadSHA        string `json:"headSha,omitempty"`
 	PolicyHash     string `json:"policyHash,omitempty"`
 	RequestedWrite bool   `json:"requestedWrite,omitempty"`
+	Instructions   string `json:"instructions,omitempty"` // what the steward wants the review to focus on
 }
 
 // HandleResult is returned by ItemLedger.OnGitHubEvent.
@@ -140,7 +149,7 @@ type HandleResult struct {
 	FromCache          bool           `json:"fromCache"`
 }
 
-// ShadowArtifact is the JSON payload persisted to `.restate-looper/shadow/pr-<N>/review.json`.
+// ShadowArtifact is the JSON payload persisted to `.restate-looper/shadow/<owner>__<repo>/pr-<N>/review.json`.
 type ShadowArtifact struct {
 	SchemaVersion string               `json:"schemaVersion"`
 	ShadowMode    bool                 `json:"shadowMode"`
@@ -199,7 +208,7 @@ func NewItemLedger(cfg ItemLedgerConfig) *ItemLedger {
 		cfg.MaxAuditEntries = 100
 	}
 	// If caller passed zero CharterConfig, populate safe read-only defaults.
-	if cfg.Charter.MaxAttemptsPerSHA == 0 && cfg.Charter.MaxBudgetMicros == 0 && len(cfg.Charter.ForbiddenPathPrefixes) == 0 && !cfg.Charter.ShadowModeOnly {
+	if cfg.Charter.MaxAttemptsPerSHA == 0 && cfg.Charter.MaxBudgetMicros == 0 && !cfg.Charter.ShadowModeOnly {
 		cfg.Charter = DefaultCharterConfig()
 	}
 	return &ItemLedger{cfg: cfg}
@@ -258,12 +267,20 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		if err != nil {
 			return observedPR{}, err
 		}
+		// The diff is fetched by PR number. If someone pushed in between, look again.
+		again, err := l.cfg.Observer.FetchPRMetadata(runCtx, ev.Owner, ev.Repo, ev.PRNumber)
+		if err != nil {
+			return observedPR{}, err
+		}
+		if again.HeadRefOID != meta.HeadRefOID {
+			return observedPR{}, fmt.Errorf("PR head moved from %s to %s while reading it", meta.HeadRefOID, again.HeadRefOID)
+		}
 		return observedPR{
 			Metadata:   meta,
 			Diff:       diff,
 			ObservedAt: time.Now().UTC(),
 		}, nil
-	}, restate.WithName("observe-pr"))
+	}, restate.WithName("observe-pr"), restate.WithMaxRetryAttempts(5))
 	if err != nil {
 		return HandleResult{}, err
 	}
@@ -271,6 +288,11 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	headSHA := obs.Metadata.HeadRefOID
 	if headSHA == "" {
 		headSHA = ev.HeadSHA
+	}
+	if ev.EventType == "steward" && ev.HeadSHA != "" && ev.HeadSHA != headSHA {
+		// The PR moved on after the steward looked. Its instructions may not fit the new code.
+		return HandleResult{EntityKey: entityKey, DeliveryID: ev.DeliveryID, HeadSHA: headSHA, PolicyHash: policyHash, Status: "stale", Skipped: true,
+			Reason: fmt.Sprintf("PR head moved from %s to %s before the review started", ev.HeadSHA, headSHA)}, nil
 	}
 	state.Owner = ev.Owner
 	state.Repo = ev.Repo
@@ -317,7 +339,6 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		HeadSHA:        headSHA,
 		AttemptsForSHA: state.AttemptsBySHA[headSHA],
 		SpentMicros:    state.SpentMicros,
-		ChangedPaths:   changedPaths,
 		RequestedWrite: ev.RequestedWrite,
 	})
 	if !decision.Allowed {
@@ -380,6 +401,10 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		return HandleResult{}, restate.TerminalErrorf("ItemLedger misconfigured: ReviewFn is nil")
 	}
 
+	// Count the attempt before paying for it, so failures count too.
+	state.AttemptsBySHA[headSHA]++
+	restate.Set(ctx, itemLedgerStateKey, state)
+
 	// Step 5: Durable read-only worktree materialization + review execution + shadow artifact write.
 	reviewRes, err := restate.Run(ctx, func(runCtx restate.RunContext) (reviewStepResult, error) {
 		var worktreePath string
@@ -389,6 +414,9 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 				return reviewStepResult{}, err
 			}
 			defer func() { _ = wt.Cleanup() }()
+			if wt.HeadSHA != headSHA {
+				return reviewStepResult{}, fmt.Errorf("checked out %s instead of %s", wt.HeadSHA, headSHA)
+			}
 			worktreePath = wt.WorktreePath
 		}
 
@@ -406,6 +434,9 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			WorktreePath: worktreePath,
 			ChangedFiles: changedPaths,
 			Diff:         obs.Diff,
+			Instructions: ev.Instructions,
+			Previous:     state.LastReview,
+			PreviousSHA:  state.LastReviewedSHA,
 			Metadata:     obs.Metadata,
 		})
 		if err != nil {
@@ -419,7 +450,15 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			summary.GeneratedAt = now
 		}
 
-		artifactPath, err := WriteShadowArtifact(l.cfg.ShadowDir, ShadowArtifact{
+		return reviewStepResult{Summary: summary, CompletedAt: now}, nil
+	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(1)) // never repeat a paid review on the same quota
+	if err != nil {
+		return HandleResult{}, err
+	}
+
+	// Writing the file is separate, so a full disk never repeats the review.
+	reviewRes.ArtifactPath, err = restate.Run(ctx, func(restate.RunContext) (string, error) {
+		return WriteShadowArtifact(l.cfg.ShadowDir, ShadowArtifact{
 			SchemaVersion: "1.0",
 			ShadowMode:    l.cfg.Charter.ShadowModeOnly,
 			EntityKey:     entityKey,
@@ -430,25 +469,15 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 			HeadSHA:       headSHA,
 			PolicyHash:    policyHash,
 			Metadata:      obs.Metadata,
-			Review:        summary,
-			WrittenAt:     now,
+			Review:        reviewRes.Summary,
+			WrittenAt:     reviewRes.CompletedAt,
 		})
-		if err != nil {
-			return reviewStepResult{}, err
-		}
-
-		return reviewStepResult{
-			Summary:      summary,
-			ArtifactPath: artifactPath,
-			CompletedAt:  now,
-		}, nil
-	}, restate.WithName("review-pr"))
+	}, restate.WithName("write-review"), restate.WithMaxRetryAttempts(5))
 	if err != nil {
 		return HandleResult{}, err
 	}
 
 	// Step 6: Persist structured ReviewSummary + HeadSHA + AuditLog in Restate durable state.
-	state.AttemptsBySHA[headSHA]++
 	state.LastReviewedSHA = headSHA
 	state.PolicyHash = policyHash
 	state.SpentMicros += reviewRes.Summary.CostMicros
@@ -482,6 +511,26 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 	}, nil
 }
 
+// Review runs OnGitHubEvent for the steward and reports the result back to it, whatever it is.
+func (l *ItemLedger) Review(ctx restate.ObjectContext, ev GitHubEvent) error {
+	res, err := l.OnGitHubEvent(ctx, ev)
+	if err != nil && !restate.IsTerminalError(err) {
+		return err
+	}
+	sig := Signal{DeliveryID: ev.DeliveryID, Event: reviewFinished, Action: res.Status, Number: ev.PRNumber, HeadSHA: ev.HeadSHA, Sender: "looper", Text: res.Reason}
+	if err != nil {
+		sig.Action, sig.Text = "failed", err.Error()
+	} else if res.Review != nil {
+		raw, merr := json.Marshal(res.Review)
+		if merr != nil {
+			return merr
+		}
+		sig.Text = fmt.Sprintf("commit %s: %s", res.HeadSHA, raw)
+	}
+	restate.ObjectSend(ctx, "Steward", strings.ToLower(ev.Owner+"/"+ev.Repo), "OnEvent").Send(sig)
+	return nil
+}
+
 // GetState returns the entity's durable state using a concurrent shared read
 // that does not block or get blocked by exclusive writers.
 func (l *ItemLedger) GetState(ctx restate.ObjectSharedContext) (ItemState, error) {
@@ -512,12 +561,12 @@ func ShouldSkipNoOp(state ItemState, headSHA, policyHash string) bool {
 		state.LastReview != nil
 }
 
-// WriteShadowArtifact atomically writes `<shadowDir>/pr-<N>/review.json`.
+// WriteShadowArtifact atomically writes `<shadowDir>/<owner>__<repo>/pr-<N>/review.json`.
 func WriteShadowArtifact(shadowDir string, artifact ShadowArtifact) (string, error) {
 	if shadowDir == "" {
 		shadowDir = filepath.Join(".restate-looper", "shadow")
 	}
-	prDir := filepath.Join(shadowDir, fmt.Sprintf("pr-%d", artifact.PRNumber))
+	prDir := filepath.Join(shadowDir, artifact.Owner+"__"+artifact.Repo, fmt.Sprintf("pr-%d", artifact.PRNumber))
 	if err := os.MkdirAll(prDir, 0o755); err != nil {
 		return "", fmt.Errorf("create shadow artifact dir: %w", err)
 	}
@@ -549,18 +598,27 @@ func WriteShadowArtifact(shadowDir string, artifact ShadowArtifact) (string, err
 	return targetPath, nil
 }
 
+// BindSteward registers the repo steward.
+func BindSteward(srv *server.Restate, s *Steward) {
+	srv.Bind(restate.Reflect(s,
+		restate.WithInactivityTimeout(10*time.Minute),
+		restate.WithAbortTimeout(2*time.Minute),
+		restate.WithIdempotencyRetention(96*time.Hour), // longer than GitHub keeps deliveries
+	))
+}
+
 // BindObjects binds both ItemLedger and RateLimiter Virtual Objects onto a Restate server.
-// ItemLedger is configured with a 10m inactivity timeout and 24h idempotency retention so
-// long-running live Codex review turns inside restate.Run are not prematurely suspended.
+// The ItemLedger inactivity timeout must stay longer than a checkout plus the 15m review limit;
+// otherwise Restate stops a slow review and pays for it again.
 func BindObjects(srv *server.Restate, ledger *ItemLedger, limiter *RateLimiter) *server.Restate {
 	if srv == nil {
 		srv = server.NewRestate()
 	}
 	if ledger != nil {
 		srv.Bind(restate.Reflect(ledger,
-			restate.WithInactivityTimeout(10*time.Minute),
+			restate.WithInactivityTimeout(30*time.Minute),
 			restate.WithAbortTimeout(2*time.Minute),
-			restate.WithIdempotencyRetention(24*time.Hour),
+			restate.WithIdempotencyRetention(96*time.Hour), // longer than GitHub keeps deliveries
 		))
 	}
 	if limiter != nil {

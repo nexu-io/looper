@@ -38,9 +38,9 @@ Restate Ingress (:8080) ──► ItemLedger/<github:owner/repo:pr#N> (Virtual O
 
 ## Safety Boundaries
 
-- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked` whenever `Shadow == true`. Bare mirrors hard-disable push (`no_push`), and `CharterGuard` rejects mutating actions and `.github/workflows/` modifications.
+- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked` whenever `Shadow == true`. Bare mirrors hard-disable push (`no_push`), and `CharterGuard` rejects mutating actions.
 - **Secret Hygiene**: `setup-app` saves GitHub App credentials with `0700` directory and `0600` file permissions and never prints or logs `pem`, `webhook_secret`, or `client_secret`.
-- **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Codex runs with `sandbox="read-only"`, `sandboxPolicy={type:"readOnly", networkAccess:false}`, `approvalPolicy="untrusted"`, `approvalsReviewer="user"`, and fail-closed approval rejection.
+- **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only the checkout and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
 - **Reference Repo Untouched**: `--reference-repo` is passed strictly to `git clone --bare --reference-if-able` and never mutated.
 
 ## Usage
@@ -75,7 +75,13 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper --shadow=true --live-co
 
 Push still works: point the App webhook URL at `/webhooks/github` on `--webhook-listen`. Both paths use the delivery GUID as the Restate idempotency key, so running both does not run an event twice.
 
-Only `pull_request` `opened`, `synchronize`, `reopened` and `ready_for_review` start a review.
+**Who decides what to do.** Every event goes to the `Steward`, one durable object per repository. It gathers events for 20s, shows the model the open work, its own memory and its recent decisions, and the model picks the next steps and when to wake up again. `policies/steward.md` describes the job; a `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`).
+
+**When a review is finished.** The reviewer answers "would merging this now leave the repository better?", sees its own previous review, and then looks again as the maintainer (`policies/settle.md`) to decide which findings are worth holding the merge for. It says when it has seen `enough`; no round limit is involved.
+
+**Run Looper with its own `CODEX_HOME`.** Otherwise your personal Codex instructions, plugins and MCP servers become part of its judgment. Set `project_doc_max_bytes = 0` there so files in a reviewed repository are not read as instructions.
+
+Code keeps only the hard limits: steps must target an open item, only `review_pr` starts by itself, other steps are recorded as proposals, and each repository gets at most 150 decisions a day. Decisions are written to `<work-dir>/steward/`.
 
 ### 3. Run Full Live End-to-End Shadow Review (`run-pr`)
 

@@ -44,15 +44,6 @@ const (
 	ServerReqDynamicToolCall          = "item/tool/call"
 )
 
-// SandboxMode matches v2/ThreadStartParams SandboxMode enum.
-type SandboxMode string
-
-const (
-	SandboxReadOnly         SandboxMode = "read-only"
-	SandboxWorkspaceWrite   SandboxMode = "workspace-write"
-	SandboxDangerFullAccess SandboxMode = "danger-full-access"
-)
-
 // AskForApproval matches v2/ThreadStartParams AskForApproval string enum.
 type AskForApproval string
 
@@ -162,7 +153,7 @@ type InitializeResponse struct {
 // ThreadStartParams matches v2/ThreadStartParams.json.
 type ThreadStartParams struct {
 	Cwd                   string            `json:"cwd,omitempty"`
-	Sandbox               SandboxMode       `json:"sandbox,omitempty"`
+	Permissions           string            `json:"permissions,omitempty"`
 	ApprovalPolicy        AskForApproval    `json:"approvalPolicy,omitempty"`
 	ApprovalsReviewer     ApprovalsReviewer `json:"approvalsReviewer,omitempty"`
 	BaseInstructions      string            `json:"baseInstructions,omitempty"`
@@ -224,19 +215,13 @@ func NewTextInput(text string) UserInput {
 	return UserInput{Type: "text", Text: text}
 }
 
-// SandboxPolicy matches the ReadOnlySandboxPolicy variant of v2/TurnStartParams.json.
-type SandboxPolicy struct {
-	Type          string `json:"type"`
-	NetworkAccess bool   `json:"networkAccess"`
-}
-
-// ReadOnlySandboxPolicy returns the strict read-only, no-network SandboxPolicy.
-func ReadOnlySandboxPolicy() *SandboxPolicy {
-	return &SandboxPolicy{
-		Type:          "readOnly",
-		NetworkAccess: false,
-	}
-}
+// checkoutOnly is the permission profile for every session. The operating system enforces it:
+// commands can read the session's directory and basic system files, and nothing else. No home
+// directory, no temporary files, no writes, no network.
+const (
+	checkoutOnly       = "looper-checkout"
+	checkoutOnlyConfig = `permissions.looper-checkout.filesystem={":minimal"="read",":slash_tmp"="deny",":tmpdir"="deny",":workspace_roots"={"."="read"}}`
+)
 
 // TurnStartParams matches v2/TurnStartParams.json.
 type TurnStartParams struct {
@@ -246,7 +231,7 @@ type TurnStartParams struct {
 	Model             string            `json:"model,omitempty"`
 	ApprovalPolicy    AskForApproval    `json:"approvalPolicy,omitempty"`
 	ApprovalsReviewer ApprovalsReviewer `json:"approvalsReviewer,omitempty"`
-	SandboxPolicy     *SandboxPolicy    `json:"sandboxPolicy,omitempty"`
+	Permissions       string            `json:"permissions,omitempty"`
 	OutputSchema      json.RawMessage   `json:"outputSchema,omitempty"`
 }
 
@@ -360,6 +345,10 @@ type approvalParamsExtract struct {
 	ItemID         string          `json:"itemId"`
 	CallID         string          `json:"callId"`
 	Command        json.RawMessage `json:"command"`
+	Cwd            string          `json:"cwd"`
+	Kind           string          `json:"kind"`
+	CommandActions []commandAction `json:"commandActions"`
+	Network        json.RawMessage `json:"networkApprovalContext"`
 	Reason         string          `json:"reason"`
 	Tool           string          `json:"tool"`
 	ServerName     string          `json:"serverName"`

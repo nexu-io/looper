@@ -23,7 +23,6 @@ func TestCharterGuard(t *testing.T) {
 			HeadSHA:        "abc123",
 			AttemptsForSHA: 2,
 			SpentMicros:    4_999_999,
-			ChangedPaths:   []string{"internal/reviewer/runner.go", "internal/config/reviewer_retry.go"},
 		})
 		if !dec.Allowed || dec.Code != "ok" {
 			t.Fatalf("expected allowed, got %+v", dec)
@@ -69,25 +68,6 @@ func TestCharterGuard(t *testing.T) {
 		})
 		if dec.Allowed || dec.Code != "budget_exceeded" {
 			t.Fatalf("expected budget_exceeded, got %+v", dec)
-		}
-	})
-
-	t.Run("blocks forbidden workflow paths including traversal normalization", func(t *testing.T) {
-		cases := [][]string{
-			{".github/workflows/ci.yml"},
-			{"/.github/workflows/release.yaml"},
-			{"foo/../.github/workflows/deploy.yml"},
-			{".github/actions/custom/action.yml"},
-		}
-		for _, paths := range cases {
-			dec := EvaluateCharter(cfg, CharterCheckInput{
-				Action:       "synchronize",
-				HeadSHA:      "abc123",
-				ChangedPaths: paths,
-			})
-			if dec.Allowed || dec.Code != "forbidden_path_touched" || len(dec.MatchedPaths) != 1 {
-				t.Fatalf("paths %v: expected forbidden_path_touched, got %+v", paths, dec)
-			}
 		}
 	})
 }
@@ -216,7 +196,7 @@ func TestItemLedgerNoOpAndShadowArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WriteShadowArtifact: %v", err)
 	}
-	wantPath := filepath.Join(shadowDir, "pr-719", "review.json")
+	wantPath := filepath.Join(shadowDir, "nexu-io__looper", "pr-719", "review.json")
 	if writtenPath != wantPath {
 		t.Fatalf("expected shadow artifact path %q, got %q", wantPath, writtenPath)
 	}

@@ -29,7 +29,7 @@ func (f *fakeDeliveries) DeliveryPayload(_ context.Context, id int64) (json.RawM
 	if id == 40 {
 		return nil, ghclient.ErrNoPayload
 	}
-	return json.RawMessage(fmt.Sprintf(`{"action":"opened","pull_request":{"number":%d,"head":{"sha":"abc"}},"repository":{"name":"looper","owner":{"login":"nexu-io"}}}`, id)), nil
+	return json.RawMessage(fmt.Sprintf(`{"action":"opened","pull_request":{"number":%d,"head":{"sha":"abc"}},"repository":{"full_name":"nexu-io/looper"}}`, id)), nil
 }
 
 func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
@@ -52,7 +52,7 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	src := &fakeDeliveries{all: []ghclient.Delivery{
 		{ID: 1, GUID: "before-first-run", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: t0.Add(-time.Second)},
 	}}
-	fwd := newEventForwarder(restate.URL, "p")
+	fwd := newEventForwarder(restate.URL)
 	open := func() *deliveryPuller {
 		p, err := newDeliveryPuller(src, fwd, map[int64]bool{7: true}, cursor, t0)
 		if err != nil {
@@ -68,7 +68,7 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
 	src.all = append(src.all,
 		ghclient.Delivery{ID: 2, GUID: "other-repo", Event: "pull_request", Action: "opened", RepoID: 8, DeliveredAt: at(1)},
-		ghclient.Delivery{ID: 3, GUID: "closed", Event: "pull_request", Action: "closed", RepoID: 7, DeliveredAt: at(1)},
+		ghclient.Delivery{ID: 3, GUID: "want-closed", Event: "pull_request", Action: "closed", RepoID: 7, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 40, GUID: "no-payload", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 4, GUID: "want-a", Event: "pull_request", Action: "opened", RepoID: 7, DeliveredAt: at(1)},
 		ghclient.Delivery{ID: 5, GUID: "want-b", Event: "pull_request", Action: "synchronize", RepoID: 7, DeliveredAt: at(10)},
@@ -81,13 +81,13 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	// A new process resumes from the saved cursor and delivers what was missed.
 	down = false
 	p = open()
-	if n, err := p.Poll(ctx, at(12)); err != nil || n != 2 {
+	if n, err := p.Poll(ctx, at(12)); err != nil || n != 3 {
 		t.Fatalf("resume: n=%d err=%v", n, err)
 	}
 	if n, err := p.Poll(ctx, at(13)); err != nil || n != 0 {
 		t.Fatalf("already seen events were sent again: n=%d err=%v", n, err)
 	}
-	if fmt.Sprint(keys) != "[want-a want-b]" {
+	if fmt.Sprint(keys) != "[want-closed want-a want-b]" {
 		t.Fatalf("unexpected events: %v", keys)
 	}
 }
@@ -104,5 +104,25 @@ func TestLocalServiceURL(t *testing.T) {
 		if got, err := localServiceURL(in); err != nil || got != want {
 			t.Errorf("localServiceURL(%q) = %q, %v; want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestToSignalKeepsTheNewestWords(t *testing.T) {
+	t.Parallel()
+	var p eventPayload
+	raw := `{"action":"created","sender":{"login":"ann"},"issue":{"number":5,"title":"Crash"},"comment":{"body":"still broken"}}`
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	s := toSignal("issue_comment", "g", p, time.Now())
+	if s.Number != 5 || s.Text != "still broken" || s.Sender != "ann" {
+		t.Fatalf("comment signal: %+v", s)
+	}
+	p = eventPayload{}
+	if err := json.Unmarshal([]byte(`{"action":"completed","check_run":{"name":"CI","status":"completed","conclusion":"failure","pull_requests":[{"number":9}]}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if s = toSignal("check_run", "g", p, time.Now()); s.Number != 9 || s.Text != "CI completed failure" {
+		t.Fatalf("check signal: %+v", s)
 	}
 }
