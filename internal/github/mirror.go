@@ -99,7 +99,8 @@ func (c *Checkouts) bare(ctx context.Context, slug string) (string, error) {
 }
 
 // git runs one command, without what a repository could use to run something or reach outside:
-// no hooks, no fsmonitor, no symlinks.
+// no hooks, no fsmonitor, no symlinks. It also gets nothing of the person whose machine this is: no
+// settings, and with them no saved logins.
 func git(ctx context.Context, args ...string) (string, error) {
 	// A dropped connection can hang git forever. Give up on a transfer that is silent for 20s.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -112,7 +113,8 @@ func git(ctx context.Context, args ...string) (string, error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1",
+		"HOME="+os.DevNull, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_ASKPASS=", "SSH_ASKPASS=")
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

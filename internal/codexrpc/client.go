@@ -193,20 +193,33 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 	if err := c.write(message{ID: json.RawMessage(id), Method: method, Params: raw}); err != nil {
 		return fmt.Errorf("codex %s: %w", method, err)
 	}
-	select {
-	case m := <-answer:
-		if m.Error != nil {
-			return fmt.Errorf("codex %s: %s (%d)", method, m.Error.Message, m.Error.Code)
-		}
-		if out == nil {
-			return nil
-		}
-		return json.Unmarshal(m.Result, out)
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-c.gone:
-		return fmt.Errorf("codex %s: %w", method, c.why)
+	m, err := wait(ctx, c, answer)
+	if err != nil {
+		return fmt.Errorf("codex %s: %w", method, err)
 	}
+	if m.Error != nil {
+		return fmt.Errorf("codex %s: %s (%d)", method, m.Error.Message, m.Error.Code)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(m.Result, out)
+}
+
+// wait gets one message. What codex said before it stopped still counts.
+func wait[T any](ctx context.Context, c *Client, from <-chan T) (got T, err error) {
+	select {
+	case got = <-from:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-c.gone:
+		select {
+		case got = <-from:
+		default:
+			err = c.why
+		}
+	}
+	return got, err
 }
 
 func (c *Client) read(stdout io.Reader) {
@@ -339,11 +352,10 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 	if err != nil {
 		return 0, err
 	}
-	select {
-	case <-t.done:
-	case <-s.gone:
-		return 0, s.why
-	case <-ctx.Done():
+	if _, err := wait(ctx, s.Client, t.done); err != nil {
+		if ctx.Err() == nil {
+			return 0, err
+		}
 		stop, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.call(stop, "turn/interrupt", map[string]any{"threadId": s.id, "turnId": got.Turn.ID}, nil)

@@ -68,6 +68,20 @@ func TestCloseEndsCodex(t *testing.T) {
 	}
 }
 
+// An answer counts even if codex stops right after it.
+func TestLastWordsCount(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		c := &Client{gone: make(chan struct{}), why: errors.New("stopped")}
+		said := make(chan int, 1)
+		said <- 7
+		close(c.gone)
+		if got, err := wait(t.Context(), c, said); got != 7 || err != nil {
+			t.Fatal(got, err)
+		}
+	}
+}
+
 // codex is a fake at the other end of the pipes.
 type codex struct {
 	t       *testing.T

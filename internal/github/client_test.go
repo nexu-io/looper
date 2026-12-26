@@ -270,3 +270,37 @@ func TestGitGivesUpOnASilentServer(t *testing.T) {
 		t.Fatalf("git helpers kept running for %s after the deadline", d)
 	}
 }
+
+func TestGitNeverUsesAPersonsLogin(t *testing.T) {
+	var asked, signedIn atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		if r.Header.Get("Authorization") != "" {
+			signedIn.Add(1)
+		}
+		w.Header().Set("WWW-Authenticate", `Basic realm="x"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	for name, file := range map[string][2]string{
+		"helper":  {".gitconfig", "[credential]\n\thelper = \"!f() { echo username=me; echo password=mine; }; f\"\n"},
+		"netrc":   {".netrc", "machine 127.0.0.1 login me password mine\n"},
+		"askpass": {"ask", "#!/bin/sh\necho mine\n"},
+	} {
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, file[0]), []byte(file[1]), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("GIT_ASKPASS", "")
+		if name == "askpass" {
+			t.Setenv("GIT_ASKPASS", filepath.Join(home, file[0]))
+		}
+		if _, err := git(t.Context(), "ls-remote", srv.URL+"/x.git"); err == nil {
+			t.Errorf("%s: expected a refusal", name)
+		}
+	}
+	if asked.Load() == 0 || signedIn.Load() != 0 {
+		t.Errorf("signed in %d of %d times", signedIn.Load(), asked.Load())
+	}
+}
