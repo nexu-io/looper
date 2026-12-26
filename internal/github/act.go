@@ -39,12 +39,15 @@ func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return t.next.RoundTrip(req)
 	}
 	if req.Method == http.MethodPost {
-		if path == graphQLPath && t.mayMergeIn(graphQLRepo(req.Context())) && allowedGraphQL(req) {
+		if path == graphQLPath && allowedGraphQL(req, slices.Contains(t.repos, strings.ToLower(graphQLRepo(req.Context()))), t.mayMergeIn(graphQLRepo(req.Context()))) {
 			return t.next.RoundTrip(req)
 		}
 		if m := reviewPath.FindStringSubmatch(path); m != nil && t.mayMergeIn(m[1]) {
 			return t.next.RoundTrip(req)
 		}
+	}
+	if requestAllowed(t.repos, req) {
+		return t.next.RoundTrip(req)
 	}
 	var m []string
 	if allowed := allowedWrites[req.Method]; allowed != nil {

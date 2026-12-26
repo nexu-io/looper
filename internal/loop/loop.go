@@ -31,6 +31,7 @@ type Step struct {
 	LabelChange     *ghclient.LabelChange     `json:"labelChange,omitempty"`     // for edit_label
 	MilestoneChange *ghclient.MilestoneChange `json:"milestoneChange,omitempty"` // for edit_milestone
 	IssueChange     *ghclient.IssueChange     `json:"issueChange,omitempty"`     // for edit
+	Request         *ghclient.Request         `json:"request,omitempty"`         // for github
 }
 
 // Judgment is the model's answer each time it looks at a matter.

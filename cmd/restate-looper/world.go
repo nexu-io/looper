@@ -116,6 +116,11 @@ func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (bef
 			return "", missing
 		}
 		before, err = w.IssueBefore(ctx, owner, repo, m.Number, step.IssueChange)
+	case "github":
+		if step.Request == nil {
+			return "", missing
+		}
+		before, err = w.RequestBefore(ctx, owner, repo, m.Number, step.Request)
 	}
 	return before, final(err)
 }
@@ -132,6 +137,9 @@ func (w world) Act(ctx context.Context, m ledger.Matter, key string, since time.
 	case "cancel_merge":
 		how, err := w.CancelMerge(ctx, owner, repo, m.Number, now.Head, now.Base)
 		return how, final(err)
+	case "github":
+		did, err := w.Request(ctx, owner, repo, m.Number, now.Head, step.Request)
+		return did, final(err)
 	}
 	if step.Action == "label" {
 		if err := w.ChangeLabels(ctx, owner, repo, m.Number, step.Labels); err != nil {
@@ -185,13 +193,14 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "reply", "label", "edit", "ask_human", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge", "fix"),
+			"action": enum("note", "review", "reply", "label", "edit", "ask_human", "open_issue", "edit_label", "edit_milestone", "approve", "merge", "cancel_merge", "github", "fix"),
 			"to":     text, "why": text, "text": text, "labels": list(text),
 			"labelChange": orNull(map[string]any{"name": text, "newName": text, "description": text, "color": text, "remove": yes}),
 			"milestoneChange": orNull(map[string]any{
 				"title": text, "newTitle": text, "description": text, "dueOn": text, "state": enum("", "open", "closed"), "remove": yes,
 			}),
 			"issueChange": orNull(map[string]any{"title": text, "body": text, "state": enum("", "open", "completed", "not_planned"), "milestone": text}),
+			"request":     orNull(map[string]any{"method": enum("POST", "PUT", "PATCH", "DELETE"), "path": text, "body": text}),
 		})),
 	}))
 	if err != nil {

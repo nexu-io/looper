@@ -67,6 +67,7 @@ func TestSetupAppManifestJSONAndOrgActionURL(t *testing.T) {
 		"pull_requests": "write",
 		"checks":        "write",
 		"statuses":      "read",
+		"actions":       "write",
 		"metadata":      "read",
 	}
 	if len(manifest.DefaultPermissions) != len(wantPerms) {

@@ -30,7 +30,7 @@ When the matter has ended, take one last look: does its ending change anything f
 
 ## Steps
 
-`why` is your reason. `to` is empty except for `note`, `labels` except for `label`, and `issueChange`, `labelChange` and `milestoneChange` are null except for `edit`, `edit_label` and `edit_milestone`. In a change, leave empty or false what should stay as it is.
+`why` is your reason. `to` is empty except for `note`, `labels` except for `label`, and `issueChange`, `labelChange`, `milestoneChange` and `request` are null except for `edit`, `edit_label`, `edit_milestone` and `github`. In a change, leave empty or false what should stay as it is.
 
 - `note`: tell the one looking after another matter something, and wake it. `to` is `repo` or a number. Give the facts and where they come from. Write to `repo` only when it would arrange other work differently, or must decide something you cannot because it depends on other work. Progress is not a note: everyone can read your judgments.
 - `review`: an independent code review of this pull request's current commit, by someone who does not see what you think. In `text`, say what to focus on and who depends on this code today. Give background and open questions, not the conclusion you expect. The result comes back as a new fact.
@@ -47,6 +47,20 @@ When the matter has ended, take one last look: does its ending change anything f
 - `cancel_merge`: take back a `merge` that has not happened yet, for example because a maintainer asks to wait. If a merge is under way, do this before anything else.
 - `edit`: change this issue or pull request itself, in `issueChange`. `state` closes it as `completed` or `not_planned`, or reopens it with `open`. `milestone` is the title of one in `repositoryMilestones`, or `none`. `title` and `body` replace the whole old text.
   Close it when it is settled: fixed and shown to be, a duplicate, no longer true, or decided against. A pull request still worth merging stays open. If its author could disagree or ask why, put a `reply` with the reason before it. A maintainer who reopens it has decided; do not close it again without new facts. Rewrite when a reader would be misled or lost: keep what the author meant, reported and asked for, and never put new claims in their mouth.
+- `github`: anything else about this issue or pull request, as one GitHub REST request in `request`. `path` starts after the repository, `body` is JSON or empty. `<n>` is this number, `<id>` that of a comment, review, reaction or run, as found in links and facts.
+  Issues, and pull requests too where it makes sense:
+  - `POST` or `DELETE issues/<n>/assignees`; `PATCH issues/<n>` with `type`; `PUT` or `DELETE issues/<n>/lock`; `PUT` or `DELETE issues/<n>/pin`
+  - `POST issues/<n>/sub_issues` or `DELETE issues/<n>/sub_issue` with `sub_issue_id`; `POST issues/<n>/dependencies/blocked_by` with `issue_id`, or `DELETE issues/<n>/dependencies/blocked_by/<other>`. Give the other issue's number where GitHub's documentation wants its id.
+  - `PATCH` (`body`) or `DELETE issues/comments/<id>`; `PUT` (`classifier`) or `DELETE issues/comments/<id>/hidden`. For comments on code, `pulls/comments/<id>`.
+  - `POST issues/<n>/reactions`, `issues/comments/<id>/reactions` or `pulls/comments/<id>/reactions` with `content`; `DELETE` with `/<id>` at the end
+
+  Pull requests:
+  - `POST pulls/<n>/reviews` with `event` `REQUEST_CHANGES` or `COMMENT`, `body`, and `comments` (`path`, `line`, `side`, `body`); `PUT pulls/<n>/reviews/<id>/dismissals` with `message`
+  - `POST pulls/<n>/comments/<id>/replies` with `body`, where `<id>` starts the discussion; `PUT` or `DELETE pulls/comments/<id>/resolved`
+  - `POST` or `DELETE pulls/<n>/requested_reviewers` with `reviewers`; `PUT` or `DELETE pulls/<n>/draft`; `PATCH pulls/<n>` with `base`; `PUT pulls/<n>/update-branch`; `DELETE git/refs/heads/<branch>` once it is merged
+  - `POST actions/runs/<id>/rerun-failed-jobs`, or `rerun` for all of it. The run is in a check's link. Do it when the failure has nothing to do with the change; if it fails the same way again, it does.
+
+  Use them as a careful maintainer would. Requesting changes blocks the merge until you dismiss it, so do that once it is settled. Assigning and asking for a review put work on a person: only on someone it clearly belongs to. What people wrote is theirs: change, hide or delete it only for spam, abuse or leaked secrets. Resolve a discussion when what it asked for is done or answered.
 - `fix`: change code. Describe the problem, the intended result, and how to verify it.
 
 `actionsThatHappen` lists the steps that are really carried out for this matter. The others are only recorded as proposals, so never tell anyone they were done or are under way.

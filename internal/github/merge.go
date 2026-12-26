@@ -39,17 +39,23 @@ func graphQLRepo(ctx context.Context) string {
 // ErrRefused is an answer that asking again will not change.
 var ErrRefused = errors.New("refused")
 
-// allowedGraphQL reads the body of a request and puts it back.
-func allowedGraphQL(req *http.Request) bool {
+// peek reads the body of a request and puts it back.
+func peek(req *http.Request) (in struct{ Query, Event string }) {
 	if req.Body == nil {
-		return false
+		return in
 	}
 	raw, err := io.ReadAll(req.Body)
 	_ = req.Body.Close()
 	req.Body = io.NopCloser(bytes.NewReader(raw))
-	var in struct{ Query string }
-	return err == nil && json.Unmarshal(raw, &in) == nil &&
-		slices.Contains([]string{queryMerge, mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query)
+	if err != nil || json.Unmarshal(raw, &in) != nil {
+		return struct{ Query, Event string }{}
+	}
+	return in
+}
+
+func allowedGraphQL(req *http.Request, act, merge bool) bool {
+	query := peek(req).Query
+	return act && requestQuery(query) || merge && slices.Contains([]string{queryMerge, mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, query)
 }
 
 // MayMerge reports whether Looper may approve and merge pull requests into this branch.

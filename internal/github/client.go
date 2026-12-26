@@ -95,6 +95,8 @@ type CommentSummary struct {
 	Body            string    `json:"body"`
 	CreatedAt       time.Time `json:"createdAt"`
 	IsReviewComment bool      `json:"isReviewComment"`
+	ReplyTo         int64     `json:"replyTo,omitempty"`
+	Resolved        bool      `json:"resolved,omitempty"`
 }
 
 // PRMetadata holds read-only pull request metadata, checks, files, and active comments.
@@ -745,6 +747,7 @@ func (c *Client) listActiveReviewComments(ctx context.Context, owner, repo strin
 				Body:            cm.GetBody(),
 				CreatedAt:       cm.GetCreatedAt().Time,
 				IsReviewComment: true,
+				ReplyTo:         cm.GetInReplyTo(),
 			})
 		}
 		if resp == nil || resp.NextPage == 0 {

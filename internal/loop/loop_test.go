@@ -473,6 +473,8 @@ func TestTheGate(t *testing.T) {
 		{"reopening", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{State: "open"}}, 1, "edit: done"},
 		{"editing what ended", pr, func(f *fake) { f.open = false }, Step{Action: "edit", IssueChange: &ghclient.IssueChange{Title: "x"}}, 0, "no longer open"},
 		{"something else on what ended", pr, func(f *fake) { f.open = false }, Step{Action: "label", IssueChange: &ghclient.IssueChange{State: "open"}}, 0, "no longer open"},
+		{"tidying up", pr, func(f *fake) { f.open = false }, Step{Action: "github"}, 1, "github: done"},
+		{"a request from the repository", home, nil, Step{Action: "github"}, 0, "github: the repository itself has no thread or code; leave a note at the issue or pull request"},
 		{"code change", pr, nil, Step{Action: "fix"}, 0, "proposal"},
 		{"the repository has no thread", home, nil, reply, 0, "leave a note"},
 		{"note to an unknown number", pr, nil, Step{Action: "note", To: "99"}, 0, "nothing is known"},
