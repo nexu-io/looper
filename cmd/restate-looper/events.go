@@ -294,6 +294,11 @@ func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter
 	if _, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }); err != nil {
 		return err
 	}
+	return c.reviews(ctx, source, m, since, func(ledger.Fact) bool { return false })
+}
+
+// reviews records what the reviews of a pull request say, which GitHub does not list for a whole repository.
+func (c *channel) reviews(ctx context.Context, source changeSource, m ledger.Matter, since time.Time, quiet func(ledger.Fact) bool) error {
 	return source.Reviews(ctx, m.Repo, m.Number, func(raw json.RawMessage) error {
 		var it eventItem
 		if err := json.Unmarshal(raw, &it); err != nil {
@@ -310,12 +315,13 @@ func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter
 			}
 			f = it.review(true)
 		}
-		_, err = c.add(m, f, false)
+		_, err = c.add(m, f, quiet(f))
 		return err
 	})
 }
 
-// changes records what changed in a repository since then, and says how much of it was new.
+// changes records what changed in a repository since then, with the reviews of open pull requests,
+// and says how much of the rest was new.
 func (c *channel) changes(ctx context.Context, source changeSource, repo string, since time.Time, quiet func(ledger.Fact) bool) (added int, err error) {
 	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
 		var it eventItem
@@ -354,6 +360,9 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 			if isNew {
 				added++
 			}
+		}
+		if it.PullRequest != nil && it.State == "open" {
+			return c.reviews(ctx, source, m, since, quiet)
 		}
 		return nil
 	})

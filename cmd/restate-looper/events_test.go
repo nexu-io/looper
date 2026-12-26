@@ -290,6 +290,28 @@ func TestCatchUp(t *testing.T) {
 	}
 }
 
+// What reviewers said before Looper came is history too: it must know it, and wake nobody.
+func TestCatchUpReadsOldReviews(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	src := &fakeChanges{
+		items: [][2]string{
+			{"issue", `{"number":3,"title":"Open","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","user":{"login":"ann"},"pull_request":{}}`},
+			{"issue", `{"number":4,"title":"An issue","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","user":{"login":"ann"}}`},
+		},
+		reviews: []string{`{"id":2,"state":"COMMENTED","body":"fix this first","submitted_at":"2026-01-02T00:00:00Z","user":{"login":"bob"}}`},
+	}
+	for range 2 {
+		if err := c.CatchUp(t.Context(), src, slug, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := factsOf(t, c, 3)
+	if len(got) != 2 || got[1].Text != "commented\nfix this first" || got[1].By != "bob" || !got[1].Quiet || len(factsOf(t, c, 4)) != 1 || len(*woken) != 0 {
+		t.Fatal(got, *woken)
+	}
+}
+
 // What checks and pull requests already say wakes nobody, and the queue's own branches are passed on.
 func TestEventsThatRepeatOthers(t *testing.T) {
 	t.Parallel()
