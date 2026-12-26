@@ -28,7 +28,7 @@ Both are the same loop, a *matter*: wake up, look, let the model decide, act, wa
 - **GitHub Client & App Auth**: `github.com/google/go-github/v68 v68.0.0` + `github.com/bradleyfalzon/ghinstallation/v2 v2.19.0` + `github.com/gregjones/httpcache`
 - **Codex Runtime**: `codex-cli 0.177.3` (`codex app-server` JSON-RPC 2.0 NDJSON over stdio, Go stdlib-only client)
 - **Packages**:
-  - `internal/github/`: GitHub REST client with ETag `304` caching, `ghinstallation/v2` GitHub App installation auth (`~/.restate-looper/secrets/github-app.json` or `--app-creds`), `ListOpenIssues`, write methods (`PostReview`, `PostComment`) strictly gated behind `Shadow == false`, plus `--reference-if-able` bare mirror & hookless/symlink-free detached worktree materializer.
+  - `internal/github/`: GitHub REST client with ETag `304` caching, `ghinstallation/v2` GitHub App installation auth (`~/.restate-looper/secrets/github-app.json` or `--app-creds`), `ListOpenIssues`, `PostComment` strictly gated behind `Shadow == false`, plus `--reference-if-able` bare mirror & hookless/symlink-free detached worktree materializer.
   - `internal/restateobj/`: the matter loop (`matter.go`), reviews (`review.go`) and `RateLimiter`, a durable token bucket.
   - `internal/codexrpc/`: `AppServerClient` (concurrent multi-thread demux + fail-closed bidirectional approval rejection), and `CodexReviewExecutor`.
   - `policies/`: what the model is told; `steward.md` (repository), `pull-request.md`, `common.md` (both) and `review.md`.
@@ -37,7 +37,7 @@ Both are the same loop, a *matter*: wake up, look, let the model decide, act, wa
 
 ## Safety Boundaries
 
-- **Shadow Mode Default (`--shadow=true`)**: All mutating GitHub API methods (`PostReview`, `PostComment`) and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked`, except comments and labels in repositories named by `--act-in`. Bare mirrors hard-disable push (`no_push`).
+- **Shadow Mode Default (`--shadow=true`)**: `PostComment` and non-`GET`/`HEAD` requests fail closed with `ErrWriteBlocked`, except comments and labels in repositories named by `--act-in`. Bare mirrors hard-disable push (`no_push`).
 - **Comments and labels (`--act-in owner/repo`)**: Off by default, and it refuses to start without GitHub App credentials, so Looper never speaks as a person. In the listed repositories Looper may post comments and change existing labels, at most 30 a day (UTC) per repository, however many pull requests it has. `--reserved-labels` names prefixes it must leave alone. The write client blocks every other request. Looper ignores events it caused itself.
 - **Secret Hygiene**: `setup-app` saves GitHub App credentials with `0700` directory and `0600` file permissions and never prints or logs `pem`, `webhook_secret`, or `client_secret`.
 - **No Untrusted Code Execution**: Detached worktrees use `-c core.symlinks=false -c core.hooksPath=/dev/null -c core.fsmonitor=false`. Every Codex session runs under an OS-enforced permission profile (`looper-checkout`) that can read only the checkout and basic system files: no home or temp directories, no writes, no network. Keep `--work-dir` outside `/tmp` and `$TMPDIR`, and do not mark checkouts as trusted in the Codex config. Requests beyond simple reads are rejected.
