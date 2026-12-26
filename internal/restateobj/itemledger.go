@@ -450,7 +450,7 @@ func (l *ItemLedger) OnGitHubEvent(ctx restate.ObjectContext, ev GitHubEvent) (H
 		}
 
 		return reviewStepResult{Summary: summary, CompletedAt: now}, nil
-	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(1)) // one paid call per quota token
+	}, restate.WithName("review-pr"), restate.WithMaxRetryAttempts(1)) // never repeat a paid review on the same quota
 	if err != nil {
 		return HandleResult{}, err
 	}

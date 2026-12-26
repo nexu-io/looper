@@ -677,7 +677,7 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 		ShadowDir:       filepath.Join(absWorkDir, "shadow"),
 		RateLimitBucket: modelBucket,
 		RateLimitRequest: restateobj.AcquireReq{
-			Tokens:        1,
+			Tokens:        reviewTurns,
 			Capacity:      cfg.RLCapacity,
 			RefillPerHour: cfg.RLRefill,
 			MaxWaitMs:     0,
@@ -686,6 +686,9 @@ func buildRuntime(ctx context.Context, cfg runtimeConfig) (*appRuntime, error) {
 
 	return rt, nil
 }
+
+// reviewTurns is what one review can cost: the review, then the maintainer's second look.
+const reviewTurns = 2
 
 // previousReview keeps only what the reviewer said, not run metadata.
 func previousReview(r *restateobj.ReviewSummary) string {
