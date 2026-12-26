@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -78,6 +79,8 @@ func newRequestHub(t *testing.T) (*requestHub, *Client) {
 	}
 	h := &requestHub{reads: map[string]string{
 		"issues/7": `{"number":7,"id":700,"node_id":"I","url":"u","assignees":[{"login":"ann","id":5}],"type":null}`, "issues/8": `{"number":8,"id":12345678901}`,
+		"issues": `[{"number":5},{"number":8}]`, "labels": `[{"name":"bug"},{"name":"a/b c"},{"name":"looper:up"}]`, "labels/bug": `{"name":"bug","color":"d73a4a"}`, "labels/looper:up": `{"name":"looper:up"}`,
+		"milestones/3":        `{"number":3,"title":"v2","due_on":"2026-01-31T08:00:00Z"}`,
 		"issues/7/sub_issues": `[]`, "issues/7/dependencies/blocked_by": `[]`, "issues/7/reactions": `[]`,
 		"pulls/7": pr(true, "feat/x y"), "pulls/7/reviews/30": `{"id":30,"state":"CHANGES_REQUESTED","user":{"login":"bot[bot]"}}`,
 		"pulls/7/reviews/31": `{"id":31,"state":"CHANGES_REQUESTED","user":{"login":"ann"}}`, "pulls/7/reviews/32": `{"id":32,"state":"APPROVED","user":null}`,
@@ -92,17 +95,35 @@ func newRequestHub(t *testing.T) (*requestHub, *Client) {
 	}}
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"o/r"}, DisableGHCLI: true})
+	c, err := NewClient(t.Context(), ClientConfig{AppCreds: &AppCredentials{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL, ActIn: []string{"O/r", ""}, ReservedLabels: []string{"looper:", ""}, DisableGHCLI: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return h, c
 }
 
+func number(path string) int {
+	if first, _, more := strings.Cut(path, "/"); first == "labels" || first == "milestones" || !more {
+		return 0
+	}
+	return 7
+}
+
 func TestRequest(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ method, path, body, sent string }{
+		{"POST", "issues/7/comments", `{"body":"hi"}`, `POST issues/7/comments {"body":"hi"}`},
 		{"PATCH", "issues/7", `{"type":"Bug"}`, `PATCH issues/7 {"type":"Bug"}`},
+		{"PATCH", "issues/7", `{"state":"closed","state_reason":"not_planned","milestone":null}`, `PATCH issues/7 {"milestone":null,"state":"closed","state_reason":"not_planned"}`},
+		{"POST", "issues/7/labels", `{"labels":["Bug","a/b c"]}`, `POST issues/7/labels {"labels":["Bug","a/b c"]}`},
+		{"DELETE", "issues/7/labels/a/b c", "", `DELETE issues/7/labels/a%2Fb%20c `},
+		{"POST", "issues", `{"title":"it breaks","body":"often"}`, `POST issues {"body":"often","title":"it breaks"}`},
+		{"POST", "labels", `{"name":"new"}`, `POST labels {"name":"new"}`},
+		{"PATCH", "labels/bug", `{"description":"It is broken"}`, `PATCH labels/bug {"description":"It is broken"}`},
+		{"DELETE", "labels/bug", "", `DELETE labels/bug `},
+		{"POST", "milestones", `{"title":"v3","due_on":"2026-02-01T12:00:00Z"}`, `POST milestones {"due_on":"2026-02-01T12:00:00Z","title":"v3"}`},
+		{"PATCH", "milestones/3", `{"state":"closed"}`, `PATCH milestones/3 {"state":"closed"}`},
+		{"DELETE", "milestones/3", "", `DELETE milestones/3 `},
 		{"POST", "/issues/7/assignees", `{"assignees":["ann"]}`, `POST issues/7/assignees {"assignees":["ann"]}`},
 		{"DELETE", "issues/7/assignees", `{"assignees":["ann"]}`, `DELETE issues/7/assignees {"assignees":["ann"]}`},
 		{"PUT", "issues/7/lock", "", `PUT issues/7/lock `},
@@ -125,16 +146,17 @@ func TestRequest(t *testing.T) {
 		{"DELETE", "git/refs/heads/feat/x y", "", `DELETE git/refs/heads/feat/x%20y `},
 	} {
 		h, c := newRequestHub(t)
-		r := &Request{tc.method, tc.path, tc.body}
-		before, err := c.RequestBefore(t.Context(), "o", "r", 7, r)
+		r, n := &Request{Method: tc.method, Path: tc.path, Fields: tc.body}, number(tc.path)
+		before, err := c.RequestBefore(t.Context(), "o/r", n, r)
 		if err != nil || len(h.writes) != 0 {
 			t.Errorf("%s %s: record %v %v", tc.method, tc.path, err, h.writes)
 			continue
 		}
-		if strings.Contains(before, `url"`) || tc.path == "issues/comments/10" && !strings.Contains(before, `"body":"old"`) {
+		if strings.Contains(before, `url"`) || tc.path == "issues/comments/10" && !strings.Contains(before, `"body":"old"`) ||
+			(tc.path == "milestones/3" || tc.path == "labels/bug") && !strings.Contains(before, `[5,8]]`) {
 			t.Errorf("%s: record %s", tc.path, before)
 		}
-		if _, err := c.Request(t.Context(), "o", "r", 7, "abc", r); err != nil {
+		if _, err := c.Request(t.Context(), "o/r", n, "abc", "main", r); err != nil {
 			t.Errorf("%s %s: %v", tc.method, tc.path, err)
 			continue
 		}
@@ -152,41 +174,62 @@ func TestRequest(t *testing.T) {
 func TestRequestsLooperMayNotMake(t *testing.T) {
 	t.Parallel()
 	h, c := newRequestHub(t)
-	for _, r := range []Request{
-		{"PATCH", "issues/8", `{"type":"Bug"}`}, {"PATCH", "issues/7", `{"state":"closed"}`}, {"PATCH", "pulls/7", `{"base":"x","state":"closed"}`}, {"PATCH", "issues/7", `[1]`},
-		{"PUT", "pulls/7/merge", ""}, {"POST", "pulls/7/reviews", `{"event":"APPROVE"}`}, {"POST", "pulls/7/reviews", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
+	for _, r := range [][3]string{
+		{"PATCH", "issues/8", `{"type":"Bug"}`}, {"PATCH", "issues/7", `{"labels":["looper:up"]}`}, {"PATCH", "issues/7", ""}, {"POST", "issues/7/comments", ""},
+		{"POST", "issues/7/labels", `{"labels":["made-up"]}`}, {"POST", "issues/7/labels", `{"labels":["bug","Looper:up"]}`}, {"POST", "issues/7/labels", `{"labels":[{"name":"looper:up"}]}`}, {"DELETE", "issues/7/labels/looper:up", ""},
+		{"POST", "issues", `{"title":"only the repository opens issues"}`}, {"DELETE", "labels/bug", ""}, {"DELETE", "milestones/3", ""}, {"DELETE", "issues/7", ""},
+		{"PATCH", "pulls/7", `{"base":"x","state":"closed"}`}, {"PATCH", "issues/7", `[1]`},
+		{"POST", "pulls/7/reviews", ""}, {"POST", "pulls/8/reviews", `{"event":"COMMENT"}`},
 		{"DELETE", "issues/comments/11", ""}, {"PUT", "pulls/comments/22/resolved", ""}, {"POST", "pulls/7/comments/22/replies", `{"body":"x"}`},
 		{"PUT", "pulls/7/reviews/31/dismissals", `{"message":"x"}`}, {"PUT", "pulls/7/reviews/32/dismissals", `{"message":"x"}`},
 		{"POST", "actions/runs/41/rerun", ""}, {"POST", "actions/runs/42/rerun", ""}, {"POST", "actions/runs/43/rerun", ""}, {"POST", "issues/7/sub_issues", `{"sub_issue_id":8,"replace_parent":true}`}, {"POST", "actions/workflows/1/dispatches", ""},
 		{"DELETE", "git/refs/heads/main", ""}, {"DELETE", "git/refs/heads/../../../other", ""}, {"POST", "git/refs", "{}"}, {"PUT", "contents/x", "{}"}, {"DELETE", "", ""},
 		{"POST", "../../o/other/issues/7/assignees", ""}, {"POST", "issues/7/../8/assignees", ""}, {"POST", "issues/7/assignees?x=1", ""}, {"POST", "issues/07/assignees", ""},
 	} {
-		if before, err := c.RequestBefore(t.Context(), "o", "r", 7, &r); !errors.Is(err, ErrRefused) {
-			if !strings.HasPrefix(r.Path, "git/refs/heads/..") || err == nil {
-				t.Errorf("%+v: %s %v", r, before, err)
-			}
+		if before, err := c.RequestBefore(t.Context(), "o/r", 7, &Request{Method: r[0], Path: r[1], Fields: r[2]}); !errors.Is(err, ErrRefused) {
+			t.Errorf("%q: %s %v", r, before, err)
 		}
 	}
-	if _, err := c.RequestBefore(t.Context(), "o", "other", 7, &Request{"PUT", "issues/7/lock", ""}); !errors.Is(err, ErrWriteBlocked) {
-		t.Errorf("another repository: %v", err)
+	for _, r := range [][3]string{
+		{"PATCH", "labels/looper:up", `{"color":"000000"}`}, {"DELETE", "labels/looper:up", ""}, {"POST", "labels", `{"name":"LOOPER:new"}`}, {"PATCH", "labels/bug", `{"new_name":"Looper:up"}`},
+		{"PUT", "labels/bug/merged", `{"into":"looper:up"}`}, {"PUT", "labels/looper:up/merged", `{"into":"bug"}`}, {"POST", "labels", `{"name":"a,b"}`}, {"DELETE", "labels/..", ""}, {"DELETE", "labels", ""},
+		{"POST", "issues/7/comments", `{"body":"x"}`}, {"PATCH", "milestones/3", `{"number":4}`}, {"PATCH", "", `{"archived":true}`},
+	} {
+		if before, err := c.RequestBefore(t.Context(), "o/r", 0, &Request{Method: r[0], Path: r[1], Fields: r[2]}); !errors.Is(err, ErrRefused) {
+			t.Errorf("%q: %s %v", r, before, err)
+		}
+	}
+	for _, slug := range []string{"o/other", ""} {
+		if _, err := c.RequestBefore(t.Context(), slug, 7, &Request{Method: "PUT", Path: "issues/7/lock"}); !errors.Is(err, ErrWriteBlocked) {
+			t.Errorf("another repository %q: %v", slug, err)
+		}
+	}
+	// Seen, but not for Looper to decide: these need a branch it may merge into.
+	for _, r := range []*Request{{Method: "PUT", Path: "pulls/7/merge"}, {Method: "POST", Path: "pulls/7/reviews", Fields: `{"event":"APPROVE"}`}} {
+		if needs, err := c.RequestNeeds("o/r", 7, r); err != nil || needs != Reviewed {
+			t.Errorf("%s needs %v %v", r.Path, needs, err)
+		}
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrWriteBlocked) {
+			t.Errorf("%s: %v", r.Path, err)
+		}
 	}
 	if len(h.writes) != 0 {
 		t.Errorf("sent %q", h.writes)
 	}
 
-	branch := &Request{"DELETE", "git/refs/heads/feat/x y", ""}
+	branch := &Request{Method: "DELETE", Path: "git/refs/heads/feat/x y"}
 	for path, answer := range map[string]string{
 		"pulls": `[{"number":9}]`, "pulls?base=feat/x y": `[{"number":9}]`, "branches/feat%2Fx%20y": `{"protected":true,"commit":{"sha":"abc"}}`,
 		"pulls/7": strings.Replace(h.reads["pulls/7"], `"merged":true`, `"merged":false`, 1),
 	} {
 		h, c := newRequestHub(t)
 		h.reads[path] = answer
-		if _, err := c.RequestBefore(t.Context(), "o", "r", 7, branch); !errors.Is(err, ErrRefused) {
+		if _, err := c.RequestBefore(t.Context(), "o/r", 7, branch); !errors.Is(err, ErrRefused) {
 			t.Errorf("a branch still needed (%s) may be removed: %v", path, err)
 		}
 	}
 	h.reads["branches/feat%2Fx%20y"] = `{"protected":false,"commit":{"sha":"newer"}}`
-	if _, err := c.RequestBefore(t.Context(), "o", "r", 7, branch); !errors.Is(err, ErrRefused) {
+	if _, err := c.RequestBefore(t.Context(), "o/r", 7, branch); !errors.Is(err, ErrRefused) {
 		t.Errorf("a branch with commits that were not merged may be removed: %v", err)
 	}
 }
@@ -196,14 +239,14 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 func TestNoChangeUnderAPendingMerge(t *testing.T) {
 	t.Parallel()
 	for _, pending := range []string{`,"autoMergeRequest":{"enabledAt":"x"}`, `,"mergeQueueEntry":{"id":"x"}`} {
-		for _, r := range []*Request{{"PUT", "pulls/7/update-branch", ""}, {"PATCH", "pulls/7", `{"base":"next"}`}} {
+		for _, r := range []*Request{{Method: "PUT", Path: "pulls/7/update-branch"}, {Method: "PATCH", Path: "pulls/7", Fields: `{"base":"next"}`}} {
 			h, c := newRequestHub(t)
 			h.merge = pending
-			if _, err := c.RequestBefore(t.Context(), "o", "r", 7, r); !errors.Is(err, ErrRefused) {
+			if _, err := c.RequestBefore(t.Context(), "o/r", 7, r); !errors.Is(err, ErrRefused) {
 				t.Errorf("%s with %s: %v", r.Path, pending, err)
 			}
 			// It may also have been scheduled after the first look.
-			if _, err := c.Request(t.Context(), "o", "r", 7, "abc", r); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
+			if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
 				t.Errorf("%s with %s: %v, sent %q", r.Path, pending, err, h.writes)
 			}
 		}
@@ -216,43 +259,85 @@ func TestAnUpdateEndsWithTheNewCommit(t *testing.T) {
 	t.Parallel()
 	h, c := newRequestHub(t)
 	h.stale = 1
-	update := &Request{"PUT", "pulls/7/update-branch", ""}
-	if did, err := c.Request(t.Context(), "o", "r", 7, "abc", update); err != nil || !strings.HasSuffix(did, "it is now new") {
+	update := &Request{Method: "PUT", Path: "pulls/7/update-branch"}
+	if did, err := c.Request(t.Context(), "o/r", 7, "abc", "main", update); err != nil || !strings.HasSuffix(did, "it is now new") {
 		t.Errorf("%q %v", did, err)
 	}
 	h, c = newRequestHub(t)
 	h.stale = -1
 	ctx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer stop()
-	if _, err := c.Request(ctx, "o", "r", 7, "abc", update); err == nil || errors.Is(err, ErrRefused) {
+	if _, err := c.Request(ctx, "o/r", 7, "abc", "main", update); err == nil || errors.Is(err, ErrRefused) {
 		t.Errorf("no new commit, but the step ended: %v", err)
+	}
+}
+
+// An update puts commits on a branch. That must be this pull request's own.
+func TestNoUpdateOfASharedBranch(t *testing.T) {
+	t.Parallel()
+	for path, answer := range map[string]string{
+		"pulls": `[{"number":9}]`, "pulls?base=feat/x y": `[{"number":9}]`, "branches/feat%2Fx%20y": `{"protected":true,"commit":{"sha":"abc"}}`,
+		"pulls/7": `{"number":7,"head":{"ref":"main","sha":"abc","repo":{"id":1}},"base":{"ref":"next","repo":{"id":1,"default_branch":"main"}}}`,
+	} {
+		h, c := newRequestHub(t)
+		h.reads[path] = answer
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", &Request{Method: "PUT", Path: "pulls/7/update-branch"}); !errors.Is(err, ErrRefused) || len(h.writes) != 0 {
+			t.Errorf("%s: %v %q", path, err, h.writes)
+		}
+	}
+}
+
+func TestActInNeverUsesAPersonalToken(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "personal")
+	for _, creds := range []*AppCredentials{nil, {ID: 1, PEM: generateTestRSAKeyPEM(t)}} {
+		if _, err := NewClient(t.Context(), ClientConfig{AppCreds: creds, ActIn: []string{"o/r"}}); err == nil {
+			t.Fatal("Looper would speak as a person")
+		}
+	}
+	if _, err := NewClient(t.Context(), ClientConfig{ActIn: []string{""}, DisableGHCLI: true}); err != nil {
+		t.Fatalf("no repositories listed must still work: %v", err)
 	}
 }
 
 // The write guard knows the same rules, whoever calls it.
 func TestTheGuardKnowsTheRules(t *testing.T) {
 	t.Parallel()
-	allowed := func(what [2]string, body string) bool {
-		return requestAllowed([]string{"o/r"}, httptest.NewRequest(what[0], what[1], strings.NewReader(body)))
+	h, c := newRequestHub(t)
+	allowed := func(method, path, body string) bool {
+		req, err := c.writeGH.NewRequest(method, path, json.RawMessage(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.writeGH.Do(t.Context(), req, nil)
+		return !errors.Is(err, ErrWriteBlocked)
 	}
-	for _, ok := range [][2]string{{"POST", "/repos/O/r/issues/7/assignees"}, {"DELETE", "/repos/o/r/git/refs/heads/a/b"}, {"POST", "/repos/o/r/actions/runs/1/rerun"}} {
-		if !allowed(ok, "") {
+	for _, ok := range [][2]string{{"POST", "repos/O/r/issues/7/assignees"}, {"DELETE", "repos/o/r/git/refs/heads/a/b"}, {"POST", "repos/o/r/actions/runs/1/rerun"}, {"DELETE", "repos/o/r/issues/7/labels/a%2Fb"}} {
+		if !allowed(ok[0], ok[1], `{}`) {
 			t.Errorf("%v is blocked", ok)
 		}
 	}
+	sent := len(h.writes)
 	for _, bad := range [][2]string{
-		{"PUT", "/repos/o/r/pulls/7/merge"}, {"POST", "/repos/o/other/issues/7/assignees"}, {"DELETE", "/repos/o/r"}, {"PATCH", "/repos/o/r"}, {"PUT", "/repos/o/r/issues/7/pin"},
-		{"PATCH", "/repos/o/r/git/refs/heads/a"}, {"POST", "/repos/o/r/actions/runs/1/approve"}, {"DELETE", "/repos/o/r/actions/runs/1"}, {"PUT", "/repos/o/r/collaborators/x"},
+		{"PUT", "repos/o/r/pulls/7/merge"}, {"POST", "repos/o/other/issues/7/assignees"}, {"DELETE", "repos/o/r"}, {"PATCH", "repos/o/r"}, {"PUT", "repos/o/r/issues/7/pin"},
+		{"PATCH", "repos/o/r/git/refs/heads/a"}, {"POST", "repos/o/r/git/refs"}, {"PUT", "repos/o/r/contents/x"}, {"POST", "repos/o/r/actions/runs/1/approve"}, {"DELETE", "repos/o/r/actions/runs/1"}, {"PUT", "repos/o/r/collaborators/x"},
+		{"PATCH", "repos/o/other/issues/7"}, {"DELETE", "repos/o/r/issues/7"}, {"POST", "repos/o/r/issues/7"}, {"DELETE", "repos/o/r/issues/7/labels"}, {"PUT", "repos/o/r/labels/bug/merged"}, {"POST", "repos/o/r/check-runs"},
+		{"PATCH", "repos/o/r/labels"}, {"DELETE", "repos/o/r/labels"}, {"DELETE", "repos/o/r/labels/.."}, {"DELETE", "repos/o/other/labels/bug"}, {"POST", "repos/o/other/milestones"}, {"POST", "repos/o/other/issues"},
+		{"POST", "repos/o/r/issues/7/labels/../../../../other/r/issues/7/comments"}, {"POST", "repos/o%2Fr/x/issues/7/comments"},
 	} {
-		if allowed(bad, "") {
+		if allowed(bad[0], bad[1], `{}`) {
 			t.Errorf("%v is allowed", bad)
 		}
 	}
-	reviews := [2]string{"POST", "/repos/o/r/pulls/7/reviews"}
-	if !allowed(reviews, `{"event":"COMMENT"}`) || allowed(reviews, `{"event":"APPROVE"}`) || allowed(reviews, `{}`) {
+	const reviews = "repos/o/r/pulls/7/reviews"
+	if allowed("POST", reviews, `{"event":"APPROVE"}`) || allowed("POST", reviews, `{}`) || len(h.writes) != sent {
 		t.Error("only reviews that approve nothing may pass")
 	}
-	if requestQuery(mutAutoMerge) || requestQuery("") || !slices.ContainsFunc(rules, func(r rule) bool { return requestQuery(r.mutation) }) {
-		t.Error("the wrong GraphQL is allowed")
+	if !allowed("POST", reviews, `{"event":"COMMENT"}`) {
+		t.Error("a review with comments is blocked")
+	}
+	for _, q := range []string{mutAutoMerge, mutEnqueue, "", "mutation{x}"} {
+		if err := c.graphQL(t.Context(), "o/r", q, nil, nil); !errors.Is(err, ErrWriteBlocked) {
+			t.Errorf("%q: %v", q, err)
+		}
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,188 +15,131 @@ import (
 	gh "github.com/google/go-github/v68/github"
 )
 
-// Request is a GitHub API request the model wrote itself, relative to the repository.
-type Request struct {
-	Method string `json:"method"`
-	Path   string `json:"path"`
-	Body   string `json:"body"` // JSON, or empty
-}
-
-// rule allows one kind of request. {n} is the issue or pull request Looper is looking after and
-// nothing else; {id} is GitHub's number for a comment, review, reaction or run; {issue} is
-// another issue's number.
-type rule struct {
-	method, path string
-	before       string   // what to read for the record; it also shows whether {id} belongs to {n}
-	fields       []string // the body may have only these; empty for any
-	mutation     string   // sent instead, where GitHub has no such path
-
-	regexp *regexp.Regexp
-}
-
-var rules = func() []rule {
-	all := []rule{
-		{method: "PATCH", path: "issues/{n}", before: "issues/{n}", fields: []string{"type"}},
-		{method: "POST", path: "issues/{n}/assignees", before: "issues/{n}"},
-		{method: "DELETE", path: "issues/{n}/assignees", before: "issues/{n}"},
-		{method: "PUT", path: "issues/{n}/lock", before: "issues/{n}"},
-		{method: "DELETE", path: "issues/{n}/lock", before: "issues/{n}"},
-		{method: "PUT", path: "issues/{n}/pin", before: "issues/{n}", mutation: `mutation($id:ID!){pinIssue(input:{issueId:$id}){clientMutationId}}`},
-		{method: "DELETE", path: "issues/{n}/pin", before: "issues/{n}", mutation: `mutation($id:ID!){unpinIssue(input:{issueId:$id}){clientMutationId}}`},
-		{method: "POST", path: "issues/{n}/sub_issues", before: "issues/{n}/sub_issues", fields: []string{"sub_issue_id"}},
-		{method: "DELETE", path: "issues/{n}/sub_issue", before: "issues/{n}/sub_issues"},
-		{method: "POST", path: "issues/{n}/dependencies/blocked_by", before: "issues/{n}/dependencies/blocked_by"},
-		{method: "DELETE", path: "issues/{n}/dependencies/blocked_by/{issue}", before: "issues/{n}/dependencies/blocked_by"},
-		{method: "POST", path: "issues/{n}/reactions", before: "issues/{n}/reactions"},
-		{method: "DELETE", path: "issues/{n}/reactions/{id}", before: "issues/{n}/reactions"},
-
-		{method: "PATCH", path: "pulls/{n}", before: "pulls/{n}", fields: []string{"base"}},
-		{method: "PUT", path: "pulls/{n}/draft", before: "pulls/{n}", mutation: `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){clientMutationId}}`},
-		{method: "DELETE", path: "pulls/{n}/draft", before: "pulls/{n}", mutation: `mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){clientMutationId}}`},
-		{method: "PUT", path: "pulls/{n}/update-branch", before: "pulls/{n}"},
-		{method: "POST", path: "pulls/{n}/requested_reviewers", before: "pulls/{n}"},
-		{method: "DELETE", path: "pulls/{n}/requested_reviewers", before: "pulls/{n}"},
-		{method: "POST", path: "pulls/{n}/reviews", before: "pulls/{n}"},
-		{method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", before: "pulls/{n}/reviews/{id}"},
-		{method: "POST", path: "pulls/{n}/comments/{id}/replies", before: "pulls/comments/{id}"},
-		{method: "POST", path: "actions/runs/{id}/rerun", before: "actions/runs/{id}"},
-		{method: "POST", path: "actions/runs/{id}/rerun-failed-jobs", before: "actions/runs/{id}"},
-		{method: "DELETE", path: "git/refs/heads/{branch}", before: "git/ref/heads/{branch}"},
-
-		{method: "PUT", path: "pulls/comments/{id}/resolved", before: "pulls/comments/{id}", mutation: `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){clientMutationId}}`},
-		{method: "DELETE", path: "pulls/comments/{id}/resolved", before: "pulls/comments/{id}", mutation: `mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){clientMutationId}}`},
-	}
-	for _, kind := range []string{"issues", "pulls"} {
-		one := kind + "/comments/{id}"
-		all = append(all,
-			rule{method: "PATCH", path: one, before: one, fields: []string{"body"}},
-			rule{method: "DELETE", path: one, before: one},
-			rule{method: "POST", path: one + "/reactions", before: one},
-			rule{method: "PUT", path: one + "/hidden", before: one, mutation: `mutation($id:ID!,$classifier:ReportedContentClassifiers!){minimizeComment(input:{subjectId:$id,classifier:$classifier}){clientMutationId}}`},
-			rule{method: "DELETE", path: one + "/hidden", before: one, mutation: `mutation($id:ID!){unminimizeComment(input:{subjectId:$id}){clientMutationId}}`},
-		)
-	}
-	for i := range all {
-		pattern := strings.ReplaceAll(regexp.QuoteMeta(all[i].path), `\{branch\}`, `(?P<branch>.+)`)
-		all[i].regexp = regexp.MustCompile("^" + regexp.MustCompile(`\\\{(\w+)\\\}`).ReplaceAllString(pattern, `(?P<$1>[1-9][0-9]*)`) + "$")
-	}
-	return all
-}()
-
-const queryThreads = `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){
-reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{databaseId}}}}}}}`
-
-// reviewEvents are the reviews that approve nothing.
-var reviewEvents = []string{"REQUEST_CHANGES", "COMMENT"}
-
-var requestPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(.+)$`)
-
-// requestAllowed is the write guard's view of the rules. It cannot know which issue is meant.
-func requestAllowed(repos []string, req *http.Request) bool {
-	m := requestPath.FindStringSubmatch(req.URL.EscapedPath())
-	if m != nil && reviewPath.MatchString(req.URL.EscapedPath()) && !slices.Contains(reviewEvents, peek(req).Event) {
-		return false // approving needs MergeInto
-	}
-	return m != nil && slices.Contains(repos, strings.ToLower(m[1])) && slices.ContainsFunc(rules, func(r rule) bool {
-		return r.mutation == "" && r.method == req.Method && r.regexp.MatchString(m[2])
-	})
-}
-
-func requestQuery(query string) bool {
-	return query == queryThreads || query == queryMerge || slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == query })
-}
-
-// planned is a request that a rule allows.
-type planned struct {
-	rule
-	path string // as the model wrote it
-	vars map[string]string
-	body map[string]any
-}
-
-func (p *planned) expand(template string) string {
-	for name, value := range p.vars {
-		if name == "branch" { // may have slashes
-			value = strings.ReplaceAll(url.PathEscape(value), "%2F", "/")
-		}
-		template = strings.ReplaceAll(template, "{"+name+"}", value)
-	}
-	return template
-}
-
-func (c *Client) plan(owner, repo string, number int, r *Request) (*planned, error) {
-	if !c.CanAct(owner + "/" + repo) {
-		return nil, fmt.Errorf("%w: %s/%s", ErrWriteBlocked, owner, repo)
-	}
-	p := &planned{path: strings.Trim(r.Path, "/"), vars: map[string]string{}}
-	for _, p.rule = range rules {
-		if m := p.regexp.FindStringSubmatch(p.path); m != nil && p.method == r.Method {
-			for i, name := range p.regexp.SubexpNames()[1:] {
-				p.vars[name] = m[i+1]
-			}
-			break
-		}
-	}
-	if len(p.vars) == 0 {
-		return nil, fmt.Errorf("%w: %s %s is not among the requests Looper may make", ErrRefused, r.Method, r.Path)
-	}
-	if n, ok := p.vars["n"]; ok && n != fmt.Sprint(number) {
-		return nil, fmt.Errorf("%w: this is #%d, leave #%s a note", ErrRefused, number, n)
-	}
-	if strings.TrimSpace(r.Body) != "" {
-		d := json.NewDecoder(strings.NewReader(r.Body))
-		d.UseNumber()
-		if err := d.Decode(&p.body); err != nil {
-			return nil, fmt.Errorf("%w: body is not a JSON object: %v", ErrRefused, err)
-		}
-	}
-	for field := range p.body {
-		if len(p.fields) > 0 && !slices.Contains(p.fields, field) {
-			return nil, fmt.Errorf("%w: %s cannot be changed with %s %s", ErrRefused, field, p.method, p.rule.path)
-		}
-	}
-	if event, _ := p.body["event"].(string); p.rule.path == "pulls/{n}/reviews" && !slices.Contains(reviewEvents, event) {
-		return nil, fmt.Errorf("%w: event must be REQUEST_CHANGES or COMMENT; approving is a step of its own", ErrRefused)
-	}
-	return p, nil
-}
-
-// RequestBefore checks that the request is allowed and about this issue or pull request, and
+// RequestBefore checks that a request is about this issue, pull request or repository, and
 // describes what it will change.
-func (c *Client) RequestBefore(ctx context.Context, owner, repo string, number int, r *Request) (string, error) {
-	p, err := c.plan(owner, repo, number, r)
+func (c *Client) RequestBefore(ctx context.Context, slug string, number int, r *Request) (string, error) {
+	p, err := c.plan(slug, number, r)
 	if err != nil {
 		return "", err
 	}
-	var before any
-	if err := c.read(ctx, owner, repo, p.expand(p.before), &before); err != nil {
+	if err := p.look(ctx); err != nil {
 		return "", err
 	}
-	if err := c.belongs(ctx, owner, repo, number, p, before); err != nil {
-		return "", err
-	}
-	if err := c.nothingPending(ctx, owner, repo, number, p); err != nil {
-		return "", err
-	}
-	raw, err := json.Marshal(map[string]any{"request": r, "before": slim(before)})
+	raw, err := json.Marshal(map[string]any{"request": r, "before": slim(p.was)})
 	return string(raw), err
 }
 
-// nothingPending refuses to change what a pull request merges while GitHub may merge it by itself.
-func (c *Client) nothingPending(ctx context.Context, owner, repo string, number int, p *planned) error {
-	if p.rule.path != "pulls/{n}/update-branch" && p.rule.path != "pulls/{n}" {
+// Request carries out what RequestBefore checked. head and base are the pull request's commit and
+// target branch at that time.
+func (c *Client) Request(ctx context.Context, slug string, number int, head, base string, r *Request) (string, error) {
+	p, err := c.plan(slug, number, r)
+	if err != nil {
+		return "", err
+	}
+	p.head, p.base = head, base
+	if p.pin != "" && p.pin != head {
+		return "", fmt.Errorf("%w: it is about %s, but the commit is now %s", ErrRefused, p.pin, head)
+	}
+	if err := p.look(ctx); err != nil { // it can have changed since
+		return "", err
+	}
+	did := strings.TrimSpace(strings.Join([]string{r.Method, r.Path, r.Fields, r.Text}, " "))
+	switch {
+	case p.instead != nil:
+		how, err := p.instead(p, ctx)
+		return strings.TrimSpace(did + "\n" + how), err
+	case p.mutation != "":
+		return did, p.mutate(ctx)
+	}
+	made, err := p.send(ctx)
+	return strings.TrimSpace(did + "\n" + made), err
+}
+
+// look reads what the request will change and checks that it belongs here.
+func (p *call) look(ctx context.Context) error {
+	p.was = nil
+	for _, path := range strings.Fields(p.before) {
+		var was any
+		var err error
+		if list, _, _ := strings.Cut(path, "?"); list == "issues" {
+			was, err = p.numbers(ctx, p.expand(path))
+		} else {
+			err = p.read(ctx, p.expand(path), &was)
+		}
+		if err != nil {
+			return err
+		}
+		p.was = append(p.was, was)
+	}
+	if p.check == nil {
 		return nil
 	}
-	var out struct {
-		Repository struct{ PullRequest mergePR }
+	return p.check(p, ctx)
+}
+
+// numbers lists the issues and pull requests that match, all pages.
+func (p *call) numbers(ctx context.Context, path string) (out []int, err error) {
+	out = []int{}
+	for page := 1; ; page++ {
+		var got []struct{ Number int }
+		if err := p.read(ctx, fmt.Sprintf("%s&per_page=100&page=%d", path, page), &got); err != nil {
+			return nil, err
+		}
+		for _, it := range got {
+			out = append(out, it.Number)
+		}
+		if len(got) < 100 {
+			return out, nil
+		}
 	}
-	if err := c.graphQL(ctx, owner+"/"+repo, queryMerge, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
-		return fmt.Errorf("find out whether a merge is pending: %w", err)
+}
+
+func (p *call) send(ctx context.Context) (string, error) {
+	if err := p.issueIDs(ctx); err != nil {
+		return "", err
 	}
-	if pr := out.Repository.PullRequest; pr.AutoMergeRequest != nil || pr.MergeQueueEntry != nil {
-		return fmt.Errorf("%w: #%d is waiting to be merged; cancel that first", ErrRefused, number)
+	switch p.path {
+	case "pulls/{n}/reviews":
+		p.body["commit_id"] = p.head
+	case "pulls/{n}/update-branch":
+		p.body = map[string]any{"expected_head_sha": p.head}
 	}
-	return nil
+	out, err := p.write(ctx, p.method, p.expand(p.path), p.body)
+	if err != nil {
+		return "", err
+	}
+	if p.path == "pulls/{n}/update-branch" {
+		now, err := p.updated(ctx, p.owner, p.repo, p.number, p.head)
+		return "it is now " + now, err
+	}
+	var made struct {
+		ID     int64  `json:"id"`
+		Number int    `json:"number"`
+		Link   string `json:"html_url"`
+	}
+	if json.Unmarshal(out, &made) != nil || made.Link == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("id %d %s", made.ID, made.Link), nil
+}
+
+// write sends one request and returns the answer, whatever its shape.
+func (p *call) write(ctx context.Context, method, path string, fields map[string]any) ([]byte, error) {
+	var body any // a nil map would be sent as null
+	if fields != nil {
+		body = fields
+	}
+	req, err := p.writeGH.NewRequest(method, fmt.Sprintf("repos/%s/%s/%s", p.owner, p.repo, path), body)
+	if err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	_, err = p.writeGH.Do(ctx, req, &out)
+	var accepted *gh.AcceptedError // GitHub finishes it later
+	if err != nil && !errors.As(err, &accepted) {
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+	}
+	return out.Bytes(), nil
 }
 
 // updated waits until the pull request has the commit GitHub is making. Until then the old one
@@ -218,131 +160,108 @@ func (c *Client) updated(ctx context.Context, owner, repo string, number int, ol
 	}
 }
 
-// belongs refuses comments, runs and branches of something else, and reviews by others.
-func (c *Client) belongs(ctx context.Context, owner, repo string, number int, p *planned, before any) error {
-	it, _ := before.(map[string]any)
-	elsewhere := fmt.Errorf("%w: %s does not belong to #%d", ErrRefused, p.path, number)
-	switch {
-	case strings.HasPrefix(p.before, "issues/comments/"):
-		if at, _ := it["issue_url"].(string); !strings.HasSuffix(at, fmt.Sprintf("/issues/%d", number)) {
-			return elsewhere
-		}
-	case strings.HasPrefix(p.before, "pulls/comments/"):
-		if at, _ := it["pull_request_url"].(string); !strings.HasSuffix(at, fmt.Sprintf("/pulls/%d", number)) {
-			return elsewhere
-		}
-	case p.before == "pulls/{n}/reviews/{id}":
-		if by, _ := it["user"].(map[string]any); by["login"] != c.Login() {
-			return fmt.Errorf("%w: review %s is not Looper's own", ErrRefused, p.vars["id"])
-		}
-	case p.vars["id"] != "" && strings.HasPrefix(p.before, "actions/"):
-		pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
-		if err != nil {
-			return fmt.Errorf("get #%d: %w", number, err)
-		}
-		// Other branches can have the same commit, and a push of it can deploy or release.
-		from, _ := it["head_repository"].(map[string]any)
-		if it["head_sha"] != pr.GetHead().GetSHA() || it["event"] != "pull_request" ||
-			it["head_branch"] != pr.GetHead().GetRef() || from["full_name"] != pr.GetHead().GetRepo().GetFullName() {
-			return fmt.Errorf("%w: run %s does not check the current commit of #%d", ErrRefused, p.vars["id"], number)
-		}
-	case p.vars["branch"] != "":
-		return c.leftOver(ctx, owner, repo, number, p.vars["branch"])
+// ofThis refuses comments on something else.
+func (p *call) ofThis(context.Context) error {
+	it, _ := p.was[0].(map[string]any)
+	issue, _ := it["issue_url"].(string)
+	pull, _ := it["pull_request_url"].(string)
+	if !strings.HasSuffix(issue, fmt.Sprintf("/issues/%d", p.number)) && !strings.HasSuffix(pull, fmt.Sprintf("/pulls/%d", p.number)) {
+		return p.elsewhere()
+	}
+	return nil
+}
+
+func (p *call) elsewhere() error {
+	return fmt.Errorf("%w: %s does not belong to #%d", ErrRefused, p.asked.Path, p.number)
+}
+
+func (p *call) ownReview(context.Context) error {
+	it, _ := p.was[0].(map[string]any)
+	if by, _ := it["user"].(map[string]any); by["login"] != p.Login() {
+		return fmt.Errorf("%w: review %s is not Looper's own", ErrRefused, p.vars["id"])
+	}
+	return nil
+}
+
+// ownRun wants a check of exactly this pull request. Other branches can have the same commit, and
+// a push of it can deploy or release.
+func (p *call) ownRun(ctx context.Context) error {
+	pr, _, err := p.writeGH.PullRequests.Get(ctx, p.owner, p.repo, p.number)
+	if err != nil {
+		return fmt.Errorf("get #%d: %w", p.number, err)
+	}
+	run, _ := p.was[0].(map[string]any)
+	from, _ := run["head_repository"].(map[string]any)
+	if run["head_sha"] != pr.GetHead().GetSHA() || run["event"] != "pull_request" ||
+		run["head_branch"] != pr.GetHead().GetRef() || from["full_name"] != pr.GetHead().GetRepo().GetFullName() {
+		return p.elsewhere()
 	}
 	return nil
 }
 
 // leftOver refuses to remove a branch unless it only served this merged pull request.
-func (c *Client) leftOver(ctx context.Context, owner, repo string, number int, branch string) error {
-	pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
+func (p *call) leftOver(ctx context.Context) error {
+	pr, err := p.ownBranch(ctx)
 	if err != nil {
-		return fmt.Errorf("get #%d: %w", number, err)
-	}
-	here := pr.GetBase().GetRepo()
-	if !pr.GetMerged() || pr.GetHead().GetRef() != branch || pr.GetHead().GetRepo().GetID() != here.GetID() || branch == here.GetDefaultBranch() {
-		return fmt.Errorf("%w: %s is not the branch of #%d, or that is not merged", ErrRefused, branch, number)
-	}
-	var b gh.Branch
-	if err := c.read(ctx, owner, repo, "branches/"+url.PathEscape(branch), &b); err != nil {
 		return err
 	}
-	if b.GetProtected() || b.GetCommit().GetSHA() != pr.GetHead().GetSHA() {
-		return fmt.Errorf("%w: %s is protected or has commits that were not merged", ErrRefused, branch)
-	}
-	for _, opts := range []*gh.PullRequestListOptions{{State: "open", Head: owner + ":" + branch}, {State: "open", Base: branch}} {
-		using, _, err := c.writeGH.PullRequests.List(ctx, owner, repo, opts)
-		if err != nil {
-			return fmt.Errorf("find who uses %s: %w", branch, err)
-		}
-		if len(using) > 0 {
-			return fmt.Errorf("%w: #%d still uses %s", ErrRefused, using[0].GetNumber(), branch)
-		}
+	if !pr.GetMerged() || pr.GetHead().GetRef() != p.vars["branch"] {
+		return fmt.Errorf("%w: %s is not the branch of #%d, or that is not merged", ErrRefused, p.vars["branch"], p.number)
 	}
 	return nil
 }
 
-// Request carries out what RequestBefore checked.
-func (c *Client) Request(ctx context.Context, owner, repo string, number int, head string, r *Request) (string, error) {
-	p, err := c.plan(owner, repo, number, r)
+func (p *call) mayUpdate(ctx context.Context) error {
+	if _, err := p.ownBranch(ctx); err != nil {
+		return err
+	}
+	return p.notPending(ctx)
+}
+
+// ownBranch wants a branch that serves only this pull request: here, not protected, not the
+// default, used by no other pull request, and without commits this one does not show.
+func (p *call) ownBranch(ctx context.Context) (*gh.PullRequest, error) {
+	pr, _, err := p.writeGH.PullRequests.Get(ctx, p.owner, p.repo, p.number)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("get #%d: %w", p.number, err)
 	}
-	did := strings.TrimSpace(fmt.Sprintf("%s %s %s", r.Method, r.Path, r.Body))
-	if err := c.nothingPending(ctx, owner, repo, number, p); err != nil {
-		return "", err
+	here, branch := pr.GetBase().GetRepo(), pr.GetHead().GetRef()
+	if pr.GetHead().GetRepo().GetID() != here.GetID() || branch == here.GetDefaultBranch() {
+		return nil, fmt.Errorf("%w: %s is the default branch or in another repository", ErrRefused, branch)
 	}
-	if p.mutation != "" {
-		return did, c.mutate(ctx, owner, repo, number, p)
+	var b gh.Branch
+	if err := p.read(ctx, "branches/"+url.PathEscape(branch), &b); err != nil {
+		return nil, err
 	}
-	if err := c.issueIDs(ctx, owner, repo, p); err != nil {
-		return "", err
+	if b.GetProtected() || b.GetCommit().GetSHA() != pr.GetHead().GetSHA() {
+		return nil, fmt.Errorf("%w: %s is protected or has commits that are not in #%d", ErrRefused, branch, p.number)
 	}
-	switch p.rule.path {
-	case "pulls/{n}/reviews":
-		p.body["commit_id"] = head
-	case "pulls/{n}/update-branch":
-		p.body = map[string]any{"expected_head_sha": head}
+	for _, opts := range []*gh.PullRequestListOptions{{State: "open", Head: p.owner + ":" + branch}, {State: "open", Base: branch}} {
+		using, _, err := p.writeGH.PullRequests.List(ctx, p.owner, p.repo, opts)
+		if err != nil {
+			return nil, fmt.Errorf("find who uses %s: %w", branch, err)
+		}
+		for _, other := range using {
+			if other.GetNumber() != p.number {
+				return nil, fmt.Errorf("%w: #%d still uses %s", ErrRefused, other.GetNumber(), branch)
+			}
+		}
 	}
-	var body any // a nil map would be sent as null
-	if p.body != nil {
-		body = p.body
-	}
-	req, err := c.writeGH.NewRequest(p.method, fmt.Sprintf("repos/%s/%s/%s", owner, repo, p.expand(p.rule.path)), body)
-	if err != nil {
-		return "", err
-	}
-	var out bytes.Buffer // whatever its shape; the change has happened by then
-	_, err = c.writeGH.Do(ctx, req, &out)
-	var accepted *gh.AcceptedError // GitHub finishes it later
-	if err != nil && !errors.As(err, &accepted) {
-		return "", fmt.Errorf("%s %s: %w", p.method, p.path, err)
-	}
-	if p.rule.path == "pulls/{n}/update-branch" {
-		now, err := c.updated(ctx, owner, repo, number, head)
-		return did + "\nit is now " + now, err
-	}
-	var made struct {
-		ID   int64  `json:"id"`
-		Link string `json:"html_url"`
-	}
-	if json.Unmarshal(out.Bytes(), &made) == nil && made.ID != 0 {
-		did += fmt.Sprintf("\nid %d %s", made.ID, made.Link)
-	}
-	return did, nil
+	return pr, nil
 }
 
 // issueIDs replaces issue numbers with the ids GitHub wants in these few places.
-func (c *Client) issueIDs(ctx context.Context, owner, repo string, p *planned) error {
-	id := func(number string) (int64, error) {
+func (p *call) issueIDs(ctx context.Context) error {
+	id := func(number any) (int64, error) {
 		var it struct {
 			ID int64 `json:"id"`
 		}
-		err := c.read(ctx, owner, repo, "issues/"+url.PathEscape(number), &it)
+		err := p.read(ctx, "issues/"+url.PathEscape(fmt.Sprint(number)), &it)
 		return it.ID, err
 	}
 	for _, field := range []string{"sub_issue_id", "issue_id"} {
 		if n, ok := p.body[field]; ok {
-			v, err := id(fmt.Sprint(n))
+			v, err := id(n)
 			if err != nil {
 				return err
 			}
@@ -359,18 +278,22 @@ func (c *Client) issueIDs(ctx context.Context, owner, repo string, p *planned) e
 	return nil
 }
 
-func (c *Client) mutate(ctx context.Context, owner, repo string, number int, p *planned) error {
+func (p *call) mutate(ctx context.Context) error {
+	raw, err := json.Marshal(p.was[0])
+	if err != nil {
+		return err
+	}
 	var it struct {
 		NodeID  string `json:"node_id"`
 		ID      int64  `json:"id"`
 		ReplyTo int64  `json:"in_reply_to_id"`
 	}
-	if err := c.read(ctx, owner, repo, p.expand(p.before), &it); err != nil {
+	if err := json.Unmarshal(raw, &it); err != nil {
 		return err
 	}
 	vars := map[string]any{"id": it.NodeID}
-	if strings.HasSuffix(p.rule.path, "/resolved") {
-		threads, err := c.threads(ctx, owner, repo, number)
+	if strings.HasSuffix(p.path, "/resolved") {
+		threads, err := p.threads(ctx, p.owner, p.repo, p.number)
 		if err != nil {
 			return err
 		}
@@ -380,16 +303,100 @@ func (c *Client) mutate(ctx context.Context, owner, repo string, number int, p *
 		}
 		t, ok := threads[root]
 		if !ok {
-			return fmt.Errorf("%w: comment %d is in no thread of #%d", ErrRefused, it.ID, number)
+			return fmt.Errorf("%w: comment %d is in no thread of #%d", ErrRefused, it.ID, p.number)
 		}
 		vars["id"] = t.ID
 	}
-	if strings.Contains(p.mutation, "$classifier") {
+	if p.fields == "classifier" {
 		if vars["classifier"] = p.body["classifier"]; vars["classifier"] == nil {
 			vars["classifier"] = "OUTDATED"
 		}
 	}
-	return c.graphQL(ctx, owner+"/"+repo, p.mutation, vars, nil)
+	return p.graphQL(ctx, p.owner+"/"+p.repo, p.mutation, vars, nil)
+}
+
+// labelNames lists every label a request names.
+func (p *call) labelNames() (out []string, err error) {
+	if l := p.vars["label"]; l != "" {
+		out = append(out, l)
+	}
+	for _, field := range []string{"name", "new_name", "into", "labels"} {
+		v, given := p.body[field]
+		list, isList := v.([]any)
+		if !isList {
+			list = []any{v}
+		}
+		for _, x := range list {
+			name, ok := x.(string)
+			if given && !ok {
+				return nil, fmt.Errorf("%w: %s must name labels", ErrRefused, field)
+			}
+			if given {
+				out = append(out, name)
+			}
+		}
+	}
+	return out, nil
+}
+
+// freeLabels refuses labels that belong to other automation. GitHub ignores case.
+func (p *call) freeLabels(context.Context) error {
+	names, err := p.labelNames()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if p.reserved(name) {
+			return fmt.Errorf("%w: %q is reserved for other automation", ErrRefused, name)
+		}
+		if strings.Contains(name, ",") { // GitHub cannot list what has it
+			return fmt.Errorf("%w: %q has a comma", ErrRefused, name)
+		}
+	}
+	return nil
+}
+
+// knownLabels also refuses labels the repository does not have. GitHub would create them.
+func (p *call) knownLabels(ctx context.Context) error {
+	if err := p.freeLabels(ctx); err != nil {
+		return err
+	}
+	known, err := p.labels(ctx, p.writeGH, p.owner, p.repo) // not from the cache: another step can just have removed one
+	if err != nil {
+		return err
+	}
+	names, _ := p.labelNames()
+	for _, name := range names {
+		if findLabel(known, name) == nil {
+			return fmt.Errorf("%w: there is no label %q", ErrRefused, name)
+		}
+	}
+	return nil
+}
+
+// mergeLabel gives everything that has a label another one instead.
+func (p *call) mergeLabel(ctx context.Context) (string, error) {
+	if err := p.knownLabels(ctx); err != nil {
+		return "", err
+	}
+	from := p.vars["label"]
+	into, _ := p.body["into"].(string)
+	if into == "" || strings.EqualFold(from, into) {
+		return "", fmt.Errorf("%w: into must name another label", ErrRefused)
+	}
+	for range 2 { // moving many takes a while; look again for what got the label meanwhile
+		on, err := p.numbers(ctx, p.expand("issues?state=all&labels={label}"))
+		if err != nil {
+			return "", err
+		}
+		for _, n := range on {
+			if _, err := p.write(ctx, http.MethodPost, fmt.Sprintf("issues/%d/labels", n), map[string]any{"labels": []string{into}}); err != nil {
+				return "", err
+			}
+		}
+	}
+	_, err := p.write(ctx, http.MethodDelete, p.expand("labels/{label}"), nil)
+	return "", err
 }
 
 type thread struct {
@@ -432,16 +439,16 @@ func (c *Client) threads(ctx context.Context, owner, repo string, number int) (m
 }
 
 // read gets something as it is right now.
-func (c *Client) read(ctx context.Context, owner, repo, path string, out any) error {
-	req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/%s", owner, repo, path), nil)
+func (p *call) read(ctx context.Context, path string, out any) error {
+	req, err := p.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/%s", p.owner, p.repo, path), nil)
 	if err != nil {
 		return err
 	}
 	var raw json.RawMessage
-	if _, err := c.writeGH.Do(ctx, req, &raw); err != nil {
+	if _, err := p.writeGH.Do(ctx, req, &raw); err != nil {
 		return fmt.Errorf("get %s: %w", path, err)
 	}
-	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	return d.Decode(out)
 }
