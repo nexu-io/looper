@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // mergeServer is a GitHub with one pull request.
@@ -63,6 +64,8 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = io.WriteString(w, `{"data":{}}`)
+	case strings.HasSuffix(r.URL.Path, "/max/permission"):
+		_, _ = io.WriteString(w, `{"permission":"write"}`)
 	case r.Method == http.MethodGet && !strings.HasSuffix(r.URL.Path, "/reviews"):
 		_, _ = io.WriteString(w, `{}`)
 	case r.Method == http.MethodGet:
@@ -206,5 +209,48 @@ func TestQueuedPassesTheCheckOn(t *testing.T) {
 	}
 	if !slices.Equal(s.calls, []string{"Looper: into v2/x G success"}) {
 		t.Fatalf("%q", s.calls)
+	}
+}
+
+// When a review leaves the decision to a person, only what people who may write did on GitHub counts.
+func TestAgreed(t *testing.T) {
+	t.Parallel()
+	key := generateTestRSAKeyPEM(t)
+	since := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	review := func(who, kind, state, commit string) map[string]any {
+		return map[string]any{"state": state, "author": map[string]any{"login": who, "__typename": kind}, "commit": map[string]any{"oid": commit}}
+	}
+	comment := func(who string, after time.Duration) map[string]any {
+		return map[string]any{"author": map[string]any{"login": who}, "createdAt": since.Add(after)}
+	}
+	gone := map[string]any{"author": nil, "createdAt": since.Add(1)}
+	for name, x := range map[string]struct {
+		author            string
+		reviews, comments []map[string]any
+		want              bool
+	}{
+		"nothing":                         {"eve", nil, nil, false},
+		"approved":                        {"eve", []map[string]any{review("max", "User", "APPROVED", "H")}, nil, true},
+		"approved other code":             {"eve", []map[string]any{review("max", "User", "APPROVED", "I")}, nil, false},
+		"approval dismissed":              {"eve", []map[string]any{review("max", "User", "DISMISSED", "H")}, nil, false},
+		"asked for changes":               {"eve", []map[string]any{review("max", "User", "CHANGES_REQUESTED", "H")}, nil, false},
+		"approved by Looper":              {"eve", []map[string]any{review("bot", "Bot", "APPROVED", "H")}, nil, false},
+		"a maintainer's own":              {"max", nil, []map[string]any{comment("eve", 1), comment("max", 1)}, true},
+		"a maintainer's own, said before": {"max", nil, []map[string]any{comment("max", -1)}, false},
+		"a maintainer's own, others talk": {"max", nil, []map[string]any{comment("ann", 1), gone}, false},
+		"an outsider's own":               {"eve", nil, []map[string]any{comment("eve", 1)}, false},
+		"only words from a maintainer":    {"eve", nil, []map[string]any{comment("max", 1)}, false},
+	} {
+		srv := httptest.NewServer(&mergeServer{pr: map[string]any{
+			"author": map[string]any{"login": x.author}, "comments": map[string]any{"nodes": x.comments}, "latestOpinionatedReviews": map[string]any{"nodes": x.reviews},
+		}})
+		defer srv.Close()
+		c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := c.Agreed(t.Context(), "o", "r", 5, "H", since); ok != x.want || err != nil {
+			t.Errorf("%s: %v %v", name, ok, err)
+		}
 	}
 }

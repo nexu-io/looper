@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type fake struct {
 	base    string
 	draft   bool
 	unheard []ledger.Fact  // on GitHub, but no event has told it yet
+	agreed  string         // the commit a person approves
 	noMerge bool           // people merge into this branch
 	acted   []string       // path@commit
 	posted  map[string]int // matter and text -> how often
@@ -86,6 +88,15 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	}
 	return State{Status: ghclient.Status{Open: f.open, Pull: true, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge}, nil
 }
+func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
+	dir := f.t.TempDir()
+	return dir, func() {}, os.WriteFile(filepath.Join(dir, ghclient.DiffFile), []byte("changes of "+sha), 0o600)
+}
+func (f *fake) Agreed(_ context.Context, _ ledger.Matter, head string, since time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.agreed == head && since.Before(time.Now()), nil
+}
 func (f *fake) CanAct(string) bool { return !f.actOff }
 func (f *fake) Before(_ context.Context, _ ledger.Matter, s Step) (string, error) {
 	return "as it was before " + s.Text, f.cut()
@@ -112,24 +123,19 @@ func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (strin
 	return "done", f.cut()
 }
 func (f *fake) FetchPR(context.Context, string, string, int) (*ghclient.PR, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	state := "closed"
-	if f.open {
-		state = "open"
-	}
-	return &ghclient.PR{State: state, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
-}
-func (f *fake) FetchPRDiff(context.Context, string, string, int) (string, error) {
 	if f.during != nil {
 		f.during()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.down {
-		return "", errors.New("502")
+		return nil, errors.New("502")
 	}
-	return "diff", nil
+	state := "closed"
+	if f.open {
+		state = "open"
+	}
+	return &ghclient.PR{State: state, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
 }
 
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
@@ -150,7 +156,10 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, _ codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		Review: Reviewer{Observer: f, Checkout: f.checkout, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			if req.Diff != "changes of "+req.HeadSHA {
+				f.t.Errorf("%q for %s", req.Diff, req.HeadSHA)
+			}
 			if err := f.cut(); err != nil {
 				return nil, 0, err
 			}

@@ -4,7 +4,7 @@ You help a maintainer answer one question: **would merging this now leave the re
 
 ## Work out the answer
 
-Understand what the change is for, then read the code around it, not only the diff. You may read files with `rg`, `sed -n`, `cat` and `ls` inside the checkout, one plain command at a time. Never run the project's code, tests, or scripts.
+Understand what the change is for, then read the code around it, not only the diff. You may read files with `rg`, `sed -n`, `cat` and `ls` inside the checkout, one plain command at a time. If the diff you were given is truncated, read the rest of it in `.looper.diff` there before you approve. Never run the project's code, tests, or scripts.
 
 Follow the change to where it meets something outside this repository: a command-line tool, an API, a database. Ask whether the real thing accepts exactly what is being sent. Tests that use a fake only show that the fake accepts it.
 

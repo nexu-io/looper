@@ -66,8 +66,8 @@ func init() {
 		{on: "both", method: "DELETE", path: "issues/{n}/lock", before: anIssue},
 		{on: "both", method: "POST", path: "issues/{n}/reactions", fields: "content", before: "issues/{n}/reactions"},
 		{on: "both", method: "DELETE", path: "issues/{n}/reactions/{id}", before: "issues/{n}/reactions"},
-		{on: "both", method: "PATCH", path: aComment, fields: "body", before: aComment, check: (*call).ofThis},
-		{on: "both", method: "DELETE", path: aComment, before: aComment, check: (*call).ofThis},
+		{on: "both", method: "PATCH", path: aComment, fields: "body", before: aComment, check: (*call).own, about: "only your own"},
+		{on: "both", method: "DELETE", path: aComment, before: aComment, check: (*call).own, about: "only your own"},
 		{on: "both", method: "POST", path: aComment + "/reactions", fields: "content", before: aComment, check: (*call).ofThis},
 		{on: "both", method: "PUT", path: aComment + "/hidden", fields: "classifier", before: aComment, check: (*call).ofThis, mutation: mutHide},
 		{on: "both", method: "DELETE", path: aComment + "/hidden", before: aComment, check: (*call).ofThis, mutation: mutShow},
@@ -80,7 +80,7 @@ func init() {
 		{on: "issue", method: "DELETE", path: "issues/{n}/dependencies/blocked_by/{issue}", before: "issues/{n}/dependencies/blocked_by"},
 
 		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is APPROVE, REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).ownReview, about: "only your own"},
+		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).own, about: "only your own"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/merge", before: aPull, needs: Reviewed, instead: (*call).merge, about: "puts this commit into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/merge", before: aPull, needs: Branch, instead: (*call).cancelMerge, about: "takes that back as long as it is not merged"},
 		{on: "pull", method: "PATCH", path: "pulls/{n}", fields: "base", before: aPull, check: (*call).notPending, about: "not while a merge is pending; needs a new review afterwards"},
@@ -92,8 +92,8 @@ func init() {
 		{on: "pull", method: "POST", path: "pulls/{n}/comments/{id}/replies", fields: "body", before: aLine, check: (*call).ofThis, about: "id is the comment that starts the discussion"},
 		{on: "pull", method: "PUT", path: aLine + "/resolved", before: aLine, check: (*call).ofThis, mutation: `mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){clientMutationId}}`},
 		{on: "pull", method: "DELETE", path: aLine + "/resolved", before: aLine, check: (*call).ofThis, mutation: `mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){clientMutationId}}`},
-		{on: "pull", method: "PATCH", path: aLine, fields: "body", before: aLine, check: (*call).ofThis},
-		{on: "pull", method: "DELETE", path: aLine, before: aLine, check: (*call).ofThis},
+		{on: "pull", method: "PATCH", path: aLine, fields: "body", before: aLine, check: (*call).own, about: "only your own"},
+		{on: "pull", method: "DELETE", path: aLine, before: aLine, check: (*call).own, about: "only your own"},
 		{on: "pull", method: "POST", path: aLine + "/reactions", fields: "content", before: aLine, check: (*call).ofThis},
 		{on: "pull", method: "PUT", path: aLine + "/hidden", fields: "classifier", before: aLine, check: (*call).ofThis, mutation: mutHide},
 		{on: "pull", method: "DELETE", path: aLine + "/hidden", before: aLine, check: (*call).ofThis, mutation: mutShow},
@@ -320,7 +320,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
-		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryUses || in.Query == queryMerge ||
+		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryUses || in.Query == queryMerge || in.Query == queryAgreed ||
 			mayMerge && slices.Contains([]string{mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query) ||
 			slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == in.Query }))
 	case path == "check-runs":

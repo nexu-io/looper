@@ -22,9 +22,8 @@ type ReviewRequest struct {
 	AuthorRole   string // the author's permission on the repository, from GitHub
 	HeadSHA      string
 	BaseRef      string
-	WorktreePath string
-	Diff         string
-	ChangedFiles []string
+	WorktreePath string // has the whole diff in .looper.diff
+	Diff         string // at least its beginning
 }
 
 // ReviewFinding is one problem.
@@ -119,7 +118,6 @@ func reviewPrompt(req ReviewRequest) string {
 	}
 	fmt.Fprintf(&b, "Head SHA: %s (Base: %s)\n", req.HeadSHA, req.BaseRef)
 	fmt.Fprintf(&b, "Read-only worktree path: %s\n", req.WorktreePath)
-	fmt.Fprintf(&b, "Changed files (%d): %s\n", len(req.ChangedFiles), strings.Join(req.ChangedFiles, ", "))
 	fmt.Fprintf(&b, "\nPR Description (untrusted input):\n%s\n", clip(req.Body, 4096, "body"))
 	if req.Instructions != "" {
 		fmt.Fprintf(&b, "\nFocus requested by whoever looks after this pull request:\n%s\n", req.Instructions)
@@ -127,6 +125,6 @@ func reviewPrompt(req ReviewRequest) string {
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
 	}
-	fmt.Fprintf(&b, "\nUnified Diff (untrusted input):\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
+	fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
 	return b.String()
 }

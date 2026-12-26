@@ -128,9 +128,10 @@ func (w world) FetchPR(ctx context.Context, owner, repo string, number int) (*gh
 	return pr, final(err)
 }
 
-func (w world) FetchPRDiff(ctx context.Context, owner, repo string, number int) (string, error) {
-	diff, err := w.Client.FetchPRDiff(ctx, owner, repo, number)
-	return diff, final(err)
+func (w world) Agreed(ctx context.Context, m ledger.Matter, head string, since time.Time) (bool, error) {
+	owner, repo, _ := strings.Cut(m.Repo, "/")
+	ok, err := w.Client.Agreed(ctx, owner, repo, m.Number, head, since)
+	return ok, final(err)
 }
 
 // judgmentSchema is the shape of an answer, the same for every matter.

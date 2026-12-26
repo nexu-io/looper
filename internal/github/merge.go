@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"time"
 
 	gh "github.com/google/go-github/v68/github"
 )
@@ -16,6 +17,8 @@ import (
 const (
 	queryMerge = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 id url state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabledAt} mergeQueueEntry{id}}}}`
+	queryAgreed = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
+author{login} comments(last:100){nodes{author{login} createdAt}} latestOpinionatedReviews(first:100,writersOnly:true){nodes{state author{__typename} commit{oid}}}}}}`
 	mutEnqueue   = `mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){clientMutationId}}`
 	mutAutoMerge = `mutation($id:ID!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$head,mergeMethod:SQUASH}){clientMutationId}}`
 	mutDequeue   = `mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}`
@@ -79,6 +82,45 @@ func (p *call) pending(ctx context.Context) (*mergePR, error) {
 		return nil, fmt.Errorf("%w: no pull request #%d", ErrRefused, p.number)
 	}
 	return out.Repository.PullRequest, nil
+}
+
+// Agreed says whether a person with write access approves merging this commit. Nobody can approve
+// their own pull request, so if its author is such a person, it is enough that they wrote a comment
+// since then; what it says is for the model to judge.
+func (c *Client) Agreed(ctx context.Context, owner, repo string, number int, head string, since time.Time) (bool, error) {
+	type said struct {
+		State     string
+		CreatedAt time.Time
+		Author    struct {
+			Login string
+			Type  string `json:"__typename"`
+		}
+		Commit struct{ Oid string }
+	}
+	var out struct {
+		Repository struct {
+			PullRequest struct {
+				Author                             struct{ Login string }
+				Comments, LatestOpinionatedReviews struct{ Nodes []said }
+			}
+		}
+	}
+	if err := c.graphQL(ctx, owner+"/"+repo, queryAgreed, map[string]any{"owner": owner, "repo": repo, "number": number}, &out); err != nil {
+		return false, fmt.Errorf("find out who approves #%d: %w", number, err)
+	}
+	pr := out.Repository.PullRequest
+	for _, r := range pr.LatestOpinionatedReviews.Nodes {
+		if r.State == "APPROVED" && r.Commit.Oid == head && r.Author.Type == "User" { // not Looper itself
+			return true, nil
+		}
+	}
+	for _, x := range pr.Comments.Nodes {
+		if x.Author.Login == pr.Author.Login && x.CreatedAt.After(since) {
+			level, err := c.Permission(ctx, owner, repo, x.Author.Login)
+			return level == "admin" || level == "write", err
+		}
+	}
+	return false, nil
 }
 
 // notPending refuses to change what a pull request merges while GitHub may merge it by itself.

@@ -33,6 +33,8 @@ var settings = []string{
 	checkoutOnlyConfig, `default_permissions="` + checkoutOnly + `"`,
 	// Variables of the service, which may hold secrets, stay away from commands.
 	`shell_environment_policy.inherit="core"`,
+	// Files in a checkout, such as AGENTS.md, are never instructions.
+	"project_doc_max_bytes=0",
 	// What a session that reads files and answers has no use for. Skills matter most: the names and
 	// descriptions of the operator's own would be in every prompt.
 	"skills.include_instructions=false", "skills.bundled.enabled=false", "features.skip_host_skill_discovery=true",

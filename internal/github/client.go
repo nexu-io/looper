@@ -35,7 +35,7 @@ type ClientConfig struct {
 // Client reads GitHub, and changes it only through Request, Queued and the rules.
 type Client struct {
 	permissions    sync.Map   // owner/repo/login -> cachedPermission
-	gh, diffGH     *gh.Client // only read, with a cache
+	gh             *gh.Client // only reads, with a cache
 	writeGH        *gh.Client // no cache, and lets only what a rule allows through
 	slug           string
 	actIn          []string
@@ -102,8 +102,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		out.BaseURL = base
 		return out
 	}
-	// A diff has the same URL as its pull request, so in one cache they would push each other out.
-	c.gh, c.diffGH = client(cached(login)), client(cached(login))
+	c.gh = client(cached(login))
 	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, next: login})
 	return c, nil
 }
