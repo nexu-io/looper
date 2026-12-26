@@ -401,6 +401,46 @@ func TestOnlyWhatItWaitsForWakesIt(t *testing.T) {
 	})
 }
 
+// A matter that is over is looked at once more on the day it picked, also after a restart, and
+// then left alone. A number too large to be a time is not a reason to look all the time.
+func TestLookingBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const day = 24 * time.Hour
+		f := newFake(t)
+		f.open = false
+		quietRepo(f)
+		f.judge = func(m ledger.Matter, n int, _ string) (Judgment, error) {
+			switch {
+			case m.Number == 8:
+				return Judgment{NextCheckMinutes: 1 << 40}, nil
+			case n == 1:
+				return Judgment{Assessment: "the timeouts should stop", NextCheckMinutes: 10 * 24 * 60}, nil
+			}
+			return Judgment{}, nil
+		}
+		l, stop := f.run()
+		huge := ledger.Matter{Repo: "o/r", Number: 8}
+		f.add(l, pr, "ended", "merged", "a change")
+		f.add(l, huge, "ended", "merged", "another change")
+		pass(5 * day)
+		stop()
+		_, stop = f.run()
+		defer func() { stop() }()
+		pass(5*day - time.Hour)
+		if a, b := len(f.prompts(pr)), len(f.prompts(huge)); a != 1 || b != 1 {
+			t.Fatal("too early", a, b)
+		}
+		pass(2 * time.Hour)
+		if p := f.prompts(pr); len(p) != 2 || !strings.Contains(p[1], "the timeouts should stop") {
+			t.Fatalf("%d %v", len(p), p)
+		}
+		pass(100 * day)
+		if n := len(f.prompts(pr)); n != 2 {
+			t.Fatal("it does not stop looking back", n)
+		}
+	})
+}
+
 func TestAFailedJudgmentLosesNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
