@@ -424,7 +424,7 @@ func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull
 	return s, err
 }
 
-// Status is where an issue or pull request stands. The last three are only set for a pull request.
+// Status is where an issue or pull request stands. What follows Pull is only set for a pull request.
 type Status struct {
 	Open, Pull bool
 
@@ -432,6 +432,8 @@ type Status struct {
 	Head, Base string // the current commit and the target branch
 	Author     string
 	From       string // owner/repo:branch it comes from
+	Conflict   bool   // it does not go together with Base
+	Shared     bool   // its author lets maintainers push to it
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
@@ -449,7 +451,7 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	return Status{
 		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
 		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Author: pr.GetUser().GetLogin(),
-		From: pr.GetHead().GetRepo().GetFullName() + ":" + pr.GetHead().GetRef(),
+		From: pr.GetHead().GetRepo().GetFullName() + ":" + pr.GetHead().GetRef(), Conflict: pr.GetMergeableState() == "dirty", Shared: pr.GetMaintainerCanModify(),
 	}, nil
 }
 

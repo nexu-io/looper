@@ -8,13 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-// Checkouts puts pull requests into folders, to be read and never run or pushed.
+// Checkouts puts pull requests into folders, to be read or changed and never run.
 type Checkouts struct {
 	Dir    string // absolute; keeps a copy of each repository, and the folders
 	Remote string // instead of GitHub, for tests
@@ -77,6 +78,83 @@ func (c *Checkouts) Branch(ctx context.Context, slug, branch string) (dir, sha s
 		return "", "", nil, err
 	}
 	return dir, sha, func() { defer c.lock(slug)(); gone() }, nil
+}
+
+// Merge is a pull request put together with its target branch, for someone to settle what does not fit.
+type Merge struct {
+	Head, Target string   // the two commits
+	Conflicts    []string // files that git could not settle
+
+	unsettled    string // the commit with git's markers
+	bare, remote string
+}
+
+// Merge changes a folder made by Checkout into one, with git's markers in the files that do not fit.
+func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, head string) (*Merge, error) {
+	defer c.lock(slug)()
+	bare, err := c.bare(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	target, err := git(ctx, "--git-dir", bare, "rev-parse", "--verify", fmt.Sprintf("refs/looper/base/%d", number))
+	if err != nil {
+		return nil, err
+	}
+	m := &Merge{Head: head, Target: strings.TrimSpace(target), bare: bare, remote: c.Remote}
+	out, err := git(ctx, "--git-dir", bare, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", m.Head, m.Target)
+	list := strings.Split(strings.TrimRight(out, "\x00"), "\x00") // the tree, then the files
+	if failed(err) {
+		return nil, err
+	}
+	m.Conflicts = list[1:]
+	if i := slices.IndexFunc(m.Conflicts, underGitHub); i >= 0 {
+		return nil, fmt.Errorf("%w: the conflict in %s is for a person", ErrRefused, m.Conflicts[i])
+	}
+	if m.unsettled, err = m.commit(ctx, list[0], "looper", "Not settled"); err == nil {
+		_, err = git(ctx, "-C", dir, "checkout", "--quiet", "--force", "--detach", m.unsettled)
+	}
+	return m, err
+}
+
+// settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
+func (m *Merge) settled(ctx context.Context, tree string) error {
+	changed, err := git(ctx, "--git-dir", m.bare, "diff-tree", "-r", "--name-only", "--no-renames", "-z", m.unsettled, tree)
+	if err != nil {
+		return err
+	}
+	files := m.Conflicts // and where the writer may have moved them
+	if changed = strings.TrimRight(changed, "\x00"); changed != "" {
+		files = slices.Concat(files, strings.Split(changed, "\x00"))
+	}
+	var seen [3]map[string]int
+	for i, from := range []string{tree, m.Head, m.Target} {
+		seen[i] = map[string]int{}
+		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, files...)...)
+		if failed(err) {
+			return err
+		}
+		for _, line := range strings.Split(out, "\n") {
+			seen[i][strings.TrimSpace(line)]++
+		}
+	}
+	delete(seen[0], "")
+	for line, n := range seen[0] {
+		if n > max(seen[1][line], seen[2][line]) {
+			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, strings.Join(files, ", "), line)
+		}
+	}
+	return nil
+}
+
+// failed leaves out the 1 that git exits with to say that there are conflicts, or that it found nothing.
+func failed(err error) bool {
+	var exit *exec.ExitError
+	return err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1)
+}
+
+func (m *Merge) commit(ctx context.Context, tree, author, message string) (string, error) {
+	sha, err := git(ctx, "--git-dir", m.bare, "-c", "user.name="+author, "-c", "user.email="+author+"@users.noreply.github.com", "commit-tree", tree, "-p", m.Head, "-p", m.Target, "-m", message)
+	return strings.TrimSpace(sha), err
 }
 
 func fetch(ctx context.Context, bare string, refs ...string) (err error) {
@@ -145,7 +223,9 @@ func (c *Checkouts) bare(ctx context.Context, slug string) (string, error) {
 // git runs one command, without what a repository could use to run something or reach outside:
 // no hooks, no fsmonitor, no symlinks. It also gets nothing of the person whose machine this is: no
 // settings, and with them no saved logins.
-func git(ctx context.Context, args ...string) (string, error) {
+func git(ctx context.Context, args ...string) (string, error) { return gitWith(ctx, nil, args...) }
+
+func gitWith(ctx context.Context, env []string, args ...string) (string, error) {
 	// A dropped connection can hang git forever. Give up on a transfer that is silent for 20s.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -159,11 +239,12 @@ func git(ctx context.Context, args ...string) (string, error) {
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1",
 		"HOME="+os.DevNull, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1", "GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_CONFIG_COUNT=0", "GIT_CONFIG_PARAMETERS=")
+	cmd.Env = append(cmd.Env, env...)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return string(out), fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return string(out), nil
 }

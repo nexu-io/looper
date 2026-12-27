@@ -222,3 +222,159 @@ func TestWhatAFixWasAskedFor(t *testing.T) {
 		}
 	}
 }
+
+// Someone else's pull request that does not fit any more is settled in its own branch.
+func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
+	c, _, _ := fixFolder(t)
+	at := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", c.Remote, "-c", "user.name=T", "-c", "user.email=t@example.com"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", args, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(dir, name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at("checkout", "-qb", "feature")
+	write(c.Remote, "a.txt", "theirs\n")
+	at("commit", "-qam", "theirs")
+	head := at("rev-parse", "HEAD")
+	at("update-ref", "refs/pull/9/head", head)
+	at("checkout", "-q", "main")
+	write(c.Remote, "a.txt", "License\n=======\nours\n")
+	write(c.Remote, ".github/workflows/ci.yml", "on: pull_request\n")
+	at("commit", "-qam", "ours")
+	target := at("rev-parse", "HEAD")
+
+	dir, remove, err := c.Checkout(t.Context(), "o/r", 9, head, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remove()
+	_ = os.Remove(filepath.Join(dir, DiffFile))
+	m, err := c.Merge(t.Context(), "o/r", dir, 9, head)
+	if err != nil || m.Target != target || strings.Join(m.Conflicts, " ") != "a.txt" {
+		t.Fatalf("%+v %v", m, err)
+	}
+	if ch, err := Changed(t.Context(), dir); err != nil || ch.Diff != "" { // what main brings is not a change of the writer's
+		t.Fatal(ch.Diff, err)
+	}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
+		_, _ = io.WriteString(w, `{"id":3,"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+	}))
+	defer hub.Close()
+	f, err := NewFixer(&App{ID: 1, Slug: "fixer", PEM: generateTestRSAKeyPEM(t)}, hub.URL, map[string]string{"o/r": "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	push := func() (string, error) { return f.Push(t.Context(), "o/r", "ann/r:feature", dir, "Merge main", m) }
+	for _, left := range []string{"<<<<<<< x\nboth\n", "both\n>>>>>>> x\n", "License\n=======\none\n=======\ntwo\n", "License\n=======\none\r\n=======\r\ntwo\r\n"} {
+		write(dir, "a.txt", left)
+		if _, err := Changed(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not settled in a.txt") || at("rev-parse", "feature") != head {
+			t.Fatal(left, err)
+		}
+	}
+	write(dir, "a.txt", "both\n")
+	write(dir, "moved.txt", "<<<<<<< x\none\n=======\ntwo\n>>>>>>> x\n")
+	if _, err := Changed(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, "moved.txt"))
+	write(dir, "a.txt", "License\n=======\nboth\n")
+	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
+		t.Fatal(ch.Diff, err)
+	}
+	hook := filepath.Join(c.Remote, ".git/hooks/pre-receive")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(hook), 0o755), os.WriteFile(hook, []byte("#!/bin/sh\necho 'refusing to update workflow without `workflows` permission' >&2; exit 1\n"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "Sync fork") {
+		t.Fatal(err)
+	}
+	_ = os.Remove(hook)
+	made, err := push()
+	if err != nil || at("rev-parse", "feature") != made || at("log", "-1", "--format=%P %an", made) != head+" "+target+" fixer[bot]" {
+		t.Fatal(made, err)
+	}
+	if at("show", made+":a.txt") != "License\n=======\nboth" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
+		t.Error("the merge is not what was handed in")
+	}
+	for name, move := range map[string]func(){
+		"added to": func() {
+			at("update-ref", "refs/heads/feature", at("commit-tree", head+"^{tree}", "-p", head, "-m", "meanwhile"))
+		},
+		"taken back": func() { at("update-ref", "refs/heads/feature", head+"~1") },
+		"removed":    func() { at("update-ref", "-d", "refs/heads/feature") },
+	} {
+		move()
+		before := at("for-each-ref", "refs/heads/feature")
+		if _, err := push(); err == nil || at("for-each-ref", "refs/heads/feature") != before {
+			t.Errorf("the branch was %s meanwhile: %v", name, err)
+		}
+	}
+
+	// Two new names for one file: git's markers are longer then.
+	same := strings.Repeat("the same\n", 20)
+	write(c.Remote, "b.txt", same)
+	at("commit", "-qam", "long")
+	at("checkout", "-qb", "renamed")
+	at("mv", "b.txt", "c.txt")
+	write(c.Remote, "c.txt", same+"theirs\n")
+	at("commit", "-qam", "their name")
+	theirs := at("rev-parse", "HEAD")
+	at("update-ref", "refs/pull/11/head", theirs)
+	at("checkout", "-q", "main")
+	at("mv", "b.txt", "d.txt")
+	write(c.Remote, "d.txt", same+"ours\n")
+	at("commit", "-qam", "our name")
+	dir, third, err := c.Checkout(t.Context(), "o/r", 11, theirs, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third()
+	_ = os.Remove(filepath.Join(dir, DiffFile))
+	if m, err = c.Merge(t.Context(), "o/r", dir, 11, theirs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Push(t.Context(), "o/r", "ann/r:renamed", dir, "Merge main", m); !errors.Is(err, ErrRefused) || at("rev-parse", "renamed") != theirs {
+		t.Error(m.Conflicts, err)
+	}
+	_ = os.Remove(filepath.Join(dir, "c.txt"))
+	write(dir, "d.txt", "both\n")
+	if _, err := Changed(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Push(t.Context(), "o/r", "ann/r:renamed", dir, "Merge main", m); err != nil {
+		t.Error(err)
+	}
+
+	// What decides what CI does is not settled here, whoever changed it.
+	at("checkout", "-qb", "other", head)
+	write(c.Remote, ".github/workflows/ci.yml", "on: theirs\n")
+	at("commit", "-qam", "theirs too")
+	head = at("rev-parse", "HEAD")
+	at("update-ref", "refs/pull/10/head", head)
+	at("checkout", "-q", "main")
+	dir, again, err := c.Checkout(t.Context(), "o/r", 10, head, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again()
+	if _, err := c.Merge(t.Context(), "o/r", dir, 10, head); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), ".github/workflows/ci.yml") {
+		t.Error(err)
+	}
+}

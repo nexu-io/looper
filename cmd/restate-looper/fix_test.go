@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	ghclient "restate-looper/internal/github"
 )
 
 // The script sees the change, whatever characters it has.
@@ -35,5 +37,26 @@ func TestAScriptRunsWithTheChange(t *testing.T) {
 	}
 	if _, err := withChange(string(noise), ""); err == nil {
 		t.Error("GitHub would refuse this")
+	}
+}
+
+func TestWhoseChangeMayBeWritten(t *testing.T) {
+	w := world{fixIn: map[string]string{"o/r": "main"}}
+	theirs := ghclient.Status{Open: true, Pull: true, Base: "main", From: "ann/r:x", Conflict: true, Shared: true}
+	for name, x := range map[string]struct {
+		change func(*ghclient.Status)
+		want   bool
+	}{
+		"a conflict":        {func(*ghclient.Status) {}, true},
+		"no conflict":       {func(s *ghclient.Status) { s.Conflict = false }, false},
+		"not shared":        {func(s *ghclient.Status) { s.Shared = false }, false},
+		"closed":            {func(s *ghclient.Status) { s.Open = false }, false},
+		"into other branch": {func(s *ghclient.Status) { s.Base = "release" }, false},
+		"an issue":          {func(s *ghclient.Status) { *s = ghclient.Status{Open: true} }, true},
+	} {
+		now := theirs
+		if x.change(&now); w.mayFix("O/r", now) != x.want {
+			t.Error(name)
+		}
 	}
 }
