@@ -49,7 +49,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			}
 			req.Diff = string(diff)
 			if now.Conflict {
-				if merge, err = checkouts.Merge(ctx, m.Repo, req.Dir, m.Number, commit); err != nil {
+				if merge, err = checkouts.Merge(ctx, m.Repo, now.From, req.Dir, m.Number, commit); err != nil {
 					return refused(err)
 				}
 				if req.Conflicts = merge.Conflicts; len(req.Conflicts) == 0 {
