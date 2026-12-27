@@ -376,7 +376,16 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	return v, nil
 }
 
-// ViewIssue reads one issue.
+// Text is the title and the description of an issue or a pull request.
+func (c *Client) Text(ctx context.Context, owner, repo string, number int) (title, body string, err error) {
+	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		return "", "", fmt.Errorf("get #%d: %w", number, err)
+	}
+	return it.GetTitle(), it.GetBody(), nil
+}
+
+// ViewIssue reads one issue, which must not be a pull request.
 func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) (*IssueView, error) {
 	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
 	if err != nil {
