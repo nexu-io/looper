@@ -20,6 +20,11 @@ const (
 
 var logTime = regexp.MustCompile(`(?m)^\x{FEFF}?\d{4}-\d\d-\d\dT[\d:.]+Z `)
 
+// exitCode is how GitHub begins the error of a step whose command failed.
+const exitCode = "Process completed with exit code"
+
+var colors = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
 // RunCode runs a script against one commit on a machine of GitHub's that is thrown away afterwards,
 // and returns what it printed and how it ended.
 func (c *Client) RunCode(ctx context.Context, slug, commit, base, script string) (string, error) {
@@ -54,16 +59,22 @@ func (c *Client) RunCode(ctx context.Context, slug, commit, base, script string)
 			continue
 		}
 		job := jobs.Jobs[0]
-		at, _, err := c.writeGH.Actions.GetWorkflowJobLogs(ctx, owner, repo, job.GetID(), 1)
-		if err != nil {
-			return "", fmt.Errorf("find the output of run %d: %w", started.ID, err)
-		}
-		out, err := download(ctx, at.String())
+		out, err := c.jobLog(ctx, c.runIn, job.GetID())
 		if err != nil {
 			return "", fmt.Errorf("read the output of run %d: %w", started.ID, err)
 		}
 		return printed(out) + "\n[ended: " + job.GetConclusion() + "]", nil
 	}
+}
+
+// jobLog is what a job of a workflow printed. Its check has the same ID.
+func (c *Client) jobLog(ctx context.Context, slug string, id int64) (string, error) {
+	owner, repo, _ := strings.Cut(slug, "/")
+	at, _, err := c.writeGH.Actions.GetWorkflowJobLogs(ctx, owner, repo, id, 1)
+	if err != nil {
+		return "", err
+	}
+	return download(ctx, at.String())
 }
 
 func download(ctx context.Context, link string) (string, error) {
@@ -95,4 +106,12 @@ func printed(log string) string {
 		log = log[:start] + "\n... [middle left out] ...\n" + log[len(log)-end:]
 	}
 	return strings.ToValidUTF8(strings.TrimSpace(log), "")
+}
+
+// lastWords is what a job printed right before the step that failed ended, or "" if the log does
+// not get that far.
+func lastWords(log string) string {
+	log = colors.ReplaceAllString(logTime.ReplaceAllString(strings.ReplaceAll(log, "\r\n", "\n"), ""), "")
+	log = log[:max(0, strings.LastIndex(log, "##[error]"+exitCode))]
+	return strings.ToValidUTF8(strings.TrimSpace(log[max(0, len(log)-whyFailed):]), "")
 }
