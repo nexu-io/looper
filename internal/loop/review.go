@@ -28,6 +28,7 @@ type Reviewer struct {
 	Observer PRObserver
 	// Checkout puts one commit of a pull request into a folder.
 	Checkout   func(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error)
+	ForPeople  func(ctx context.Context, slug string, number int, sha string) (files []string, err error) // what in a checked-out commit only a person may agree to
 	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
 	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
@@ -291,6 +292,10 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 		}
 		return err
 	}
+	forPeople, err := l.Review.ForPeople(ctx, m.Repo, m.Number, head)
+	if err != nil {
+		return err
+	}
 	if l.Review.covers(head, req.BaseRef) != asked.Commit {
 		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
 	}
@@ -307,6 +312,10 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	opinion, tokens, err := l.Review.run(ctx, req)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
+	}
+	if len(forPeople) > 0 { // whatever the reviewer thinks
+		opinion.Decider = "human"
+		opinion.DeciderWhy = "The operator keeps changes to these files for a person to agree to, however good they are: " + strings.Join(forPeople, ", ")
 	}
 	raw, err := json.MarshalIndent(opinion, "", " ")
 	if err != nil {
