@@ -20,6 +20,9 @@ const (
 
 var logTime = regexp.MustCompile(`(?m)^\x{FEFF}?\d{4}-\d\d-\d\dT[\d:.]+Z `)
 
+// maxLog is how much of a log is read. A longer one goes one byte over it, and its end is not known.
+const maxLog = 20 << 20
+
 // exitCode is how GitHub begins the error of a step whose command failed.
 const exitCode = "Process completed with exit code"
 
@@ -90,7 +93,7 @@ func download(ctx context.Context, link string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", errors.New(resp.Status)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLog+1))
 	return string(raw), err
 }
 
@@ -111,6 +114,9 @@ func printed(log string) string {
 // lastWords is what a job printed right before the step that failed ended, or "" if the log does
 // not get that far.
 func lastWords(log string) string {
+	if len(log) > maxLog { // the error found could be of an earlier step
+		return ""
+	}
 	log = colors.ReplaceAllString(logTime.ReplaceAllString(strings.ReplaceAll(log, "\r\n", "\n"), ""), "")
 	log = log[:max(0, strings.LastIndex(log, "##[error]"+exitCode))]
 	return strings.ToValidUTF8(strings.TrimSpace(log[max(0, len(log)-whyFailed):]), "")

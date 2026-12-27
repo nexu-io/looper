@@ -85,7 +85,8 @@ func newRequestHub(t *testing.T) (*requestHub, *Client) {
 		"pulls/comments/20":  `{"id":20,"pull_request_url":"https://x/repos/o/r/pulls/7"}`,
 		"pulls/comments/21":  `{"id":21,"in_reply_to_id":20,"pull_request_url":"https://x/repos/o/r/pulls/7"}`,
 		"pulls/comments/22":  `{"id":22,"pull_request_url":"https://x/repos/o/r/pulls/8"}`,
-		"actions/runs/40":    `{"id":40,"head_sha":"abc","event":"pull_request","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/41": `{"id":41,"head_sha":"other","event":"pull_request","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/42": `{"id":42,"head_sha":"abc","event":"push","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/43": `{"id":43,"head_sha":"abc","event":"pull_request","head_branch":"twin","head_repository":{"full_name":"o/r"}}`,
+		"issues/7/events":    `[]`,
+		"actions/runs/40":    `{"id":40,"created_at":"2026-12-26T10:00:00Z","head_sha":"abc","event":"pull_request","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/41": `{"id":41,"head_sha":"other","event":"pull_request","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/42": `{"id":42,"head_sha":"abc","event":"push","head_branch":"feat/x y","head_repository":{"full_name":"o/r"}}`, "actions/runs/43": `{"id":43,"head_sha":"abc","event":"pull_request","head_branch":"twin","head_repository":{"full_name":"o/r"}}`,
 		"git/ref/heads/feat/x%20y": `{"object":{"sha":"abc"}}`, "git/ref/heads/main": `{"object":{"sha":"abc"}}`,
 		"branches/feat%2Fx%20y": `{"protected":false,"commit":{"sha":"abc"}}`, "pulls": `[]`, "pulls?base=feat/x y": `[]`,
 	}}
@@ -213,6 +214,19 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 		h.reads["pulls"], h.reads["pulls?page=2"] = `[{"number":7,"head":{"sha":"abc"}}]`, `[{"number":9,"state":"closed","head":{"sha":"`+sha+`"}}]`
 		if _, err := c.RequestBefore(t.Context(), "o/r", 7, &Request{Method: "POST", Path: "actions/runs/40/approve"}); !errors.Is(err, want) {
 			t.Errorf("a run when #9 has %s: %v", sha, err)
+		}
+	}
+	delete(h.reads, "pulls?page=2")
+	// A run made before the target branch changed checked the pull request against the one before.
+	for event, want := range map[string]error{
+		`"base_ref_changed","created_at":"2026-12-26T10:00:00Z"`: ErrRefused, `"base_ref_changed","created_at":"2026-12-26T09:59:59Z"`: nil,
+		`"automatic_base_change_succeeded","created_at":"2026-12-26T11:00:00Z"`: ErrRefused, `"labeled","created_at":"2026-12-26T11:00:00Z"`: nil,
+	} {
+		h.reads["issues/7/events"], h.reads["issues/7/events?page=2"] = `[]`, `[{"event":`+event+`}]`
+		for _, path := range []string{"actions/runs/40/approve", "actions/runs/40/rerun"} {
+			if _, err := c.RequestBefore(t.Context(), "o/r", 7, &Request{Method: "POST", Path: path}); !errors.Is(err, want) {
+				t.Errorf("%s after %s: %v", path, event, err)
+			}
 		}
 	}
 	for _, slug := range []string{"o/other", ""} {

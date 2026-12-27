@@ -247,7 +247,9 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	at("update-ref", "refs/pull/9/head", head)
 	at("checkout", "-q", "main")
 	write(c.Remote, "a.txt", "License\n=======\nours\n")
+	write(c.Remote, "notes.md", "Notes\n=======\n")
 	write(c.Remote, ".github/workflows/ci.yml", "on: pull_request\n")
+	at("add", "notes.md")
 	at("commit", "-qam", "ours")
 	target := at("rev-parse", "HEAD")
 
@@ -292,7 +294,9 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	push := func() (string, error) { return f.Push(t.Context(), "o/r", "ann/r:feature", dir, "Merge main", m) }
-	for _, left := range []string{"<<<<<<< x\nboth\n", "both\n>>>>>>> x\n", "License\n=======\none\n=======\ntwo\n", "License\n=======\none\r\n=======\r\ntwo\r\n"} {
+	// The heading of another file does not make up for a line that is left here.
+	_ = os.Remove(filepath.Join(dir, "notes.md"))
+	for _, left := range []string{"<<<<<<<\nboth\n", "both\n>>>>>>>\n", "<<<<<<< x\nboth\n", "both\n>>>>>>> x\n", "License\n=======\none\n=======\ntwo\n", "License\n=======\none\r\n=======\r\ntwo\r\n"} {
 		write(dir, "a.txt", left)
 		if _, err := Changed(t.Context(), dir); err != nil {
 			t.Fatal(err)
@@ -311,6 +315,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	}
 	_ = os.Remove(filepath.Join(dir, "moved.txt"))
 	write(dir, "a.txt", "License\n=======\nboth\n")
+	write(dir, "renamed.md", "Notes\n=======\n")
 	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
 		t.Fatal(ch.Diff, err)
 	}
