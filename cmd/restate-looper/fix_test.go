@@ -5,19 +5,25 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
+	"restate-looper/internal/loop"
 )
 
 // The script sees the change, whatever characters it has.
@@ -157,4 +163,76 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A cause is written down before others are looked at, compared with those of the past day only, and kept
+// even if that fails.
+func TestFixesWithTheSameCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		facts, err := ledger.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := func(n int) (out []string) {
+			m := ledger.Matter{Repo: "o/r", Number: n}
+			entries, _ := facts.Entries(m)
+			for _, e := range entries {
+				if f, err := facts.Read(m, e); err != nil || !f.Quiet {
+					t.Error(f, err)
+				} else if e.Kind == loop.KindCause {
+					out = append(out, f.Text)
+				}
+			}
+			return out
+		}
+		fix := func(n int, cause string, ask func(codexrpc.Question, any) (int64, error)) error {
+			m := ledger.Matter{Repo: "o/r", Number: n}
+			run := ledger.Fact{ID: fmt.Sprintf("%d-j-%d.0.run", n, time.Now().Unix()), Kind: "fix-run", Quiet: true}
+			if _, err := facts.Add(m, run); err != nil {
+				t.Fatal(err)
+			}
+			return sameCause(facts, codexrpc.FixRequest{Repo: m.Repo, Number: n, Title: "a title", Body: "the report", Brief: "the brief"}, func(q codexrpc.Question, out any) (int64, error) {
+				if !strings.Contains(q.Prompt, "the report") {
+					return ask(q, out)
+				}
+				if len(kept(n)) != 0 && n != 2 || !strings.Contains(q.Prompt, "the brief") {
+					t.Error(q.Prompt)
+				}
+				if cause == "" {
+					return 0, errors.New("no cause")
+				}
+				raw, _ := json.Marshal(map[string]string{"cause": cause})
+				return 5, json.Unmarshal(raw, out)
+			})
+		}
+		alone := func(codexrpc.Question, any) (int64, error) {
+			t.Error("there is nothing to compare with")
+			return 0, nil
+		}
+		if err := fix(1, "long ago", alone); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(25 * time.Hour)
+		if err := fix(2, "no check", alone); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(time.Hour)
+		if err := fix(2, "no check, again", alone); err != nil { // not with itself
+			t.Error(err)
+		}
+		if err := fix(3, "never checked", func(q codexrpc.Question, out any) (int64, error) {
+			if len(kept(3)) != 1 || !strings.Contains(q.Prompt, "#2: a title\nno check\n") || strings.Contains(q.Prompt, "long ago") {
+				t.Error(q.Prompt)
+			}
+			return 7, json.Unmarshal([]byte(`{"sameAs":2,"why":"one check"}`), out)
+		}); err != nil || !slices.Equal(kept(3), []string{"#3: a title\nnever checked", `{"why":"one check","sameAs":2,"tokens":12}`}) {
+			t.Errorf("%q %v", kept(3), err)
+		}
+		if err := fix(5, "", alone); err == nil || len(kept(5)) != 0 {
+			t.Errorf("%q %v", kept(5), err)
+		}
+		if err := fix(4, "other", func(codexrpc.Question, any) (int64, error) { return 0, errors.New("no answer") }); err == nil || len(kept(4)) != 1 {
+			t.Errorf("%q %v", kept(4), err)
+		}
+	})
 }

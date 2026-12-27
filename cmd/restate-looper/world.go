@@ -232,6 +232,16 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	}
 	if len(fixIn) > 0 {
 		l.Fix = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+			if !req.Pull && req.Diff == "" { // the first change for an issue
+				if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
+					ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+					defer cancel()
+					q.Dir, q.Model = req.Dir, model
+					return codex.Ask(ctx, q, out)
+				}); err != nil && ctx.Err() == nil {
+					l.Report(fmt.Errorf("%s#%d: its cause was not compared: %w", req.Repo, req.Number, err))
+				}
+			}
 			return codex.Fix(ctx, req, policiesDir, model)
 		})
 	}

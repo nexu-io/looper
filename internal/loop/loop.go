@@ -56,6 +56,7 @@ const (
 	kindReviewFailed = "review-failed"
 	kindFixRun       = "fix-run" // written before paying for it
 	kindActing       = "acting"  // written before a step the public can see
+	KindCause        = "cause"   // why something is broken, and which other fix has the same cause; only for people
 )
 
 // Kinds of facts from channels that say there is code to read.

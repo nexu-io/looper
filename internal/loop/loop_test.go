@@ -1104,6 +1104,9 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 			f.add(nil, pr, fmt.Sprint("ci", i), "ci-failed", strings.Repeat("x", 5000))
 			f.add(nil, pr, fmt.Sprint("c", i), "comment", fmt.Sprintf("word%d. %s", i, strings.Repeat("y", 5000)))
 		}
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0.cause", Kind: KindCause, Quiet: true, Text: "only for people"}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := f.l.Add(ledger.Matter{Repo: "o/r", Number: 3}, ledger.Fact{ID: "opened", Kind: "opened", Quiet: true, Text: "An old title\n\nbody"}); err != nil {
 			t.Fatal(err)
 		}
@@ -1115,6 +1118,9 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 			if !strings.Contains(p, fmt.Sprintf("word%d.", i)) {
 				t.Fatal("lost", i)
 			}
+		}
+		if strings.Contains(p, "only for people") {
+			t.Fatal("the cause was shown")
 		}
 		if strings.Count(p, "xxxxx") > 40*1000 && len(p) > 300_000 {
 			t.Fatal("old CI results were kept", len(p))
