@@ -87,3 +87,25 @@ func TestPatrol(t *testing.T) {
 		}
 	})
 }
+
+// The last call of the hour belongs to the look at the repository, not to a patrol, also one that fails.
+func TestAPatrolTakesNoCallFromTheLook(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		l, stop := f.run()
+		defer stop()
+		l.CallsPerHour = 3
+		l.Patrol = func(context.Context, ledger.Matter, string) ([]PatrolNote, int64, error) {
+			return nil, 0, errors.New("no policy")
+		}
+		f.add(l, pr, "c1", "comment", "hello")
+		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c2", "comment", "hello")
+		pass(time.Minute)
+		f.add(l, home, "p1", "push", "a push")
+		pass(time.Minute)
+		if n := len(f.prompts(home)); n != 1 {
+			t.Fatalf("%d looks at the repository", n)
+		}
+	})
+}

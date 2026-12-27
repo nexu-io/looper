@@ -394,11 +394,6 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if err := l.reviewNewCode(m, st); err != nil {
 		return again, err
 	}
-	if m.Number == 0 && l.Patrol != nil {
-		if err := l.patrol(m, st); err != nil && l.ctx.Err() == nil {
-			l.Report(fmt.Errorf("%s: %w", m, err)) // the look itself goes on
-		}
-	}
 	if st, err = l.load(m); err != nil {
 		return again, err
 	}
@@ -436,7 +431,13 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		return again, err
 	}
 	fmt.Printf("[loop] %s: %d new facts -> %d steps, %d tokens\n", m, len(st.news), len(j.Steps), tokens)
-	return again, l.finish(m)
+	err = l.finish(m)
+	if m.Number == 0 && l.Patrol != nil { // last, so it takes nothing from the look itself
+		if err := l.patrol(m, st); err != nil && l.ctx.Err() == nil {
+			l.Report(fmt.Errorf("%s: %w", m, err))
+		}
+	}
+	return again, err
 }
 
 // judge turns a panic into an error, so one bad answer cannot restart the process forever.

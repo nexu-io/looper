@@ -24,8 +24,8 @@ type PatrolNote struct {
 }
 
 // patrol has a model read what all matters of a repository concluded lately, side by side: whoever looks
-// after one does not see what many share. It rides on a look at the repository, at most every four hours
-// and only if there is something new. All it can do is leave notes. They wake nobody and stop no merge.
+// after one does not see what many share. It follows a look at the repository, at most every four
+// hours and only if there is something new. All it can do is leave notes. They wake nobody and stop no merge.
 func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 	now, last, saw := time.Now(), time.Time{}, time.Time{} // last ended then, and knows what came before saw
 	var said strings.Builder
