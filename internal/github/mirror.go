@@ -152,29 +152,36 @@ func (m *Merge) bringsWorkflow(ctx context.Context, tree, fork string) error {
 
 // settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
 func (m *Merge) settled(ctx context.Context, tree string) error {
-	changed, err := git(ctx, "--git-dir", m.bare, "diff-tree", "-r", "--name-only", "--no-renames", "-z", m.unsettled, tree)
+	changed, err := git(ctx, "--git-dir", m.bare, "diff-tree", "-r", "--name-status", "--no-renames", "-z", m.unsettled, tree)
 	if err != nil {
 		return err
 	}
-	files := m.Conflicts // and where the writer may have moved them
-	if changed = strings.TrimRight(changed, "\x00"); changed != "" {
-		files = slices.Concat(files, strings.Split(changed, "\x00"))
+	files, added := slices.Clone(m.Conflicts), map[string]bool{} // and where the writer may have moved them
+	for status := strings.Split(changed, "\x00"); len(status) > 1; status = status[2:] {
+		files, added[status[1]] = append(files, status[1]), status[0] == "A"
 	}
-	var seen [3]map[string]int
+	type marker struct{ file, line string }
+	var seen [3]map[marker]int // in each file, and with no file in all of them together: a line can move to a new file
 	for i, from := range []string{tree, m.Head, m.Target} {
-		seen[i] = map[string]int{}
-		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, files...)...)
+		seen[i] = map[marker]int{}
+		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "--null", "-E", "-e", "^(<{7,}|={7,}|>{7,})", from, "--"}, files...)...)
 		if failed(err) {
 			return err
 		}
 		for _, line := range strings.Split(out, "\n") {
-			seen[i][strings.TrimSpace(line)]++
+			file, line, found := strings.Cut(strings.TrimPrefix(line, from+":"), "\x00")
+			if line = strings.TrimSpace(line); !found {
+				continue
+			}
+			seen[i][marker{"", line}]++
+			if !added[file] {
+				seen[i][marker{file, line}]++
+			}
 		}
 	}
-	delete(seen[0], "")
-	for line, n := range seen[0] {
-		if n > max(seen[1][line], seen[2][line]) {
-			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, strings.Join(files, ", "), line)
+	for at, n := range seen[0] {
+		if n > max(seen[1][at], seen[2][at]) {
+			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, cmp.Or(at.file, strings.Join(files, ", ")), at.line)
 		}
 	}
 	return nil

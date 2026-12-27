@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	gh "github.com/google/go-github/v68/github"
 )
@@ -181,6 +182,18 @@ func (p *call) ownRun(ctx context.Context) error {
 	for _, other := range same {
 		if other.GetNumber() != p.number && other.GetHead().GetSHA() == pr.GetHead().GetSHA() {
 			return fmt.Errorf("%w: #%d has the same branch and commit, so the run may belong to that one; a person has to decide", ErrRefused, other.GetNumber())
+		}
+	}
+	events, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.IssueEvent, *gh.Response, error) {
+		return p.writeGH.Issues.ListIssueEvents(ctx, p.owner, p.repo, p.number, &at)
+	})
+	if err != nil {
+		return fmt.Errorf("find out whether #%d changed its target: %w", p.number, err)
+	}
+	made, _ := run["created_at"].(string)
+	for _, e := range events {
+		if at := e.GetCreatedAt().Format(time.RFC3339); (e.GetEvent() == "base_ref_changed" || e.GetEvent() == "automatic_base_change_succeeded") && made <= at {
+			return fmt.Errorf("%w: #%d changed its target branch at %s, after this run was made for the one before; a person has to decide", ErrRefused, p.number, at)
 		}
 	}
 	return nil

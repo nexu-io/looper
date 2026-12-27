@@ -116,16 +116,18 @@ func TestWhyFailed(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/o/r/check-runs/5/annotations":
 			_, _ = io.WriteString(w, `[{"path":".github","start_line":1,"annotation_level":"warning","message":"near its budget"},{"path":".github","start_line":15,"annotation_level":"failure","message":"timed out"}]`)
-		case "/repos/o/r/check-runs/7/annotations", "/repos/o/r/check-runs/8/annotations", "/repos/o/r/check-runs/9/annotations", "/repos/o/r/check-runs/10/annotations":
+		case "/repos/o/r/check-runs/7/annotations", "/repos/o/r/check-runs/8/annotations", "/repos/o/r/check-runs/9/annotations", "/repos/o/r/check-runs/10/annotations", "/repos/o/r/check-runs/11/annotations":
 			_, _ = io.WriteString(w, `[{"path":".github","start_line":9,"annotation_level":"failure","message":"Process completed with exit code 1."}]`)
 		case "/repos/o/r/actions/jobs/7/logs":
 			http.Redirect(w, r, srv.URL+"/log", http.StatusFound)
-		case "/repos/o/r/actions/jobs/9/logs", "/repos/o/r/actions/jobs/10/logs":
+		case "/repos/o/r/actions/jobs/9/logs", "/repos/o/r/actions/jobs/10/logs", "/repos/o/r/actions/jobs/11/logs":
 			http.Redirect(w, r, srv.URL+"/log/"+strings.Split(r.URL.Path, "/")[6], http.StatusFound)
 		case "/log/9": // begins, then sends nothing more
 			_, _ = io.WriteString(w, "noise\n")
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
+		case "/log/11": // too long to read to its end
+			_, _ = io.WriteString(w, "optional task failed\n##[error]Process completed with exit code 2.\n"+strings.Repeat("x", maxLog)+"\n##[error]Process completed with exit code 1.\n")
 		case "/log/10": // ends before the error
 			_, _ = io.WriteString(w, "noise\n")
 		case "/log":
@@ -147,7 +149,7 @@ func TestWhyFailed(t *testing.T) {
 	}
 	// Without a log that says more, what there is, and without waiting for long.
 	c.logWait = 100 * time.Millisecond
-	for _, check := range []int64{8, 9, 10} {
+	for _, check := range []int64{8, 9, 10, 11} {
 		if got, err := c.WhyFailed(context.Background(), "o/r", check); err != nil || got != ".github:9 Process completed with exit code 1." {
 			t.Fatal(check, got, err)
 		}
