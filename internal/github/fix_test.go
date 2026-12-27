@@ -246,7 +246,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	head := at("rev-parse", "HEAD")
 	at("update-ref", "refs/pull/9/head", head)
 	at("checkout", "-q", "main")
-	write(c.Remote, "a.txt", "ours\n")
+	write(c.Remote, "a.txt", "License\n=======\nours\n")
 	write(c.Remote, ".github/workflows/ci.yml", "on: pull_request\n")
 	at("commit", "-qam", "ours")
 	target := at("rev-parse", "HEAD")
@@ -276,7 +276,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	push := func() (string, error) { return f.Push(t.Context(), "o/r", "ann/r:feature", dir, "Merge main", m) }
-	for _, left := range []string{"<<<<<<< x\nboth\n", "one\n=======\ntwo\n", "both\n>>>>>>> x\n"} {
+	for _, left := range []string{"<<<<<<< x\nboth\n", "both\n>>>>>>> x\n", "License\n=======\none\n=======\ntwo\n", "License\n=======\none\r\n=======\r\ntwo\r\n"} {
 		write(dir, "a.txt", left)
 		if _, err := Changed(t.Context(), dir); err != nil {
 			t.Fatal(err)
@@ -285,7 +285,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 			t.Fatal(left, err)
 		}
 	}
-	write(dir, "a.txt", "both\n")
+	write(dir, "a.txt", "License\n=======\nboth\n")
 	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
 		t.Fatal(ch.Diff, err)
 	}
@@ -301,7 +301,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	if err != nil || at("rev-parse", "feature") != made || at("log", "-1", "--format=%P %an", made) != head+" "+target+" fixer[bot]" {
 		t.Fatal(made, err)
 	}
-	if at("show", made+":a.txt") != "both" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
+	if at("show", made+":a.txt") != "License\n=======\nboth" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
 		t.Error("the merge is not what was handed in")
 	}
 	for name, move := range map[string]func(){
@@ -316,6 +316,41 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 		if _, err := push(); err == nil || at("for-each-ref", "refs/heads/feature") != before {
 			t.Errorf("the branch was %s meanwhile: %v", name, err)
 		}
+	}
+
+	// Two new names for one file: git's markers are longer then.
+	same := strings.Repeat("the same\n", 20)
+	write(c.Remote, "b.txt", same)
+	at("commit", "-qam", "long")
+	at("checkout", "-qb", "renamed")
+	at("mv", "b.txt", "c.txt")
+	write(c.Remote, "c.txt", same+"theirs\n")
+	at("commit", "-qam", "their name")
+	theirs := at("rev-parse", "HEAD")
+	at("update-ref", "refs/pull/11/head", theirs)
+	at("checkout", "-q", "main")
+	at("mv", "b.txt", "d.txt")
+	write(c.Remote, "d.txt", same+"ours\n")
+	at("commit", "-qam", "our name")
+	dir, third, err := c.Checkout(t.Context(), "o/r", 11, theirs, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer third()
+	_ = os.Remove(filepath.Join(dir, DiffFile))
+	if m, err = c.Merge(t.Context(), "o/r", dir, 11, theirs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Push(t.Context(), "o/r", "ann/r:renamed", dir, "Merge main", m); !errors.Is(err, ErrRefused) || at("rev-parse", "renamed") != theirs {
+		t.Error(m.Conflicts, err)
+	}
+	_ = os.Remove(filepath.Join(dir, "c.txt"))
+	write(dir, "d.txt", "both\n")
+	if _, err := Changed(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Push(t.Context(), "o/r", "ann/r:renamed", dir, "Merge main", m); err != nil {
+		t.Error(err)
 	}
 
 	// What decides what CI does is not settled here, whoever changed it.

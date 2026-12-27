@@ -116,6 +116,28 @@ func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, hea
 	return m, err
 }
 
+// settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
+func (m *Merge) settled(ctx context.Context, tree string) error {
+	var seen [3]map[string]int
+	for i, from := range []string{tree, m.Head, m.Target} {
+		seen[i] = map[string]int{}
+		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, m.Conflicts...)...)
+		if err != nil && exitCode(err) != 1 { // 1 says that there are none
+			return err
+		}
+		for _, line := range strings.Split(out, "\n") {
+			seen[i][strings.TrimSpace(line)]++
+		}
+	}
+	delete(seen[0], "")
+	for line, n := range seen[0] {
+		if n > max(seen[1][line], seen[2][line]) {
+			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, strings.Join(m.Conflicts, ", "), line)
+		}
+	}
+	return nil
+}
+
 func exitCode(err error) int {
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {

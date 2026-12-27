@@ -238,12 +238,8 @@ func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Me
 		return "", err
 	}
 	tree = strings.TrimSpace(tree)
-	left, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-lE", "-e", "^(<<<<<<< |=======$|>>>>>>> )", tree, "--"}, m.Conflicts...)...)
-	if err != nil && exitCode(err) != 1 { // 1 says that there are none
+	if err := m.settled(ctx, tree); err != nil {
 		return "", err
-	}
-	if left != "" {
-		return "", fmt.Errorf("%w: not settled in %s", ErrRefused, strings.ReplaceAll(strings.TrimSpace(left), tree+":", ""))
 	}
 	made, err := m.commit(ctx, tree, f.login, message)
 	if err != nil {
