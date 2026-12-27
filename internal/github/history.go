@@ -58,8 +58,10 @@ func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (strin
 	}
 	why := clip(strings.Join(out, "\n"), whyFailed)
 	if onlyCode {
-		// Logs can be gone for good, so events must not wait for them.
-		if log, err := c.jobLog(ctx, slug, check); err == nil {
+		// Logs can be gone for good or never arrive, and other events wait meanwhile.
+		ctx, cancel := context.WithTimeout(ctx, c.logWait)
+		defer cancel()
+		if log, err := c.jobLog(ctx, slug, check); err == nil && lastWords(log) != "" {
 			why += "\nThe end of its log, printed by the code it ran:\n" + lastWords(log)
 		}
 	}

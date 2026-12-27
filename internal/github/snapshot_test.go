@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
@@ -74,10 +75,18 @@ func TestWhyFailed(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/o/r/check-runs/5/annotations":
 			_, _ = io.WriteString(w, `[{"path":".github","start_line":1,"annotation_level":"warning","message":"near its budget"},{"path":".github","start_line":15,"annotation_level":"failure","message":"timed out"}]`)
-		case "/repos/o/r/check-runs/7/annotations", "/repos/o/r/check-runs/8/annotations":
+		case "/repos/o/r/check-runs/7/annotations", "/repos/o/r/check-runs/8/annotations", "/repos/o/r/check-runs/9/annotations", "/repos/o/r/check-runs/10/annotations":
 			_, _ = io.WriteString(w, `[{"path":".github","start_line":9,"annotation_level":"failure","message":"Process completed with exit code 1."}]`)
 		case "/repos/o/r/actions/jobs/7/logs":
 			http.Redirect(w, r, srv.URL+"/log", http.StatusFound)
+		case "/repos/o/r/actions/jobs/9/logs", "/repos/o/r/actions/jobs/10/logs":
+			http.Redirect(w, r, srv.URL+"/log/"+strings.Split(r.URL.Path, "/")[6], http.StatusFound)
+		case "/log/9": // begins, then sends nothing more
+			_, _ = io.WriteString(w, "noise\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case "/log/10": // ends before the error
+			_, _ = io.WriteString(w, "noise\n")
 		case "/log":
 			_, _ = io.WriteString(w, strings.Repeat("2026-01-01T00:00:00.1Z noise\r\n", 1000)+"2026-01-01T00:00:01.1Z \x1b[31mError: too big\x1b[0m\r\n2026-01-01T00:00:01.2Z ##[error]Process completed with exit code 1.\r\n2026-01-01T00:00:02.1Z Cleaning up")
 		default:
@@ -95,9 +104,12 @@ func TestWhyFailed(t *testing.T) {
 	if got, err := c.WhyFailed(context.Background(), "o/r", 7); err != nil || !strings.HasPrefix(got, ".github:9 Process completed") || !strings.HasSuffix(got, "noise\nError: too big") || len(got) > whyFailed+200 {
 		t.Fatal(got, err)
 	}
-	// Without a log, what there is.
-	if got, err := c.WhyFailed(context.Background(), "o/r", 8); err != nil || got != ".github:9 Process completed with exit code 1." {
-		t.Fatal(got, err)
+	// Without a log that says more, what there is, and without waiting for long.
+	c.logWait = 100 * time.Millisecond
+	for _, check := range []int64{8, 9, 10} {
+		if got, err := c.WhyFailed(context.Background(), "o/r", check); err != nil || got != ".github:9 Process completed with exit code 1." {
+			t.Fatal(check, got, err)
+		}
 	}
 	if _, err := c.WhyFailed(context.Background(), "o/r", 6); !Final(err) {
 		t.Fatal(err)

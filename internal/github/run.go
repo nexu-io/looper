@@ -108,11 +108,10 @@ func printed(log string) string {
 	return strings.ToValidUTF8(strings.TrimSpace(log), "")
 }
 
-// lastWords is what a job printed right before the step that failed ended.
+// lastWords is what a job printed right before the step that failed ended, or "" if the log does
+// not get that far.
 func lastWords(log string) string {
 	log = colors.ReplaceAllString(logTime.ReplaceAllString(strings.ReplaceAll(log, "\r\n", "\n"), ""), "")
-	if i := strings.LastIndex(log, "##[error]"+exitCode); i >= 0 {
-		log = log[:i]
-	}
+	log = log[:max(0, strings.LastIndex(log, "##[error]"+exitCode))]
 	return strings.ToValidUTF8(strings.TrimSpace(log[max(0, len(log)-whyFailed):]), "")
 }

@@ -43,6 +43,7 @@ type Client struct {
 	reservedLabels []string
 	runIn          string
 	runPoll        time.Duration
+	logWait        time.Duration // for the log of a failed check
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -74,7 +75,7 @@ func given(in []string) (out []string) {
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	c := &Client{reservedLabels: given(cfg.ReservedLabels), runIn: strings.ToLower(cfg.RunIn), runPoll: 5 * time.Second}
+	c := &Client{reservedLabels: given(cfg.ReservedLabels), runIn: strings.ToLower(cfg.RunIn), runPoll: 5 * time.Second, logWait: 10 * time.Second}
 	for _, slug := range given(cfg.ActIn) {
 		c.actIn = append(c.actIn, strings.ToLower(slug))
 	}
