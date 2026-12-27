@@ -27,6 +27,8 @@ type Present struct {
 const (
 	promptFacts = 60_000 // bytes of facts put in front of the model; it can look up the rest
 	promptFact  = 6_000  // bytes of one fact
+
+	looksInVain = 2 // looks in a row that found nothing new, from which on the model is told
 )
 
 // prompt shows the matter's facts, oldest first so that most of it stays the same from one look
@@ -83,16 +85,51 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	if err != nil {
 		return "", present, err
 	}
+	looks, since := l.inVain(m, st)
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
 	if left > 0 {
 		fmt.Fprintf(&b, "(%d facts, older ones, CI progress or bookkeeping, are only in the folder.)\n\n", left)
 	}
 	fmt.Fprintf(&b, "%s\n# Now\n\nIt is %s. Facts marked NEW arrived since your last judgment.\n\n%s\n", strings.Join(shown, "\n"), time.Now().UTC().Format(time.RFC3339), now)
+	if looks >= looksInVain {
+		fmt.Fprintf(&b, "\nThis is look number %d in a row with nothing new: since %s no fact arrived here that needs attention, and you did nothing.\n", looks, since.UTC().Format("2006-01-02 15:04"))
+	}
 	if len(present.Requests) > 0 {
 		fmt.Fprintf(&b, "\n# Requests you can make\n\n%s\n", strings.Join(present.Requests, "\n"))
 	}
 	return b.String(), present, nil
+}
+
+// inVain counts the looks in a row, with the one that starts now, that found nothing new after a
+// judgment without steps, and says when that judgment was. An old fact that cannot be read ends the count.
+func (l *Loop) inVain(m ledger.Matter, st *state) (looks int, since time.Time) {
+	if len(st.news) > 0 {
+		return 0, since
+	}
+	var through string // what the oldest counted judgment could know of
+	var next time.Time // the judgment after that one
+	for _, e := range slices.Backward(st.entries) {
+		f, err := l.Ledger.Read(m, e)
+		if err != nil {
+			break
+		}
+		if !f.Quiet {
+			if looks > 0 && e.Name > through { // it came while that judgment was thinking, so the next one saw it first
+				looks, since = looks-1, next
+			}
+			break
+		}
+		if e.Kind != kindJudgment {
+			continue
+		}
+		j, err := l.readJudgment(m, e)
+		if err != nil || len(j.Steps) > 0 {
+			break
+		}
+		looks, next, since, through = looks+1, since, e.Seen, j.Through
+	}
+	return looks, since
 }
 
 func render(f ledger.Fact, isNew bool) string {
