@@ -211,7 +211,9 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 		},
 	}
 	if len(fixIn) > 0 {
-		l.Fix = w.fix(checkouts, codex, policiesDir, model)
+		l.Fix = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+			return codex.Fix(ctx, req, policiesDir, model)
+		})
 	}
 	return l
 }

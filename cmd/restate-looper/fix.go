@@ -27,7 +27,7 @@ func (w world) mayFix(slug string, now ghclient.Status) bool {
 // fix has a change written where nothing can be taken, tried on a machine of GitHub's, and opened
 // as a pull request like anybody else's, or added to the one it is about, which can be somebody else's.
 // Without a fixer it only says what it would have done. A conflict gets settled, and nothing else.
-func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, policiesDir, model string) func(context.Context, ledger.Matter, loop.State, string, string) (bool, string, error) {
+func (w world) fix(checkouts *ghclient.Checkouts, write func(context.Context, codexrpc.FixRequest) (*codexrpc.Fix, int64, error)) func(context.Context, ledger.Matter, loop.State, string, string) (bool, string, error) {
 	return func(ctx context.Context, m ledger.Matter, now loop.State, brief, review string) (bool, string, error) {
 		req := codexrpc.FixRequest{Repo: m.Repo, Number: m.Number, Brief: brief, Review: review}
 		commit, base := now.Head, now.Base
@@ -80,11 +80,9 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			defer remove()
 		}
 		owner, repo, _ := strings.Cut(m.Repo, "/")
-		issue, err := w.ViewIssue(ctx, owner, repo, req.Number)
-		if err != nil {
+		if req.Title, req.Body, err = w.Text(ctx, owner, repo, req.Number); err != nil {
 			return false, "", err
 		}
-		req.Title, req.Body = issue.Title, issue.Body
 		req.Run = func(ctx context.Context, script string) (string, error) {
 			ch, err := ghclient.Changed(ctx, req.Dir)
 			if err != nil {
@@ -98,7 +96,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			}
 			return w.RunCode(ctx, m.Repo, commit, base, script)
 		}
-		fix, tokens, err := codex.Fix(ctx, req, policiesDir, model)
+		fix, tokens, err := write(ctx, req)
 		if err != nil {
 			return false, "", err
 		}
