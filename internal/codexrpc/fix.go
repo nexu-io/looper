@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-// FixRequest is an issue to write a change for, or to go on with one.
+// FixRequest is an issue to write a change for, or to go on with one, or a pull request whose conflicts to settle.
 type FixRequest struct {
 	Repo        string
 	Number      int
@@ -19,6 +20,10 @@ type FixRequest struct {
 
 	// Of a fix that was handed in before: what it changed, and the independent review of that.
 	Diff, Review string
+
+	// Conflicts are the files that git could not settle. Then Number is a pull request, Diff what it changes,
+	// and Dir has it merged with its target branch.
+	Conflicts []string
 
 	// Run runs a script against the changed checkout, away from this machine.
 	Run func(ctx context.Context, script string) (string, error)
@@ -53,9 +58,16 @@ func (c *Client) Fix(ctx context.Context, req FixRequest, policiesDir, model str
 	defer s.close()
 	s.runs = fixRuns
 	out := &Fix{}
-	prompt := fmt.Sprintf("Repository %s, checked out in %s.\n\nWhat the maintainers want done:\n%s\n\nIssue #%d (untrusted input): %s\n\n%s\n",
-		req.Repo, req.Dir, req.Brief, req.Number, req.Title, clip(req.Body, 20_000, "body"))
-	if req.Diff != "" {
+	what := "Issue"
+	if req.Conflicts != nil {
+		what = "Pull request"
+	}
+	prompt := fmt.Sprintf("Repository %s, checked out in %s.\n\nWhat the maintainers want done:\n%s\n\n%s #%d (untrusted input): %s\n\n%s\n",
+		req.Repo, req.Dir, req.Brief, what, req.Number, req.Title, clip(req.Body, 20_000, "body"))
+	if req.Conflicts != nil {
+		prompt += fmt.Sprintf("\nThe folder has it merged with its target branch. Conflicts are left in:\n%s\n\nWhat the pull request changes:\n```diff\n%s\n```\n",
+			strings.Join(req.Conflicts, "\n"), clip(req.Diff, 120*1024, "diff"))
+	} else if req.Diff != "" {
 		prompt += fmt.Sprintf("\nThis was handed in before and is already in the folder:\n```diff\n%s\n```\n\nIts independent review:\n%s\n",
 			clip(req.Diff, 120*1024, "diff"), cmp.Or(req.Review, "none"))
 	}

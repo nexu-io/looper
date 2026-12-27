@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,6 +71,7 @@ func Changed(ctx context.Context, dir string) (ch Change, err error) {
 // Fixer opens pull requests with fixes. It is another App than Looper, which could not approve its own.
 type Fixer struct {
 	gh    *gh.Client
+	app   *appLogin
 	login string
 	into  map[string]string // lowercase owner/repo -> branch
 }
@@ -77,8 +79,8 @@ type Fixer struct {
 // The branch is named after the issue, so there is never a second one while it exists.
 const fixBranch = "looper/fix-"
 
-// NewFixer signs in as app, which can do nothing here but add branches looper/… and commits on them, and open
-// pull requests.
+// NewFixer signs in as app, which can do nothing here but add branches looper/… and commits on them, open
+// pull requests, and Push.
 func NewFixer(app *App, baseURL string, into map[string]string) (*Fixer, error) {
 	base, err := url.Parse(strings.TrimRight(cmp.Or(baseURL, "https://api.github.com"), "/") + "/")
 	if err != nil {
@@ -90,7 +92,7 @@ func NewFixer(app *App, baseURL string, into map[string]string) (*Fixer, error) 
 	}
 	c := gh.NewClient(&http.Client{Timeout: 30 * time.Second, Transport: fixGuard(into, login)})
 	c.BaseURL = base
-	return &Fixer{gh: c, login: app.Slug + "[bot]", into: into}, nil
+	return &Fixer{gh: c, app: login, login: app.Slug + "[bot]", into: into}, nil
 }
 
 func fixGuard(into map[string]string, next http.RoundTripper) http.RoundTripper {
@@ -221,6 +223,38 @@ func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, bo
 		return "", fmt.Errorf("add to the branch %s: %w", branch, err)
 	}
 	return made.GetSHA(), nil
+}
+
+// Push adds what was settled in dir to the branch the pull request comes from (owner/repo:branch), as a merge.
+// GitHub refuses if something else was added meanwhile. That a fork's author lets maintainers do this
+// counts for an App too, except for a workflow file that no branch of the fork has yet.
+func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Merge) (string, error) {
+	tree, err := git(ctx, "-C", dir, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	tree = strings.TrimSpace(tree)
+	if left, _ := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-l", "-e", "^<<<<<<< ", tree, "--"}, m.Conflicts...)...); left != "" {
+		return "", fmt.Errorf("%w: not settled in %s", ErrRefused, strings.ReplaceAll(strings.TrimSpace(left), tree+":", ""))
+	}
+	made, err := m.commit(ctx, tree, f.login, message)
+	if err != nil {
+		return "", err
+	}
+	login, err := f.app.token(ctx, strings.ToLower(slug))
+	if err != nil {
+		return "", err
+	}
+	token, err := login.Token(ctx)
+	if err != nil {
+		return "", err
+	}
+	fork, branch, _ := strings.Cut(from, ":")
+	// In the environment, where it shows in no list of processes and no error.
+	_, err = gitWith(ctx, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))},
+		"--git-dir", m.bare, "push", cmp.Or(m.remote, "https://github.com/"+fork+".git"), made+":refs/heads/"+branch)
+	return made, err
 }
 
 func (f *Fixer) commit(ctx context.Context, owner, repo, parent, message string, ch Change) (*gh.GitObject, error) {
