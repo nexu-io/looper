@@ -62,7 +62,7 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
 		default:
-			if path == "pulls" && sent[path] == "" { // the branch is there already, so this must not be the end
+			if path == "pulls" && sent[path] == "" { // the branch is there already
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
 			sent[path] = string(raw)
@@ -74,7 +74,10 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link, err := f.Open(t.Context(), "O/r", 7, sha, "Fix it", "Because.", ch)
+	if link, err := f.Open(t.Context(), "O/r", 7, sha, "Fix it", "Because.", ch); err == nil {
+		t.Fatal("GitHub failed, but not this: ", link)
+	}
+	link, err := f.Offer(t.Context(), "O/r", 7, "Fix it\n\nFixes #7\n\nBecause.")
 	if err != nil || link != "https://github.com/O/r/pull/9" {
 		t.Fatal(link, err)
 	}
@@ -145,7 +148,8 @@ func TestWhatAFixMayNotContain(t *testing.T) {
 			return errors.Join(os.Mkdir(filepath.Join(d, ".github/x"), 0o755), os.WriteFile(filepath.Join(d, ".github/x/y"), nil, 0o644))
 		},
 		"a link":   func(d string) error { return os.Symlink("/etc/hosts", filepath.Join(d, "link")) },
-		"not text": func(d string) error { return os.WriteFile(filepath.Join(d, "x"), []byte{0xff, 0}, 0o644) },
+		"not text": func(d string) error { return os.WriteFile(filepath.Join(d, "x"), []byte{0xff}, 0o644) },
+		"binary":   func(d string) error { return os.WriteFile(filepath.Join(d, "x"), []byte("BM\x00"), 0o644) },
 	} {
 		_, dir, _ := fixFolder(t)
 		if err := make(dir); err != nil {
@@ -154,5 +158,36 @@ func TestWhatAFixMayNotContain(t *testing.T) {
 		if ch, err := Changed(t.Context(), dir); !errors.Is(err, ErrRefused) || strings.Contains(ch.Diff, "localhost") {
 			t.Errorf("%s: %v\n%s", name, err, ch.Diff)
 		}
+	}
+}
+
+// A fix is never written twice, and one that waits for its pull request is not lost.
+func TestWhatBecameOfAnEarlierFix(t *testing.T) {
+	f := &Fixer{login: "fixer[bot]"}
+	for name, x := range map[string]struct{ pulls, commit, link, message string }{
+		"nothing yet":     {pulls: `[]`},
+		"a pull request":  {pulls: `[{"html_url":"https://github.com/o/r/pull/9"}]`, link: "https://github.com/o/r/pull/9"},
+		"only a branch":   {pulls: `[]`, commit: `{"author":{"login":"fixer[bot]"},"commit":{"message":"Fix it\n\nBecause."}}`, message: "Fix it\n\nBecause."},
+		"somebody else's": {pulls: `[]`, commit: `{"author":{"login":"somebody"},"commit":{"message":"x"}}`},
+	} {
+		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("head") == "o:looper/fix-7" && r.URL.Query().Get("state") == "all":
+				_, _ = io.WriteString(w, x.pulls)
+			case r.URL.Path == "/repos/o/r/commits/heads/looper/fix-7" && x.commit != "":
+				_, _ = io.WriteString(w, x.commit)
+			default:
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			}
+		}))
+		c, err := NewClient(ClientConfig{BaseURL: hub.URL + "/"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, message, err := c.Earlier(t.Context(), f, "o/r", 7)
+		if link != x.link || message != x.message || errors.Is(err, ErrRefused) != (name == "somebody else's") {
+			t.Errorf("%s: %q %q %v", name, link, message, err)
+		}
+		hub.Close()
 	}
 }

@@ -55,7 +55,7 @@ func Changed(ctx context.Context, dir string) (ch Change, err error) {
 			if err != nil {
 				return ch, err
 			}
-			if !utf8.ValidString(text) {
+			if !utf8.ValidString(text) || strings.Contains(text, "\x00") {
 				return ch, fmt.Errorf("%w: %s is not text", ErrRefused, path)
 			}
 			f.Content = &text
@@ -123,10 +123,11 @@ func fixGuard(into map[string]string, next http.RoundTripper) http.RoundTripper 
 }
 
 // Open offers a change of commit as a pull request that closes the issue, and returns its address.
+// The branch keeps the title and body too, so that Offer can go on from there.
 func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title, body string, ch Change) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
-	base := f.into[strings.ToLower(slug)]
-	made, err := f.commit(ctx, owner, repo, commit, title, ch)
+	message := fmt.Sprintf("%s\n\nFixes #%d\n\n%s", title, issue, body)
+	made, err := f.commit(ctx, owner, repo, commit, message, ch)
 	if err != nil {
 		return "", err
 	}
@@ -134,21 +135,44 @@ func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title,
 	if _, _, err = f.gh.Git.CreateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: made}); err != nil {
 		return "", fmt.Errorf("make the branch %s: %w", branch, err)
 	}
-	body = fmt.Sprintf("Fixes #%d\n\n%s", issue, body)
-	for wait := time.Second; ; wait *= 4 { // or the branch would be left without one
-		pr, resp, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
-		if err == nil {
-			return pr.GetHTMLURL(), nil
-		}
-		if wait > 16*time.Second || resp != nil && resp.StatusCode < 500 {
-			return "", fmt.Errorf("the branch %s is there, but not its pull request: %w", branch, err)
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(wait):
-		}
+	return f.Offer(ctx, slug, issue, message)
+}
+
+// Offer opens the pull request for the branch of an issue, given the message of its commit.
+func (f *Fixer) Offer(ctx context.Context, slug string, issue int, message string) (string, error) {
+	owner, repo, _ := strings.Cut(slug, "/")
+	branch, base := fixBranch+strconv.Itoa(issue), f.into[strings.ToLower(slug)]
+	title, body, _ := strings.Cut(message, "\n\n")
+	pr, _, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
+	if err != nil {
+		return "", fmt.Errorf("the branch %s is there, but not its pull request; asking for the fix again only opens it: %w", branch, err)
 	}
+	return pr.GetHTMLURL(), nil
+}
+
+// Earlier finds what became of an earlier fix of the issue: the address of its pull request, also a
+// closed one, or the message of the commit that still waits for one. Both are empty if there was none.
+func (c *Client) Earlier(ctx context.Context, f *Fixer, slug string, issue int) (link, message string, err error) {
+	owner, repo, _ := strings.Cut(slug, "/")
+	branch := fixBranch + strconv.Itoa(issue)
+	prs, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "all", Head: owner + ":" + branch})
+	if err != nil {
+		return "", "", fmt.Errorf("look for the pull request of %s: %w", branch, err)
+	}
+	if len(prs) > 0 {
+		return prs[0].GetHTMLURL(), "", nil
+	}
+	commit, resp, err := c.gh.Repositories.GetCommit(ctx, owner, repo, "heads/"+branch, nil)
+	if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity) {
+		return "", "", nil // no such branch
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("look for the branch %s: %w", branch, err)
+	}
+	if commit.GetAuthor().GetLogin() != f.login {
+		return "", "", fmt.Errorf("%w: somebody else made the branch %s", ErrRefused, branch)
+	}
+	return "", commit.GetCommit().GetMessage(), nil
 }
 
 // Issue is the issue that a pull request of this Fixer's fixes, or 0 if the pull request is not its own.

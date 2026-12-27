@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,7 +38,7 @@ func runSetupApp(args []string) error {
 	s := setup{api: gh.NewClient(&http.Client{Timeout: 20 * time.Second}), say: os.Stdout}
 	fs := flag.NewFlagSet("setup-app", flag.ContinueOnError)
 	fs.StringVar(&s.org, "org", "nexu-io", "GitHub organization (empty = your own account)")
-	fs.StringVar(&s.name, "name", "looper-rsi", "Name of the GitHub App")
+	fs.StringVar(&s.name, "name", "", "Name of the GitHub App (default looper-rsi, or looper-rsi-dev with --fixer)")
 	fs.StringVar(&s.webhookURL, "webhook-url", "", "Public address for webhooks, e.g. https://looper.example.com")
 	fs.StringVar(&s.callbackURL, "callback-url", "", "Where your browser reaches this program, if not at http://127.0.0.1:<port>/callback")
 	fs.BoolVar(&s.fixer, "fixer", false, "Create the App that only opens pull requests with fixes (serve --fix-as); needs no --webhook-url")
@@ -46,12 +47,11 @@ func runSetupApp(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if s.out == "" {
-		s.out = ghclient.DefaultAppPath()
-		if s.fixer {
-			s.out = ghclient.DefaultFixerPath()
-		}
+	name, out := "looper-rsi", ghclient.DefaultAppPath()
+	if s.fixer {
+		name, out = "looper-rsi-dev", ghclient.DefaultFixerPath()
 	}
+	s.name, s.out = cmp.Or(s.name, name), cmp.Or(s.out, out)
 	if _, err := os.Lstat(s.out); err == nil { // before GitHub makes an App whose key has no place
 		return fmt.Errorf("%s exists already; move it away or choose another --out", s.out)
 	}

@@ -75,7 +75,7 @@ func runServe(args []string) (err error) {
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
 	fixInto := fs.String("fix-into", "", "Comma-separated owner/repo:branch where Looper may have fixes for issues written; needs --run-in")
-	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it fixes are only kept in the ledger")
+	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it none are opened, but drafts still go to --run-in, whose logs may be public")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")

@@ -44,6 +44,17 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			}
 			req.Diff = string(diff)
 		} else {
+			if w.fixer != nil {
+				switch link, message, err := w.Earlier(ctx, w.fixer, m.Repo, m.Number); {
+				case err != nil:
+					return false, "", err
+				case link != "":
+					return false, "no change: there was a fix before, " + link, nil
+				case message != "": // written earlier, but GitHub failed then
+					link, err := w.fixer.Offer(ctx, m.Repo, m.Number, message)
+					return err == nil, "opened " + link, err
+				}
+			}
 			base = w.fixIn[strings.ToLower(m.Repo)]
 			if req.Dir, commit, remove, err = checkouts.Branch(ctx, m.Repo, base); err != nil {
 				return false, "", err
@@ -82,11 +93,12 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			return false, "no change: nothing was handed in", nil
 		case w.fixer == nil:
 			return true, fmt.Sprintf("only recorded as a proposal:\n%s\n\n%s\n\n%s", fix.Title, fix.Body, ch.Diff), nil
-		case now.Pull:
-			// Writing takes minutes. Somebody may have closed it or sent it elsewhere meanwhile.
-			if latest, err := w.Status(ctx, owner, repo, m.Number); err != nil || latest.Head != commit || !w.mayFix(m.Repo, latest) {
-				return false, "no change: the pull request is not as it was when this began", err
-			}
+		}
+		// Writing takes minutes. Somebody may have closed it or sent it elsewhere meanwhile.
+		if latest, err := w.Status(ctx, owner, repo, m.Number); err != nil || latest.Head != now.Head || !w.mayFix(m.Repo, latest) {
+			return false, "no change: it is not as it was when this began", err
+		}
+		if now.Pull {
 			sha, err := w.fixer.Add(ctx, m.Repo, req.Number, commit, fix.Title, fix.Body, ch)
 			return err == nil, "added commit " + sha, err
 		}
