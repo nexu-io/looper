@@ -17,16 +17,16 @@ import (
 	"restate-looper/internal/loop"
 )
 
-// mayFix is about open issues, pull requests that the fixer opened itself, and conflicts of others that
-// let maintainers push.
+// mayFix is about open issues, pull requests that the fixer opened itself, and those of others that let
+// maintainers push. When to touch somebody else's is for the model and the goals.
 func (w world) mayFix(slug string, now ghclient.Status) bool {
 	into := w.fixIn[strings.ToLower(slug)]
-	return now.Open && into != "" && (!now.Pull || w.fixer.Issue(slug, now) != 0 || now.Conflict && now.Shared && now.Base == into)
+	return now.Open && into != "" && (!now.Pull || w.fixer.Issue(slug, now) != 0 || now.Shared && now.Base == into)
 }
 
 // fix has a change written where nothing can be taken, tried on a machine of GitHub's, and opened
-// as a pull request like anybody else's, or added to the one it opened before. Without a fixer it
-// only says what it would have opened. A pull request that has a conflict gets that settled, and nothing else.
+// as a pull request like anybody else's, or added to the one it is about, which can be somebody else's.
+// Without a fixer it only says what it would have done. A conflict gets settled, and nothing else.
 func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, policiesDir, model string) func(context.Context, ledger.Matter, loop.State, string, string) (bool, string, error) {
 	return func(ctx context.Context, m ledger.Matter, now loop.State, brief, review string) (bool, string, error) {
 		req := codexrpc.FixRequest{Repo: m.Repo, Number: m.Number, Brief: brief, Review: review}
@@ -35,8 +35,9 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		var err error
 		var merge *ghclient.Merge
 		if now.Pull {
-			if !now.Conflict {
-				req.Number = w.fixer.Issue(m.Repo, now.Status)
+			issue := w.fixer.Issue(m.Repo, now.Status)
+			if req.Pull = now.Conflict || issue == 0; !req.Pull {
+				req.Number = issue
 			}
 			if req.Dir, remove, err = checkouts.Checkout(ctx, m.Repo, m.Number, commit, base); err != nil {
 				return false, "", err
@@ -54,6 +55,10 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 				}
 				if req.Conflicts = merge.Conflicts; len(req.Conflicts) == 0 {
 					return false, "no change: there is no conflict any more", nil
+				}
+			} else if req.Pull {
+				if merge, err = checkouts.OnTopOf(ctx, m.Repo, commit); err != nil {
+					return false, "", err
 				}
 			}
 		} else {
@@ -88,7 +93,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			if script, err = withChange(ch.Diff, script); err != nil {
 				return "", err
 			}
-			if merge != nil { // the machine only knows the two commits
+			if req.Conflicts != nil { // the machine only knows the two commits
 				script = fmt.Sprintf("git read-tree --reset -u \"$(git merge-tree --write-tree %s %s | head -n 1)\" || exit 1\n", merge.Head, merge.Target) + script
 			}
 			return w.RunCode(ctx, m.Repo, commit, base, script)
@@ -105,14 +110,13 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		switch {
 		case err != nil:
 			return false, "", err
-		case ch.Diff == "" && merge == nil: // a merge can be right as git left it, when one side removed the file
+		case ch.Diff == "" && req.Conflicts == nil: // a merge can be right as git left it, when one side removed the file
 			return false, "no change: nothing was handed in", nil
 		case w.fixer == nil:
 			return true, fmt.Sprintf("only recorded as a proposal:\n%s\n\n%s\n\n%s", fix.Title, fix.Body, ch.Diff), nil
 		}
 		// Writing takes minutes. Somebody may have closed it or sent it elsewhere meanwhile.
 		latest, err := w.Status(ctx, owner, repo, m.Number)
-		latest.Conflict = now.Conflict // GitHub needs a while to know after each change of the target branch
 		if err != nil || latest.Head != now.Head || !w.mayFix(m.Repo, latest) {
 			return false, "no change: it is not as it was when this began", err
 		}
@@ -120,6 +124,9 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			sha, err := w.fixer.Push(ctx, m.Repo, now.From, req.Dir, fix.Title+"\n\n"+fix.Body, merge)
 			if err != nil {
 				return refused(err)
+			}
+			if req.Conflicts == nil {
+				return true, "added commit " + sha + " to the author's branch", nil
 			}
 			return true, "settled the conflict in commit " + sha, nil
 		}

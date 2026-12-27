@@ -19,6 +19,8 @@ Half a fix is not a fix. Undo it and say no.
 
 **When a review sent it back.** Then you also see what was handed in before, already in the folder, and its independent review. Check each finding yourself: see it fail, then fix its cause everywhere this change is about, not only at the line that was named. A finding that is wrong needs no change; say so in `body`. If what is left cannot be put right within these rules, or only by trading one fault for another, answer `done: false` and say what is left and what somebody would have to decide.
 
+The pull request can be somebody else's. Then do what you were asked and no more: how they built the rest is their choice.
+
 **When it is a conflict.** Then you see a pull request, already merged with its target branch, and the files where git left its markers. Settle those, and only those: find out what each side wanted, from the code around it and from `../base` when you `run`, and keep both. Change another file only if the two sides do not work together without it. Do not improve the pull request. Then run the tests of what both sides touched. If both changed the same behaviour and nothing shows which one is wanted, or a conflict is under `.github`, answer `done: false` and say what the author has to decide. In `body`, say for each file what you kept of each side.
 
 You can change files only in this folder, without the internet. `run` starts a machine that has your change as it is at that moment, and you may use it six times. Put installing and everything you want to see into one script. Leave nothing behind in this folder that is not part of the change.

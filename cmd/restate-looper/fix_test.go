@@ -48,7 +48,7 @@ func TestWhoseChangeMayBeWritten(t *testing.T) {
 		want   bool
 	}{
 		"a conflict":        {func(*ghclient.Status) {}, true},
-		"no conflict":       {func(s *ghclient.Status) { s.Conflict = false }, false},
+		"no conflict":       {func(s *ghclient.Status) { s.Conflict = false }, true},
 		"not shared":        {func(s *ghclient.Status) { s.Shared = false }, false},
 		"closed":            {func(s *ghclient.Status) { s.Open = false }, false},
 		"into other branch": {func(s *ghclient.Status) { s.Base = "release" }, false},

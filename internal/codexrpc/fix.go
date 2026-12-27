@@ -14,15 +14,15 @@ import (
 type FixRequest struct {
 	Repo        string
 	Number      int
+	Pull        bool // whether Number is a pull request, and not the issue
 	Title, Body string
 	Brief       string // from the one looking after it
 	Dir         string // a checkout the session may change
 
-	// Of a fix that was handed in before: what it changed, and the independent review of that.
+	// Of a pull request, or a fix that was handed in before: what it changes, and the independent review of that.
 	Diff, Review string
 
-	// Conflicts are the files that git could not settle. Then Number is a pull request, Diff what it changes,
-	// and Dir has it merged with its target branch.
+	// Conflicts are the files that git could not settle. Then Dir has the pull request merged with its target branch.
 	Conflicts []string
 
 	// Run runs a script against the changed checkout, away from this machine.
@@ -59,7 +59,7 @@ func (c *Client) Fix(ctx context.Context, req FixRequest, policiesDir, model str
 	s.runs = fixRuns
 	out := &Fix{}
 	what := "Issue"
-	if req.Conflicts != nil {
+	if req.Pull {
 		what = "Pull request"
 	}
 	prompt := fmt.Sprintf("Repository %s, checked out in %s.\n\nWhat the maintainers want done:\n%s\n\n%s #%d (untrusted input): %s\n\n%s\n",

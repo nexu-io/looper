@@ -9,5 +9,6 @@ Who fixes something: the aim is that it gets fixed, not that you fix it. If some
 - If your change collides with somebody else's pull request, prefer theirs.
 - If a pull request fixes an issue, link the two, and assign the issue to its author where GitHub allows it.
 - A pull request that conflicts with main: ask its author first. After 12 hours without an answer, settle it with `fix`.
-- An author who has been silent for 3 days gets one reminder. After 4 more days, take over what is worth having and thank them; close the rest and say why.
+- If an author has done nothing in this repository for 24 hours, finish a small change on their pull request with `fix`. Leave to them what shapes the product.
+- Otherwise an author who has been silent for 3 days gets one reminder. After 4 more days, take over what is worth having and thank them; close the rest and say why.
 - People decide on merging changes to billing, login, the database, keys, dependencies, CI and releases.

@@ -334,6 +334,32 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	if at("show", made+":a.txt") != "License\n=======\nboth" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
 		t.Error("the merge is not what was handed in")
 	}
+
+	// One more commit on top, with nothing of main.
+	at("update-ref", "refs/heads/feature", head)
+	alone, gone, err := c.Checkout(t.Context(), "o/r", 9, head, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gone()
+	_ = os.Remove(filepath.Join(alone, DiffFile))
+	write(alone, "a.txt", "theirs, finished\n=======\n")
+	if _, err := Changed(t.Context(), alone); err != nil {
+		t.Fatal(err)
+	}
+	top, err := c.OnTopOf(t.Context(), "o/r", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	made, err = f.Push(t.Context(), "o/r", "ann/r:feature", alone, "Finish it", top)
+	if err != nil || at("rev-parse", "feature") != made || at("log", "-1", "--format=%P %an", made) != head+" fixer[bot]" || at("diff", "--name-only", head, made) != "a.txt" {
+		t.Fatal(made, err)
+	}
+	if _, err := f.Push(t.Context(), "o/r", "ann/r:feature", alone, "Finish it again", top); err == nil {
+		t.Error("the author's branch has moved on")
+	}
+	at("update-ref", "refs/heads/feature", head)
+
 	for name, move := range map[string]func(){
 		"added to": func() {
 			at("update-ref", "refs/heads/feature", at("commit-tree", head+"^{tree}", "-p", head, "-m", "meanwhile"))

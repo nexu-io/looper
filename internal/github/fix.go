@@ -230,7 +230,8 @@ func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, bo
 	return made.GetSHA(), nil
 }
 
-// Push adds what was settled in dir to the branch the pull request comes from (owner/repo:branch), as a merge.
+// Push adds what was changed in dir to the branch the pull request comes from (owner/repo:branch), as a merge
+// if it was one.
 // GitHub refuses if the branch is not where it was. ErrRefused says what somebody has to do first.
 func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Merge) (string, error) {
 	tree, err := git(ctx, "-C", dir, "write-tree")
