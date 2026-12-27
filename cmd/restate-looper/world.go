@@ -167,6 +167,23 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
+var patrolSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["notes"],"properties":{"notes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["to","text"],"properties":{"to":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}}}}}}`)
+
+func patrol(ctx context.Context, codex *codexrpc.Client, policiesDir, model, dir, list string) ([]loop.PatrolNote, int64, error) {
+	policy, err := os.ReadFile(filepath.Join(policiesDir, "patrol.md"))
+	if err != nil {
+		return nil, 0, err
+	}
+	if dir, err = filepath.Abs(dir); err != nil {
+		return nil, 0, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	var out struct{ Notes []loop.PatrolNote }
+	tokens, err := codex.Ask(ctx, codexrpc.Question{Instructions: string(policy), Prompt: list, Dir: dir, Model: model, Schema: patrolSchema}, &out)
+	return out.Notes, tokens, err
+}
+
 func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer, people []string) *loop.Loop {
 	w := world{client, workDir, ch, fixIn, fixer}
 	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
@@ -209,6 +226,9 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			}
 			return j, tokens, nil
 		},
+	}
+	l.Patrol = func(ctx context.Context, m ledger.Matter, list string) ([]loop.PatrolNote, int64, error) {
+		return patrol(ctx, codex, policiesDir, model, facts.RepoDir(m.Repo), list)
 	}
 	if len(fixIn) > 0 {
 		l.Fix = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
