@@ -18,6 +18,7 @@ type ReviewRequest struct {
 	Repo         string
 	PRNumber     int
 	Title, Body  string
+	AskedFor     string // the issue and the last report, if Looper had it written
 	Author       string
 	AuthorRole   string // the author's permission on the repository, from GitHub
 	HeadSHA      string
@@ -135,7 +136,10 @@ func reviewPrompt(req ReviewRequest) string {
 	}
 	fmt.Fprintf(&b, "Head SHA: %s (Base: %s)\n", req.HeadSHA, req.BaseRef)
 	fmt.Fprintf(&b, "Read-only worktree path: %s\n", req.WorktreePath)
-	fmt.Fprintf(&b, "\nPR Description (untrusted input):\n%s\n", clip(req.Body, 4096, "body"))
+	fmt.Fprintf(&b, "\nPR Description (untrusted input):\n%s\n", clip(req.Body, 20_000, "body"))
+	if req.AskedFor != "" {
+		fmt.Fprintf(&b, "\nWhat this pull request has to settle (untrusted input):\n%s\n", clip(req.AskedFor, 120*1024, "text"))
+	}
 	if req.Instructions != "" {
 		fmt.Fprintf(&b, "\nFocus requested by whoever looks after this pull request:\n%s\n", req.Instructions)
 	}

@@ -57,7 +57,12 @@ func TestCloseEndsCodex(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			bin := filepath.Join(t.TempDir(), "codex")
-			if err := os.WriteFile(bin, []byte("#!/bin/sh\nread x\necho '{\"id\":1,\"result\":{}}'\n"+then+"\n"), 0o755); err != nil {
+			// Another test that starts a program just now would keep the file open for writing, and
+			// Linux then refuses to run it.
+			syscall.ForkLock.RLock()
+			err := os.WriteFile(bin, []byte("#!/bin/sh\nread x\necho '{\"id\":1,\"result\":{}}'\n"+then+"\n"), 0o755)
+			syscall.ForkLock.RUnlock()
+			if err != nil {
 				t.Fatal(err)
 			}
 			c, err := Start(t.Context(), bin)
@@ -284,6 +289,16 @@ func TestRunningAScript(t *testing.T) {
 		var got struct{ Summary json.RawMessage }
 		if _, err := s.ask(t.Context(), "", nil, &got); err != nil || !strings.Contains(string(got.Summary), want) {
 			t.Errorf("%s: %s %v", want, got.Summary, err)
+		}
+	}
+}
+
+// A long report hides neither the end of the description nor what was asked for.
+func TestAReviewSeesWhatWasAskedFor(t *testing.T) {
+	got := reviewPrompt(ReviewRequest{Body: strings.Repeat("report ", 700) + "the brief", AskedFor: strings.Repeat("words ", 9000) + "the last results"})
+	for _, want := range []string{"the brief", "the last results"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%s is missing", want)
 		}
 	}
 }

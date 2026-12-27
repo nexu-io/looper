@@ -356,7 +356,7 @@ func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req
 		return fmt.Sprintf("the head moved from %s to %s before the review started", head, pr.HeadSHA), cleanup, nil
 	}
 	req.Repo, req.PRNumber, req.Title, req.Body, req.Author = m.Repo, pr.Number, pr.Title, pr.Body, pr.Author
-	req.HeadSHA, req.BaseRef = head, pr.Base
+	req.HeadSHA, req.BaseRef, req.AskedFor = head, pr.Base, pr.AskedFor
 	dir, remove, err := r.Checkout(ctx, m.Repo, m.Number, head, pr.Base)
 	if err != nil {
 		return "", cleanup, err

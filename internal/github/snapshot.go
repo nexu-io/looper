@@ -48,6 +48,7 @@ type PR struct {
 	State    string // open, closed or merged
 	HeadRepo string // full name; empty if it was deleted
 	AllFiles []string
+	AskedFor string // of a fix by Looper: the issue, and what its writer reported last
 }
 
 // CheckRunSummary is one check on the current commit.
