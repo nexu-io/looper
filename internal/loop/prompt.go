@@ -85,10 +85,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	if err != nil {
 		return "", present, err
 	}
-	looks, since, err := l.inVain(m, st)
-	if err != nil {
-		return "", present, err
-	}
+	looks, since := l.inVain(m, st)
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
 	if left > 0 {
@@ -105,17 +102,17 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 }
 
 // inVain counts the looks in a row, with the one that starts now, that found nothing new after a
-// judgment without steps, and says when that judgment was.
-func (l *Loop) inVain(m ledger.Matter, st *state) (looks int, since time.Time, err error) {
+// judgment without steps, and says when that judgment was. An old fact that cannot be read ends the count.
+func (l *Loop) inVain(m ledger.Matter, st *state) (looks int, since time.Time) {
 	if len(st.news) > 0 {
-		return 0, since, nil
+		return 0, since
 	}
 	var through string // what the oldest counted judgment could know of
 	var next time.Time // the judgment after that one
 	for _, e := range slices.Backward(st.entries) {
 		f, err := l.Ledger.Read(m, e)
 		if err != nil {
-			return 0, since, err
+			break
 		}
 		if !f.Quiet {
 			if looks > 0 && e.Name > through { // it came while that judgment was thinking, so the next one saw it first
@@ -127,12 +124,12 @@ func (l *Loop) inVain(m ledger.Matter, st *state) (looks int, since time.Time, e
 			continue
 		}
 		j, err := l.readJudgment(m, e)
-		if err != nil || len(j.Steps) > 0 { // an old one that cannot be read only ends the count
+		if err != nil || len(j.Steps) > 0 {
 			break
 		}
 		looks, next, since, through = looks+1, since, e.Seen, j.Through
 	}
-	return looks, since, nil
+	return looks, since
 }
 
 func render(f ledger.Fact, isNew bool) string {

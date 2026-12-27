@@ -21,8 +21,9 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7":               merged,
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
 		"/repos/o/r/pulls/7/comments":      `[]`,
-		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[{"id":61,"name":"build","status":"queued","app":{"slug":"github-actions"}},{"id":62,"name":"gone","status":"queued","app":{"slug":"github-actions"}},{"id":63,"name":"else","status":"queued","app":{"slug":"other"}}]}`,
+		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[{"id":61,"name":"build","status":"queued","app":{"slug":"github-actions"}},{"id":62,"name":"no answer","status":"queued","app":{"slug":"github-actions"}},{"id":63,"name":"else","status":"queued","app":{"slug":"other"}},{"id":64,"name":"started","status":"queued","app":{"slug":"github-actions"}}]}`,
 		"/repos/o/r/actions/jobs/61":       `{"id":61,"status":"queued","created_at":"2026-01-02T03:04:05Z","labels":["old-machine"]}`,
+		"/repos/o/r/actions/jobs/64":       `{"id":64,"status":"in_progress","created_at":"2026-01-02T03:04:05Z","labels":["new-machine"]}`,
 		"/repos/o/r/actions/runs":          `{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"action_required","html_url":"https://github.com/o/r/actions/runs/5"}]}`,
 		"/repos/o/r/issues/7":              `{"assignees":[{"login":"ann"}],"locked":true}`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
@@ -36,6 +37,10 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		body, ok := replies[r.URL.Path]
 		if q := r.URL.Query(); strings.HasSuffix(r.URL.Path, "/runs") && q.Get("status")+q.Get("head_sha") != "action_requireds7" {
 			ok = false
+		}
+		if r.URL.Path == "/repos/o/r/actions/jobs/62" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -56,10 +61,10 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if v.State != "merged" || len(v.Labels) != 1 || len(v.Milestones) != 1 || len(v.Neighbours) != 3 {
 		t.Fatalf("view: %+v", v)
 	}
-	if len(v.Checks) != 4 || v.Checks[3].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[3].HTMLURL, "/runs/5") {
+	if len(v.Checks) != 5 || v.Checks[4].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[4].HTMLURL, "/runs/5") {
 		t.Errorf("a run that waits to be allowed is not shown: %+v", v.Checks)
 	}
-	if q := v.Checks[0]; !slices.Equal(q.RunsOn, []string{"old-machine"}) || q.QueuedSince.Year() != 2026 || v.Checks[1].RunsOn != nil || v.Checks[2].RunsOn != nil {
+	if q := v.Checks[0]; !slices.Equal(q.RunsOn, []string{"old-machine"}) || q.QueuedSince.Year() != 2026 || v.Checks[1].RunsOn != nil || v.Checks[2].RunsOn != nil || v.Checks[3].RunsOn != nil {
 		t.Errorf("what a queued job waits for: %+v", v.Checks)
 	}
 	next, below, fork := v.Neighbours[0], v.Neighbours[1], v.Neighbours[2]
