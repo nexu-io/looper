@@ -1,4 +1,4 @@
-# restate-looper
+# restate-looper (head)
 
 A GitHub App that looks after repositories. A model decides what needs doing. Code only records what happens, wakes the model, and enforces safety limits.
 
