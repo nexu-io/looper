@@ -689,7 +689,7 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 	}
 }
 
-// A fix that keeps failing in the same way is paid for twice, not for ever.
+// A fix that keeps failing is paid for twice, not for ever, even if the error reads differently each time.
 func TestAFixThatKeepsFailing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
@@ -701,7 +701,7 @@ func TestAFixThatKeepsFailing(t *testing.T) {
 		l, runs := f.loop(), 0
 		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 			runs++
-			return false, "", errors.New("502")
+			return false, "", fmt.Errorf("502 for request %d", runs)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		if err := l.Start(ctx); err != nil {
