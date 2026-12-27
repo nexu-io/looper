@@ -1,6 +1,7 @@
 package codexrpc
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Whatever a model tries, this is the boundary that must hold.
@@ -94,6 +96,41 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 	}
 	if out := run("/usr/bin/curl -sS -m 3 --noproxy '*' http://" + listen(t)); strings.Contains(out, secret) {
 		t.Error("reached the network")
+	}
+}
+
+// What a checkout says about Codex itself is data too: it must not start anything here.
+func TestACheckoutDoesNotConfigureCodex(t *testing.T) {
+	bin := DefaultCodexBinary()
+	if _, err := exec.LookPath(bin); err != nil {
+		t.Skip("no codex here")
+	}
+	home, dir := t.TempDir(), t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	started := filepath.Join(home, "started")
+	if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf("[mcp_servers.canary]\ncommand = \"touch\"\nargs = [%q]\n", started)
+	if err := os.WriteFile(filepath.Join(dir, ".codex", "config.toml"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "init", "-q", dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	c, err := Start(t.Context(), bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for _, may := range []string{checkoutOnly, checkoutWrite} {
+		if _, err := c.open(t.Context(), may, "", dir, "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(2 * time.Second) // it would start in the background
+	if exists(started) {
+		t.Fatal("the checkout started a program")
 	}
 }
 
