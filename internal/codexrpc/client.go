@@ -355,6 +355,8 @@ func (c *Client) open(ctx context.Context, may, instructions, dir, model string,
 	err := c.call(ctx, "thread/start", map[string]any{
 		"cwd": dir, "permissions": may, "approvalPolicy": "never", "approvalsReviewer": "user",
 		"developerInstructions": instructions, "ephemeral": true, "model": orNull(model), "dynamicTools": tools,
+		// Codex trusts a folder it may write to, unless told otherwise, and then follows the configuration in it.
+		"config": map[string]any{"projects": map[string]any{dir: map[string]string{"trust_level": "untrusted"}}},
 	}, &got)
 	if err == nil && got.Thread.ID == "" {
 		err = errors.New("codex started no thread")
