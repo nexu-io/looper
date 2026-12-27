@@ -263,7 +263,35 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	return true, nil
 }
 
+// closes finds the issues that a pull request says it closes, in the words GitHub knows.
+var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b`)
+
+// tell lets the issues that a pull request closes know of it, once. Otherwise whoever looks after
+// one learns only by chance that somebody is on it.
+func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
+	if f.Kind != "opened" && f.Kind != "edited" || !strings.HasSuffix(f.Link, fmt.Sprintf("/pull/%d", m.Number)) {
+		return nil
+	}
+	title, body, _ := strings.Cut(f.Text, "\n")
+	for _, found := range closes.FindAllStringSubmatch(body, 10) {
+		n, _ := strconv.Atoi(found[1])
+		issue := ledger.Matter{Repo: m.Repo, Number: n}
+		if known, err := c.latest(issue, "opened"); err != nil {
+			return err
+		} else if known.ID == "" || n == m.Number {
+			continue
+		}
+		if _, err := c.add(issue, ledger.Fact{ID: fmt.Sprintf("closed-by-%d", m.Number), Kind: "pull-request-linked", By: f.By, At: f.At, Link: f.Link, Text: fmt.Sprintf("#%d says that it closes this: %s", m.Number, title)}, quiet); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) {
+	if err := c.tell(m, f, quiet); err != nil { // first: once the fact is there, a second try stops at it
+		return false, err
+	}
 	f.Source = "github"
 	if f.Kind == "review-edited" {
 		// Old words can come back and count again, so a version is known by what it follows.

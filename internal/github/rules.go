@@ -128,6 +128,9 @@ const (
 	mutShow = `mutation($id:ID!){unminimizeComment(input:{subjectId:$id}){clientMutationId}}`
 )
 
+const queryClosers = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){issue(number:$number){
+closedBy:closedByPullRequestsReferences(last:20,includeClosedPrs:true){nodes{number title state author{login}}}}}}`
+
 const queryThreads = `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{fullDatabaseId}}}}}}}`
 
@@ -320,7 +323,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
-		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryUses || in.Query == queryMerge || in.Query == queryAgreed ||
+		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryClosers || in.Query == queryUses || in.Query == queryMerge || in.Query == queryAgreed ||
 			mayMerge && slices.Contains([]string{mutEnqueue, mutDequeue, mutNoAuto}, in.Query) ||
 			slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == in.Query }))
 	case path == "check-runs":

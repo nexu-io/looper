@@ -165,6 +165,51 @@ func TestEventsBecomeFacts(t *testing.T) {
 	}
 }
 
+// An issue hears once of each pull request that closes it, from an event or from catching up.
+func TestAnIssueHearsWhoClosesIt(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	const repo = `,"repository":{"full_name":"Nexu-IO/looper","default_branch":"main"}}`
+	sent := 0
+	send := func(event, body string) {
+		t.Helper()
+		sent++
+		if _, err := c.Receive(event, fmt.Sprint("guid", sent), []byte(body+repo), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []int{2, 3, 4} {
+		send("issues", fmt.Sprintf(`{"action":"opened","issue":{"number":%d,"title":"I","user":{"login":"ann"},"html_url":"https://x/issues/%d"}`, n, n))
+	}
+	*woken = nil
+	pull := func(action, text string) string {
+		return fmt.Sprintf(`{"action":%q,"sender":{"login":"bob"},"pull_request":{"number":7,"title":"T","body":%q,"user":{"login":"bob"},"html_url":"https://x/pull/7"}`, action, text)
+	}
+	send("pull_request", pull("opened", "Fixes #2, see #3.\nprefixes #4, closes #99"))
+	send("pull_request", pull("edited", "Fixes #2\nResolves: #3"))
+	send("issues", `{"action":"edited","sender":{"login":"ann"},"issue":{"number":2,"title":"I","body":"fixes #4","html_url":"https://x/issues/2"}`)
+	want := []string{slug + "#2", slug + "#7", slug + "#3", slug + "#7", slug + "#2"}
+	if !slices.Equal(*woken, want) {
+		t.Fatal(*woken)
+	}
+	got := factsOf(t, c, 2)
+	if len(got) != 3 || got[1].Kind != "pull-request-linked" || got[1].By != "bob" || got[1].Text != "#7 says that it closes this: T" || got[1].Link != "https://x/pull/7" {
+		t.Fatal(got)
+	}
+	if len(factsOf(t, c, 4)) != 1 || len(factsOf(t, c, 99)) != 0 {
+		t.Fatal("an issue heard of a pull request that does not close it")
+	}
+	src := &fakeChanges{items: [][2]string{{"issue", `{"number":8,"title":"U","body":"close #4","state":"open","created_at":"2026-01-06T00:00:00Z","user":{"login":"eve"},"html_url":"https://x/pull/8","pull_request":{}}`}}}
+	for range 2 {
+		if err := c.CatchUp(t.Context(), src, slug, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := factsOf(t, c, 4); len(got) != 2 || got[1].Quiet {
+		t.Fatal(got)
+	}
+}
+
 type fakeChanges struct {
 	since   []time.Time
 	items   [][2]string

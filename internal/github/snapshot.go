@@ -92,6 +92,7 @@ type IssueView struct {
 	IssueSummary
 	Setup
 	Body       string      `json:"-"` // the model that looks after it has read it as a fact
+	ClosedBy   []Closer    `json:"pullRequestsThatCloseThis,omitempty"`
 	RepoLabels []Label     `json:"repositoryLabels"`
 	Milestones []Milestone `json:"repositoryMilestones"`
 }
@@ -121,6 +122,14 @@ type Ref struct {
 	Number int    `json:"number"`
 	Title  string `json:"title"`
 	State  string `json:"state"`
+}
+
+// Closer is a pull request whose merge closes an issue.
+type Closer struct {
+	Ref
+	Author struct {
+		Login string `json:"login"`
+	} `json:"author"`
 }
 
 // PRNeighbour states facts about another open pull request. Whether they conflict is a judgment.
@@ -380,8 +389,26 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	if v.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
+	if c.CanAct(owner + "/" + repo) {
+		if v.ClosedBy, err = c.closers(ctx, owner, repo, number); err != nil {
+			return nil, err
+		}
+	}
 	v.Setup, err = c.setup(ctx, owner, repo, number, false)
 	return v, err
+}
+
+// closers lists the pull requests that close an issue when they merge, in any state.
+func (c *Client) closers(ctx context.Context, owner, repo string, number int) ([]Closer, error) {
+	var got struct {
+		Repository struct {
+			Issue struct{ ClosedBy struct{ Nodes []Closer } }
+		}
+	}
+	if err := c.graphQL(ctx, owner+"/"+repo, queryClosers, map[string]any{"owner": owner, "repo": repo, "number": number}, &got); err != nil {
+		return nil, fmt.Errorf("list what closes #%d: %w", number, err)
+	}
+	return got.Repository.Issue.ClosedBy.Nodes, nil
 }
 
 func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull bool) (s Setup, err error) {
