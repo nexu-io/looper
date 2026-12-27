@@ -30,7 +30,7 @@ func TestRealCodex(t *testing.T) {
 		t.Errorf("%q is not the version this was checked with", c.Version)
 	}
 	dir, _ := os.Getwd() // the permission profile denies temporary directories
-	s, err := c.open(ctx, "Only a test.", dir, "", func(context.Context, string) (string, error) { return "", nil })
+	s, err := c.open(ctx, checkoutWrite, "Only a test.", dir, "", func(context.Context, string) (string, error) { return "", nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestRunningAScript(t *testing.T) {
 		"no machine":          func(context.Context, string) (string, error) { return "", errors.New("no machine") },
 		"only reading":        nil,
 	} {
-		s, err := c.open(t.Context(), "", "/w", "", run)
+		s, err := c.open(t.Context(), checkoutOnly, "", "/w", "", run)
 		if err != nil {
 			t.Fatal(err)
 		}

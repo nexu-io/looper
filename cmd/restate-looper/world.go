@@ -23,6 +23,8 @@ type world struct {
 	*ghclient.Client
 	workDir string
 	heard   *channel
+	fixIn   map[string]string // lowercase owner/repo -> the branch that fixes start from and go into
+	fixer   *ghclient.Fixer   // nil if fixes are only written down
 }
 
 func (w world) Hear(ctx context.Context, m ledger.Matter, since time.Time) error {
@@ -71,6 +73,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		}
 		p.Now, who = v, append(who, v.Author)
 	}
+	p.MayFix = w.mayFix(m.Repo, now)
 	if w.CanAct(m.Repo) {
 		p.Requests = ghclient.Requests(m.Number, now.Pull, mayMerge)
 	}
@@ -88,7 +91,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
-	s.MayMerge = s.Pull && w.MayMerge(m.Repo, s.Base)
+	s.MayMerge, s.MayFix = s.Pull && w.MayMerge(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
 	return s, final(err)
 }
 
@@ -145,7 +148,7 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "github"), "to": text, "why": text, "text": text,
+			"action": enum("note", "review", "fix", "github"), "to": text, "why": text, "text": text,
 			"request": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
 				"method": enum("POST", "PUT", "PATCH", "DELETE"), "path": text, "fields": text,
 			})}},
@@ -157,13 +160,14 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
-func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool) *loop.Loop {
-	w := world{client, workDir, ch}
-	return &loop.Loop{
+func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer) *loop.Loop {
+	w := world{client, workDir, ch, fixIn, fixer}
+	checkouts := &ghclient.Checkouts{Dir: workDir}
+	l := &loop.Loop{
 		Ledger: facts, World: w,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
-			Observer: w, Checkout: (&ghclient.Checkouts{Dir: workDir}).Checkout, PolicyHash: func() string { return computePolicyHash(policiesDir) },
+			Observer: w, Checkout: checkouts.Checkout, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.
@@ -199,4 +203,8 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			return j, tokens, nil
 		},
 	}
+	if len(fixIn) > 0 {
+		l.Fix = w.fix(checkouts, codex, policiesDir, model)
+	}
+	return l
 }

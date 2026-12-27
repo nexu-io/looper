@@ -38,26 +38,10 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 	if err != nil {
 		return "", nil, err
 	}
-	fetch := []string{"--git-dir", bare, "fetch", "--no-tags", "origin", fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number), fmt.Sprintf("+refs/heads/%s:refs/looper/base/%d", base, number)}
-	for try := 1; ; try++ {
-		if _, err = git(ctx, fetch...); err == nil {
-			break
-		} else if try == 3 || ctx.Err() != nil {
-			return "", nil, err
-		}
-	}
-	parent := filepath.Join(c.Dir, "worktrees", filepath.FromSlash(slug))
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := fetch(ctx, bare, fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number), fmt.Sprintf("+refs/heads/%s:refs/looper/base/%d", base, number)); err != nil {
 		return "", nil, err
 	}
-	if dir, err = os.MkdirTemp(parent, fmt.Sprintf("pr-%d-", number)); err != nil {
-		return "", nil, err
-	}
-	gone := func() {
-		_ = os.RemoveAll(dir)
-		_, _ = git(context.Background(), "--git-dir", bare, "worktree", "prune")
-	}
-	_, err = git(ctx, "--git-dir", bare, "worktree", "add", "--detach", "--force", dir, sha)
+	dir, gone, err := c.folder(ctx, bare, slug, fmt.Sprintf("pr-%d-", number), sha)
 	if err == nil {
 		// Asked of the bare copy, git takes no advice from the pull request on what to show.
 		_, err = git(ctx, "--git-dir", bare, "diff", "--numstat", "--patch", "--output="+filepath.Join(dir, DiffFile), fmt.Sprintf("refs/looper/base/%d...%s", number, sha))
@@ -67,6 +51,58 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 		return "", nil, err
 	}
 	return dir, func() { defer c.lock(slug)(); gone() }, nil
+}
+
+// Branch puts the latest commit of a branch into a new folder, to be changed there.
+func (c *Checkouts) Branch(ctx context.Context, slug, branch string) (dir, sha string, remove func(), err error) {
+	if !plainSlug.MatchString(slug) {
+		return "", "", nil, fmt.Errorf("no repository %s", slug)
+	}
+	defer c.lock(slug)()
+	bare, err := c.bare(ctx, slug)
+	if err != nil {
+		return "", "", nil, err
+	}
+	ref := "refs/looper/branch/" + branch
+	if err := fetch(ctx, bare, "+refs/heads/"+branch+":"+ref); err != nil {
+		return "", "", nil, err
+	}
+	if sha, err = git(ctx, "--git-dir", bare, "rev-parse", "--verify", ref); err != nil {
+		return "", "", nil, err
+	}
+	sha = strings.TrimSpace(sha)
+	dir, gone, err := c.folder(ctx, bare, slug, "fix-", sha)
+	if err != nil {
+		gone()
+		return "", "", nil, err
+	}
+	return dir, sha, func() { defer c.lock(slug)(); gone() }, nil
+}
+
+func fetch(ctx context.Context, bare string, refs ...string) (err error) {
+	for try := 1; ; try++ {
+		if _, err = git(ctx, append([]string{"--git-dir", bare, "fetch", "--no-tags", "origin"}, refs...)...); err == nil || try == 3 || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+// folder makes a new folder with one commit. gone removes it, also after an error.
+func (c *Checkouts) folder(ctx context.Context, bare, slug, name, sha string) (dir string, gone func(), err error) {
+	gone = func() {
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+			_, _ = git(context.Background(), "--git-dir", bare, "worktree", "prune")
+		}
+	}
+	parent := filepath.Join(c.Dir, "worktrees", filepath.FromSlash(slug))
+	if err = os.MkdirAll(parent, 0o755); err == nil {
+		dir, err = os.MkdirTemp(parent, name)
+	}
+	if err == nil {
+		_, err = git(ctx, "--git-dir", bare, "worktree", "add", "--detach", "--force", dir, sha)
+	}
+	return dir, gone, err
 }
 
 func (c *Checkouts) lock(slug string) (unlock func()) {

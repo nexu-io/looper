@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,22 +28,32 @@ import (
 type setup struct {
 	org, name, webhookURL, callbackURL, out string
 
-	port int
-	api  *gh.Client
-	say  io.Writer
+	fixer bool
+	port  int
+	api   *gh.Client
+	say   io.Writer
 }
 
 func runSetupApp(args []string) error {
 	s := setup{api: gh.NewClient(&http.Client{Timeout: 20 * time.Second}), say: os.Stdout}
 	fs := flag.NewFlagSet("setup-app", flag.ContinueOnError)
 	fs.StringVar(&s.org, "org", "nexu-io", "GitHub organization (empty = your own account)")
-	fs.StringVar(&s.name, "name", "looper-rsi", "Name of the GitHub App")
+	fs.StringVar(&s.name, "name", "", "Name of the GitHub App (default looper-rsi, or looper-rsi-dev with --fixer)")
 	fs.StringVar(&s.webhookURL, "webhook-url", "", "Public address for webhooks, e.g. https://looper.example.com")
 	fs.StringVar(&s.callbackURL, "callback-url", "", "Where your browser reaches this program, if not at http://127.0.0.1:<port>/callback")
+	fs.BoolVar(&s.fixer, "fixer", false, "Create the App that only opens pull requests with fixes (serve --fix-as); needs no --webhook-url")
 	fs.IntVar(&s.port, "port", 18990, "Local port to listen on")
-	fs.StringVar(&s.out, "out", ghclient.DefaultAppPath(), "Where to save the App's credentials")
+	fs.StringVar(&s.out, "out", "", "Where to save the App's credentials, a new file (default "+ghclient.DefaultAppPath()+", or "+ghclient.DefaultFixerPath()+" with --fixer)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	name, out := "looper-rsi", ghclient.DefaultAppPath()
+	if s.fixer {
+		name, out = "looper-rsi-dev", ghclient.DefaultFixerPath()
+	}
+	s.name, s.out = cmp.Or(s.name, name), cmp.Or(s.out, out)
+	if _, err := os.Lstat(s.out); err == nil { // before GitHub makes an App whose key has no place
+		return fmt.Errorf("%s exists already; move it away or choose another --out", s.out)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -51,6 +62,12 @@ func runSetupApp(args []string) error {
 
 // manifest is what the App asks for, in GitHub's words.
 func (s *setup) manifest() (map[string]any, error) {
+	if s.fixer {
+		return map[string]any{
+			"name": s.name, "url": "https://github.com/nexu-io/looper", "public": false, "redirect_url": s.callbackURL,
+			"default_permissions": map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
+		}, nil
+	}
 	u, err := url.Parse(s.webhookURL)
 	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
 		return nil, fmt.Errorf("--webhook-url must be an http(s) address, not %q", s.webhookURL)

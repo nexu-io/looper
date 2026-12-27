@@ -48,12 +48,13 @@ const (
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
 	kindNotDone      = "not-done"
-	kindMovedOn      = "moved-on" // overtaken by events or unanswered; the matter is judged again
+	kindMovedOn      = "moved-on" // overtaken by events, unanswered or declined; the matter is judged again
 	kindReviewAsked  = "review-asked"
 	kindReviewRun    = "review-run" // written before paying for it
 	kindReview       = "review"
 	kindReviewFailed = "review-failed"
-	kindActing       = "acting" // written before a step the public can see
+	kindFixRun       = "fix-run" // written before paying for it
+	kindActing       = "acting"  // written before a step the public can see
 )
 
 // Kinds of facts from channels that say there is code to read.
@@ -71,11 +72,14 @@ type Loop struct {
 	World  World
 	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
 	Review Reviewer
+	// Fix has a change written for an issue and offers it as a pull request, or goes on with such a
+	// pull request, given its review. done is false if there is no change; result says what came of it.
+	Fix    func(ctx context.Context, m ledger.Matter, now State, brief, review string) (done bool, result string, err error)
 	Report func(error) // told about every failure of Looper itself
 
 	Batch        time.Duration // lets a burst of events become one judgment
 	Retry        time.Duration // wait after a failure
-	CallsPerHour int           // model calls for all matters together; a review counts three times
+	CallsPerHour int           // model calls for all matters together; a review or a fix counts three times
 	AtOnce       int           // matters judged or reviewed at the same time
 	PublicPerDay int           // public steps per repository and UTC day
 
@@ -469,7 +473,9 @@ func (l *Loop) count(repos []string, since time.Time, weight func(kind string) i
 	return n, nil
 }
 
-func callCost(kind string) int { return map[string]int{kindJudging: 1, kindReviewRun: 3}[kind] }
+func callCost(kind string) int {
+	return map[string]int{kindJudging: 1, kindReviewRun: 3, kindFixRun: 3}[kind]
+}
 
 // spent is the number of model calls in the last hour.
 func (l *Loop) spent() (int, error) {

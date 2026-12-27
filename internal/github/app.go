@@ -34,6 +34,11 @@ func DefaultAppPath() string {
 	return filepath.Join(home, ".restate-looper", "secrets", "github-app.json")
 }
 
+// DefaultFixerPath is the same for the App that opens pull requests with fixes.
+func DefaultFixerPath() string {
+	return filepath.Join(filepath.Dir(DefaultAppPath()), "fixer-app.json")
+}
+
 // LoadApp reads credentials that SaveApp wrote.
 func LoadApp(path string) (*App, error) {
 	raw, err := os.ReadFile(path)
@@ -47,7 +52,8 @@ func LoadApp(path string) (*App, error) {
 	return &a, nil
 }
 
-// SaveApp keeps everything GitHub said about a new App, readable only by this user.
+// SaveApp keeps everything GitHub said about a new App, readable only by this user. It never
+// replaces a file: the key in there exists nowhere else.
 func SaveApp(path string, app *gh.AppConfig) error {
 	if app.GetID() <= 0 || app.GetSlug() == "" || app.GetPEM() == "" {
 		return errors.New("GitHub sent no credentials")
@@ -69,7 +75,7 @@ func SaveApp(path string, app *gh.AppConfig) error {
 	if err := errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	return os.Link(tmp.Name(), path)
 }
 
 // appLogin signs every request as the App where it is installed: with the repository's own token,

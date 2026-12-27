@@ -1,0 +1,126 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"restate-looper/internal/codexrpc"
+	ghclient "restate-looper/internal/github"
+	"restate-looper/internal/ledger"
+	"restate-looper/internal/loop"
+)
+
+// mayFix is about open issues, and pull requests that the fixer opened itself.
+func (w world) mayFix(slug string, now ghclient.Status) bool {
+	return now.Open && w.fixIn[strings.ToLower(slug)] != "" && (!now.Pull || w.fixer.Issue(slug, now) != 0)
+}
+
+// fix has a change written where nothing can be taken, tried on a machine of GitHub's, and opened
+// as a pull request like anybody else's, or added to the one it opened before. Without a fixer it
+// only says what it would have opened.
+func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, policiesDir, model string) func(context.Context, ledger.Matter, loop.State, string, string) (bool, string, error) {
+	return func(ctx context.Context, m ledger.Matter, now loop.State, brief, review string) (bool, string, error) {
+		req := codexrpc.FixRequest{Repo: m.Repo, Number: m.Number, Brief: brief, Review: review}
+		commit, base := now.Head, now.Base
+		var remove func()
+		var err error
+		if now.Pull {
+			req.Number = w.fixer.Issue(m.Repo, now.Status)
+			if req.Dir, remove, err = checkouts.Checkout(ctx, m.Repo, m.Number, commit, base); err != nil {
+				return false, "", err
+			}
+			defer remove()
+			file := filepath.Join(req.Dir, ghclient.DiffFile)
+			diff, err := os.ReadFile(file)
+			if err = errors.Join(err, os.Remove(file)); err != nil { // not part of the change
+				return false, "", err
+			}
+			req.Diff = string(diff)
+		} else {
+			if w.fixer != nil {
+				switch link, message, err := w.Earlier(ctx, w.fixer, m.Repo, m.Number); {
+				case err != nil:
+					return false, "", err
+				case link != "":
+					return false, "no change: there was a fix before, " + link, nil
+				case message != "": // written earlier, but GitHub failed then
+					link, err := w.fixer.Offer(ctx, m.Repo, m.Number, message)
+					return err == nil, "opened " + link, err
+				}
+			}
+			base = w.fixIn[strings.ToLower(m.Repo)]
+			if req.Dir, commit, remove, err = checkouts.Branch(ctx, m.Repo, base); err != nil {
+				return false, "", err
+			}
+			defer remove()
+		}
+		owner, repo, _ := strings.Cut(m.Repo, "/")
+		issue, err := w.ViewIssue(ctx, owner, repo, req.Number)
+		if err != nil {
+			return false, "", err
+		}
+		req.Title, req.Body = issue.Title, issue.Body
+		req.Run = func(ctx context.Context, script string) (string, error) {
+			ch, err := ghclient.Changed(ctx, req.Dir)
+			if err != nil {
+				return "", err
+			}
+			if script, err = withChange(ch.Diff, script); err != nil {
+				return "", err
+			}
+			return w.RunCode(ctx, m.Repo, commit, base, script)
+		}
+		fix, tokens, err := codex.Fix(ctx, req, policiesDir, model)
+		if err != nil {
+			return false, "", err
+		}
+		fmt.Printf("[fix] %s: done %v, %d tokens\n", m, fix.Done, tokens)
+		if !fix.Done {
+			return false, "no change: " + fix.Why, nil
+		}
+		ch, err := ghclient.Changed(ctx, req.Dir)
+		switch {
+		case err != nil:
+			return false, "", err
+		case ch.Diff == "":
+			return false, "no change: nothing was handed in", nil
+		case w.fixer == nil:
+			return true, fmt.Sprintf("only recorded as a proposal:\n%s\n\n%s\n\n%s", fix.Title, fix.Body, ch.Diff), nil
+		}
+		// Writing takes minutes. Somebody may have closed it or sent it elsewhere meanwhile.
+		if latest, err := w.Status(ctx, owner, repo, m.Number); err != nil || latest.Head != now.Head || !w.mayFix(m.Repo, latest) {
+			return false, "no change: it is not as it was when this began", err
+		}
+		if now.Pull {
+			sha, err := w.fixer.Add(ctx, m.Repo, req.Number, commit, fix.Title, fix.Body, ch)
+			return err == nil, "added commit " + sha, err
+		}
+		// Whoever reviews it sees what was asked for, not only what the writer says was done.
+		body := fmt.Sprintf("%s\n\n## What was asked for\n\n%s", fix.Body, brief)
+		link, err := w.fixer.Open(ctx, m.Repo, m.Number, commit, fix.Title, body, ch)
+		return err == nil, "opened " + link, err
+	}
+}
+
+// withChange makes a script apply the diff first. GitHub takes 65535 characters in all.
+func withChange(diff, script string) (string, error) {
+	if diff == "" {
+		return script, nil
+	}
+	var small bytes.Buffer
+	z := gzip.NewWriter(&small)
+	_, _ = z.Write([]byte(diff))
+	_ = z.Close()
+	out := "base64 -d <<'CHANGE' | gunzip | git apply --index || exit 1\n" + base64.StdEncoding.EncodeToString(small.Bytes()) + "\nCHANGE\n" + script
+	if len(out) > 65_000 {
+		return "", fmt.Errorf("the change and the script are too long to send: %d characters", len(out))
+	}
+	return out, nil
+}

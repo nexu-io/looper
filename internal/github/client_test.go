@@ -166,6 +166,9 @@ func TestAppCredentialsStayPrivate(t *testing.T) {
 	if left, _ := os.ReadDir(filepath.Dir(path)); len(left) != 1 {
 		t.Errorf("left behind: %v", left)
 	}
+	if err := SaveApp(path, &gh.AppConfig{ID: gh.Ptr(int64(2)), Slug: gh.Ptr("other"), PEM: gh.Ptr("OTHER")}); err == nil {
+		t.Error("replaced the only copy of a key")
+	}
 	a, err := LoadApp(path)
 	if err != nil || a.ID != 1 || a.Slug != "bot" || a.PEM != "KEY" {
 		t.Fatal(err)

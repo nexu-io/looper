@@ -38,6 +38,7 @@ type World interface {
 type State struct {
 	ghclient.Status
 	MayMerge bool // Looper may approve and merge into this pull request's branch
+	MayFix   bool // a change can be written for it
 }
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
@@ -100,6 +101,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if m.Number == 0 {
 			return notDone("the repository itself has no code to review; leave a note at the pull request"), nil
 		}
+	case "fix":
 	case "github":
 		if !l.World.CanAct(m.Repo) {
 			return notDone("only recorded as a proposal"), nil
@@ -133,10 +135,12 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return ledger.Fact{}, err
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
-	case step.Action == "review" && !now.Open:
+	case !now.Open && (step.Action == "review" || step.Action == "fix"):
 		return notDone("it is no longer open"), nil
 	case step.Action == "review":
 		return l.askReview(m, now)
+	case step.Action == "fix":
+		return l.fix(m, id, now, step)
 	case needs >= ghclient.Branch && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
 	case needs == ghclient.Harmless:
@@ -170,6 +174,37 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		}
 	}
 	return l.actInPublic(m, id, now, step, l.PublicPerDay)
+}
+
+// fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
+func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
+	if !now.MayFix {
+		return notDone("only recorded as a proposal"), nil
+	}
+	if tried, err := l.Ledger.Has(m, id+".run"); err != nil {
+		return ledger.Fact{}, err
+	} else if tried { // a pull request may have been opened
+		return ledger.Fact{Kind: kindMovedOn, Text: "Looper was interrupted while this was being written. See what is there, then decide again."}, nil
+	}
+	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".run", Kind: kindFixRun}); err != nil {
+		return ledger.Fact{}, err
+	} else if !ok {
+		return notDone("%v", errNoCalls), nil
+	}
+	review, _, err := l.reviewOf(m, now)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
+	done, result, err := l.Fix(l.ctx, m, now, step.Text, review.Text)
+	switch {
+	case l.ctx.Err() != nil:
+		return ledger.Fact{}, l.ctx.Err()
+	case err != nil:
+		return notDone("it failed: %v", err), nil
+	case !done: // what now is for the model to say
+		return ledger.Fact{Kind: kindMovedOn, Text: result}, nil
+	}
+	return ledger.Fact{Kind: "did-fix", Text: result}, nil
 }
 
 // before reports whether a public step was already sent, on whatever day, and whether another step

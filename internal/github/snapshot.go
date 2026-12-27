@@ -90,6 +90,7 @@ type IssueSummary struct {
 type IssueView struct {
 	IssueSummary
 	Setup
+	Body       string      `json:"-"` // the model that looks after it has read it as a fact
 	RepoLabels []Label     `json:"repositoryLabels"`
 	Milestones []Milestone `json:"repositoryMilestones"`
 }
@@ -370,7 +371,7 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 	if err != nil {
 		return nil, fmt.Errorf("get issue: %w", err)
 	}
-	v := &IssueView{IssueSummary: issueSummary(it)}
+	v := &IssueView{IssueSummary: issueSummary(it), Body: it.GetBody()}
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}
@@ -427,6 +428,8 @@ type Status struct {
 
 	Draft      bool
 	Head, Base string // the current commit and the target branch
+	Author     string
+	From       string // owner/repo:branch it comes from
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
@@ -443,7 +446,8 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	}
 	return Status{
 		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
-		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(),
+		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Author: pr.GetUser().GetLogin(),
+		From: pr.GetHead().GetRepo().GetFullName() + ":" + pr.GetHead().GetRef(),
 	}, nil
 }
 

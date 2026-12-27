@@ -74,10 +74,12 @@ func runServe(args []string) (err error) {
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
+	fixInto := fs.String("fix-into", "", "Comma-separated owner/repo:branch where Looper may have fixes for issues written; needs --run-in")
+	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it none are opened, but drafts still go to --run-in, whose logs may be public")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
-	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review counts three times")
+	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review or a fix counts three times")
 
 	atOnce := fs.Int("at-once", 40, "Judgments and reviews that may run at the same time; the model service refuses too many")
 
@@ -127,6 +129,27 @@ func runServe(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	fixIn := map[string]string{}
+	for _, target := range strings.Split(*fixInto, ",") {
+		if slug, branch, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && branch != "" && client.CanAct(slug) && *runIn != "" {
+			fixIn[strings.ToLower(slug)] = branch
+		} else if target != "" {
+			return fmt.Errorf("--fix-into %q must be owner/repo:branch of a repository in --act-in, and needs --run-in", target)
+		}
+	}
+	var fixer *ghclient.Fixer
+	if *fixAs != "" {
+		other, err := ghclient.LoadApp(*fixAs)
+		if err != nil {
+			return err
+		}
+		if other.ID == app.ID {
+			return errors.New("--fix-as must be another App: nobody can approve their own pull request")
+		}
+		if fixer, err = ghclient.NewFixer(other, "", fixIn); err != nil {
+			return err
+		}
+	}
 	folder, err := filepath.Abs(*workDir)
 	if err != nil {
 		return err
@@ -146,7 +169,7 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
-	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "")
+	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer)
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}
