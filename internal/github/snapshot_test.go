@@ -69,6 +69,47 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	}
 }
 
+func TestViewIssueStatesWhatClosesIt(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/installation") {
+			_, _ = io.WriteString(w, `{"id":1}`)
+			return
+		}
+		switch r.URL.Path {
+		case "/app/installations/1/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+		case "/graphql":
+			_, _ = io.WriteString(w, `{"data":{"repository":{"issue":{"closedBy":{"nodes":[{"number":7,"title":"T","state":"OPEN","author":{"login":"ann"}},{"number":8,"title":"U","state":"CLOSED","author":null}]}}}}}`)
+		case "/repos/o/r/issues/2":
+			_, _ = io.WriteString(w, `{"number":2,"title":"I","state":"open"}`)
+		default:
+			_, _ = io.WriteString(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	key := generateTestRSAKeyPEM(t)
+	for _, in := range []string{"o/r", "o/other"} { // where Looper only watches, GraphQL is not open to it
+		c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{in}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := c.ViewIssue(context.Background(), "o", "r", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in == "o/other" {
+			if len(v.ClosedBy) != 0 {
+				t.Fatal(v.ClosedBy)
+			}
+		} else if len(v.ClosedBy) != 2 || v.ClosedBy[0].Number != 7 || v.ClosedBy[0].State != "OPEN" || v.ClosedBy[0].Author.Login != "ann" || v.ClosedBy[1].State != "CLOSED" {
+			t.Fatal(v.ClosedBy)
+		}
+	}
+}
+
 func TestWhyFailed(t *testing.T) {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
