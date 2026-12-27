@@ -54,6 +54,10 @@ type eventItem struct {
 	User        struct {
 		Login string `json:"login"`
 	} `json:"user"`
+	// Only lists of issues say it, of pull requests too; an event has a sender instead.
+	ClosedBy struct {
+		Login string `json:"login"`
+	} `json:"closed_by"`
 	Head struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -114,7 +118,7 @@ func (it *eventItem) opened() ledger.Fact {
 }
 
 func (it *eventItem) ended() ledger.Fact {
-	f := ledger.Fact{ID: fmt.Sprintf("ended-%d", it.ClosedAt.Unix()), Kind: "closed", At: it.ClosedAt, Link: it.Link, Text: it.Title}
+	f := ledger.Fact{ID: fmt.Sprintf("ended-%d", it.ClosedAt.Unix()), Kind: "closed", By: it.ClosedBy.Login, At: it.ClosedAt, Link: it.Link, Text: it.Title}
 	if !it.MergedAt.IsZero() || it.PullRequest != nil && !it.PullRequest.MergedAt.IsZero() {
 		f.Kind = "merged"
 	}

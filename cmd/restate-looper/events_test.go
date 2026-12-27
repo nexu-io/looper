@@ -304,7 +304,7 @@ func TestCatchUp(t *testing.T) {
 	ctx := context.Background()
 	c, woken := newTestChannel(t)
 	boundary := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
-	const old = `{"number":3,"title":"Old","body":"b","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","user":{"login":"ann"},"pull_request":{"merged_at":"2026-01-02T00:00:00Z"}}`
+	const old = `{"number":3,"title":"Old","body":"b","state":"closed","closed_at":"2026-01-02T00:00:00Z","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","user":{"login":"ann"},"closed_by":{"login":"carol"},"pull_request":{"merged_at":"2026-01-02T00:00:00Z"}}`
 	const edited = `{"id":5,"body":"words","issue_url":"https://x/issues/3","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T09:00:00Z","user":{"login":"bob"}}`
 	src := &fakeChanges{items: [][2]string{
 		{"issue", old},
@@ -326,6 +326,9 @@ func TestCatchUp(t *testing.T) {
 	want := []string{"opened true", "merged true", "comment-edited true", "line-comment true", "comment false"}
 	if got := kinds(3); !slices.Equal(got, want) || !slices.Equal(*woken, []string{slug + "#3"}) {
 		t.Fatal(got, *woken)
+	}
+	if by := factsOf(t, c, 3)[1].By; by != "carol" {
+		t.Fatalf("merged by %q", by)
 	}
 	// Later: the same things again, and what no event told us.
 	src.items = append([][2]string{src.items[0], src.items[2]},
