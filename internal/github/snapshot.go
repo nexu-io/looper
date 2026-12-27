@@ -58,6 +58,10 @@ type CheckRunSummary struct {
 	Conclusion string `json:"conclusion,omitempty"`
 	HTMLURL    string `json:"htmlUrl,omitempty"`
 	DetailsURL string `json:"detailsUrl,omitempty"`
+
+	// Of a job no machine has taken yet: since when, and the labels a machine must have to take it.
+	QueuedSince time.Time `json:"queuedSince,omitzero"`
+	RunsOn      []string  `json:"runsOn,omitempty"`
 }
 
 // CommentSummary is a comment on the code.
@@ -291,7 +295,17 @@ func (c *Client) observe(ctx context.Context, owner, repo string, number int) (*
 		return nil, fmt.Errorf("list the checks of #%d: %w", number, err)
 	}
 	for _, r := range runs {
-		p.Checks = append(p.Checks, CheckRunSummary{r.GetName(), r.GetStatus(), r.GetConclusion(), r.GetHTMLURL(), r.GetDetailsURL()})
+		s := CheckRunSummary{Name: r.GetName(), Status: r.GetStatus(), Conclusion: r.GetConclusion(), HTMLURL: r.GetHTMLURL(), DetailsURL: r.GetDetailsURL()}
+		if s.Status == "queued" && r.GetApp().GetSlug() == "github-actions" { // its check has the ID of the job
+			job, _, err := c.gh.Actions.GetWorkflowJobByID(ctx, owner, repo, r.GetID())
+			if err != nil && !Final(err) {
+				return nil, fmt.Errorf("read the job %s of #%d: %w", s.Name, number, err)
+			}
+			if err == nil {
+				s.QueuedSince, s.RunsOn = job.GetCreatedAt().Time, job.Labels
+			}
+		}
+		p.Checks = append(p.Checks, s)
 	}
 	// GitHub makes no check for a run from a fork until somebody allows it.
 	held, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.WorkflowRun, *gh.Response, error) {

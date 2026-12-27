@@ -487,6 +487,35 @@ func TestAFailedJudgmentLosesNothing(t *testing.T) {
 	})
 }
 
+func TestLookingInVainIsSaid(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			j := Judgment{NextCheckMinutes: 30}
+			if n == 6 {
+				j.Steps = []Step{{Action: "note", To: "repo", Text: "found out why"}}
+			}
+			return j, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c1", "comment", "waiting for the checks")
+		pass(3*time.Hour + 15*time.Minute) // looks 1 to 7, the sixth with a step
+		f.add(l, pr, "c2", "comment", "still waiting")
+		pass(time.Minute)
+		var said []int
+		for i, p := range f.prompts(pr) {
+			if strings.Contains(p, "in a row with nothing new") {
+				said = append(said, i+1)
+			}
+		}
+		if n := len(f.prompts(pr)); n != 8 || !slices.Equal(said, []int{3, 4, 5, 6}) || !strings.Contains(f.prompts(pr)[2], "This is look number 2 in a row") {
+			t.Fatal(n, said)
+		}
+	})
+}
+
 func TestWhatArrivesWhileThinkingIsSeenNext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
