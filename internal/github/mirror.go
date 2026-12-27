@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -101,16 +102,26 @@ func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, hea
 	m := &Merge{Head: head, Target: strings.TrimSpace(target), bare: bare, remote: c.Remote}
 	out, err := git(ctx, "--git-dir", bare, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", m.Head, m.Target)
 	list := strings.Split(strings.TrimRight(out, "\x00"), "\x00") // the tree, then the files
-	var exit *exec.ExitError
-	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) { // 1 says that there are conflicts
+	if err != nil && exitCode(err) != 1 {                         // 1 says that there are conflicts
 		return nil, err
 	}
 	m.Conflicts = list[1:]
+	if i := slices.IndexFunc(m.Conflicts, underGitHub); i >= 0 {
+		return nil, fmt.Errorf("%w: the conflict in %s is for a person", ErrRefused, m.Conflicts[i])
+	}
 	made, err := m.commit(ctx, list[0], "looper", "Not settled")
 	if err == nil {
 		_, err = git(ctx, "-C", dir, "checkout", "--quiet", "--force", "--detach", made)
 	}
 	return m, err
+}
+
+func exitCode(err error) int {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode()
+	}
+	return -1
 }
 
 func (m *Merge) commit(ctx context.Context, tree, author, message string) (string, error) {

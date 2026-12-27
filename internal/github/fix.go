@@ -24,6 +24,11 @@ type Change struct {
 	files []*gh.TreeEntry
 }
 
+func underGitHub(path string) bool {
+	top, _, _ := strings.Cut(path, "/")
+	return strings.EqualFold(top, ".github")
+}
+
 // Changed reads it from git, never from the files, which could be links to somewhere else.
 func Changed(ctx context.Context, dir string) (ch Change, err error) {
 	if _, err = git(ctx, "-C", dir, "add", "--all"); err != nil {
@@ -44,7 +49,7 @@ func Changed(ctx context.Context, dir string) (ch Change, err error) {
 			return ch, fmt.Errorf("unexpected answer from git: %q", list[i])
 		}
 		// A changed workflow could hand the repository's secrets to whatever it runs.
-		if top, _, _ := strings.Cut(path, "/"); strings.EqualFold(top, ".github") {
+		if underGitHub(path) {
 			return ch, fmt.Errorf("%w: a fix may not change %s", ErrRefused, path)
 		}
 		f := &gh.TreeEntry{Path: gh.Ptr(path), Mode: gh.Ptr(about[1]), Type: gh.Ptr("blob")}
@@ -226,15 +231,18 @@ func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, bo
 }
 
 // Push adds what was settled in dir to the branch the pull request comes from (owner/repo:branch), as a merge.
-// GitHub refuses if something else was added meanwhile. That a fork's author lets maintainers do this
-// counts for an App too, except for a workflow file that no branch of the fork has yet.
+// GitHub refuses if the branch is not where it was. ErrRefused says what somebody has to do first.
 func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Merge) (string, error) {
 	tree, err := git(ctx, "-C", dir, "write-tree")
 	if err != nil {
 		return "", err
 	}
 	tree = strings.TrimSpace(tree)
-	if left, _ := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-l", "-e", "^<<<<<<< ", tree, "--"}, m.Conflicts...)...); left != "" {
+	left, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-lE", "-e", "^(<<<<<<< |=======$|>>>>>>> )", tree, "--"}, m.Conflicts...)...)
+	if err != nil && exitCode(err) != 1 { // 1 says that there are none
+		return "", err
+	}
+	if left != "" {
 		return "", fmt.Errorf("%w: not settled in %s", ErrRefused, strings.ReplaceAll(strings.TrimSpace(left), tree+":", ""))
 	}
 	made, err := m.commit(ctx, tree, f.login, message)
@@ -253,7 +261,10 @@ func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Me
 	// In the environment, where it shows in no list of processes and no error.
 	_, err = gitWith(ctx, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
 		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))},
-		"--git-dir", m.bare, "push", cmp.Or(m.remote, "https://github.com/"+fork+".git"), made+":refs/heads/"+branch)
+		"--git-dir", m.bare, "push", "--force-with-lease=refs/heads/"+branch+":"+m.Head, cmp.Or(m.remote, "https://github.com/"+fork+".git"), made+":refs/heads/"+branch)
+	if err != nil && strings.Contains(err.Error(), "`workflows` permission") {
+		return "", fmt.Errorf("%w: GitHub lets no App bring a workflow file into a fork that has it on no branch. Once its author has pressed \"Sync fork\" on the page of the fork, this can be asked for again", ErrRefused)
+	}
 	return made, err
 }
 

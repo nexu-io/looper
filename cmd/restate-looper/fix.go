@@ -50,7 +50,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 			req.Diff = string(diff)
 			if now.Conflict {
 				if merge, err = checkouts.Merge(ctx, m.Repo, req.Dir, m.Number, commit); err != nil {
-					return false, "", err
+					return refused(err)
 				}
 				if req.Conflicts = merge.Conflicts; len(req.Conflicts) == 0 {
 					return false, "no change: there is no conflict any more", nil
@@ -105,7 +105,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		switch {
 		case err != nil:
 			return false, "", err
-		case ch.Diff == "":
+		case ch.Diff == "" && merge == nil: // a merge can be right as git left it, when one side removed the file
 			return false, "no change: nothing was handed in", nil
 		case w.fixer == nil:
 			return true, fmt.Sprintf("only recorded as a proposal:\n%s\n\n%s\n\n%s", fix.Title, fix.Body, ch.Diff), nil
@@ -118,7 +118,10 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		}
 		if merge != nil {
 			sha, err := w.fixer.Push(ctx, m.Repo, now.From, req.Dir, fix.Title+"\n\n"+fix.Body, merge)
-			return err == nil, "settled the conflict in commit " + sha, err
+			if err != nil {
+				return refused(err)
+			}
+			return true, "settled the conflict in commit " + sha, nil
 		}
 		if now.Pull {
 			sha, err := w.fixer.Add(ctx, m.Repo, req.Number, commit, fix.Title, fix.Body, ch)
@@ -129,6 +132,14 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		link, err := w.fixer.Open(ctx, m.Repo, m.Number, commit, fix.Title, body, ch)
 		return err == nil, "opened " + link, err
 	}
+}
+
+// refused makes what somebody else has to do first an answer, so that it is looked at again at once.
+func refused(err error) (bool, string, error) {
+	if errors.Is(err, ghclient.ErrRefused) {
+		return false, "no change: " + err.Error(), nil
+	}
+	return false, "", err
 }
 
 // withChange makes a script apply the diff first. GitHub takes 65535 characters in all.

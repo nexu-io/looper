@@ -276,13 +276,27 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	push := func() (string, error) { return f.Push(t.Context(), "o/r", "ann/r:feature", dir, "Merge main", m) }
-	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not settled in a.txt") {
-		t.Fatal(err)
+	for _, left := range []string{"<<<<<<< x\nboth\n", "one\n=======\ntwo\n", "both\n>>>>>>> x\n"} {
+		write(dir, "a.txt", left)
+		if _, err := Changed(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "not settled in a.txt") || at("rev-parse", "feature") != head {
+			t.Fatal(left, err)
+		}
 	}
 	write(dir, "a.txt", "both\n")
 	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
 		t.Fatal(ch.Diff, err)
 	}
+	hook := filepath.Join(c.Remote, ".git/hooks/pre-receive")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(hook), 0o755), os.WriteFile(hook, []byte("#!/bin/sh\necho 'refusing to update workflow without `workflows` permission' >&2; exit 1\n"), 0o755)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "Sync fork") {
+		t.Fatal(err)
+	}
+	_ = os.Remove(hook)
 	made, err := push()
 	if err != nil || at("rev-parse", "feature") != made || at("log", "-1", "--format=%P %an", made) != head+" "+target+" fixer[bot]" {
 		t.Fatal(made, err)
@@ -290,8 +304,33 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	if at("show", made+":a.txt") != "both" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
 		t.Error("the merge is not what was handed in")
 	}
-	at("update-ref", "refs/heads/feature", at("commit-tree", head+"^{tree}", "-p", head, "-m", "meanwhile"))
-	if _, err := push(); err == nil {
-		t.Error("the author's new commit is gone")
+	for name, move := range map[string]func(){
+		"added to": func() {
+			at("update-ref", "refs/heads/feature", at("commit-tree", head+"^{tree}", "-p", head, "-m", "meanwhile"))
+		},
+		"taken back": func() { at("update-ref", "refs/heads/feature", head+"~1") },
+		"removed":    func() { at("update-ref", "-d", "refs/heads/feature") },
+	} {
+		move()
+		before := at("for-each-ref", "refs/heads/feature")
+		if _, err := push(); err == nil || at("for-each-ref", "refs/heads/feature") != before {
+			t.Errorf("the branch was %s meanwhile: %v", name, err)
+		}
+	}
+
+	// What decides what CI does is not settled here, whoever changed it.
+	at("checkout", "-qb", "other", head)
+	write(c.Remote, ".github/workflows/ci.yml", "on: theirs\n")
+	at("commit", "-qam", "theirs too")
+	head = at("rev-parse", "HEAD")
+	at("update-ref", "refs/pull/10/head", head)
+	at("checkout", "-q", "main")
+	dir, again, err := c.Checkout(t.Context(), "o/r", 10, head, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again()
+	if _, err := c.Merge(t.Context(), "o/r", dir, 10, head); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), ".github/workflows/ci.yml") {
+		t.Error(err)
 	}
 }
