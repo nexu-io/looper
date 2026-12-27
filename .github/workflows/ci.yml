@@ -1,4 +1,5 @@
 name: CI
+# temporary: tests whether an app may push this file to a fork
 
 on:
   push:
