@@ -38,15 +38,17 @@ func (c *Client) Reviews(ctx context.Context, slug string, number int, each func
 }
 
 // WhyFailed is what GitHub shows about a failed check: a step that ran out of time, or the errors
-// its tools reported.
+// its tools reported. If that is only an exit code, the end of the log says more.
 func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (string, error) {
 	var out []string
+	var onlyCode bool
 	err := c.each(ctx, slug, fmt.Sprintf("check-runs/%d/annotations?", check), func(raw json.RawMessage) error {
 		var a gh.CheckRunAnnotation
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return err
 		}
 		if a.GetAnnotationLevel() == "failure" {
+			onlyCode = len(out) == 0 && strings.HasPrefix(a.GetMessage(), exitCode)
 			out = append(out, fmt.Sprintf("%s:%d %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))
 		}
 		return nil
@@ -54,7 +56,14 @@ func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (strin
 	if err != nil {
 		return "", fmt.Errorf("read why check %d of %s failed: %w", check, slug, err)
 	}
-	return clip(strings.Join(out, "\n"), whyFailed), nil
+	why := clip(strings.Join(out, "\n"), whyFailed)
+	if onlyCode {
+		// Logs can be gone for good, so events must not wait for them.
+		if log, err := c.jobLog(ctx, slug, check); err == nil {
+			why += "\nThe end of its log, printed by the code it ran:\n" + lastWords(log)
+		}
+	}
+	return why, nil
 }
 
 // each reads a list without the cache, which would keep every one of these addresses forever.
