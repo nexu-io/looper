@@ -23,7 +23,7 @@ import (
 // outcome is, for people and for the grader, and then the ledger as it was, which is all that the model
 // sees. To add one, add a file. Every run of the tests checks that the files still work.
 //
-//	LOOPER_BENCH=3 go test ./cmd/restate-looper -run TestBench -v
+//	LOOPER_BENCH=3 go test ./cmd/restate-looper -run TestBench -count=1 -v
 //
 // asks the model about each three times and has it graded. LOOPER_BENCH_POLICY names another looper.md
 // to compare. It spends model calls, one for the answer and one for the grade, and touches nothing else.
