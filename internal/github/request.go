@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -169,8 +170,10 @@ func (p *call) ownRun(ctx context.Context) error {
 		return p.elsewhere()
 	}
 	// A run from a fork does not say which pull request it belongs to, or into which branch.
-	same, _, err := p.writeGH.PullRequests.List(ctx, p.owner, p.repo, &gh.PullRequestListOptions{
-		State: "all", Head: pr.GetHead().GetUser().GetLogin() + ":" + pr.GetHead().GetRef(), ListOptions: gh.ListOptions{PerPage: 100},
+	same, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.PullRequest, *gh.Response, error) {
+		return p.writeGH.PullRequests.List(ctx, p.owner, p.repo, &gh.PullRequestListOptions{
+			State: "all", Head: pr.GetHead().GetUser().GetLogin() + ":" + pr.GetHead().GetRef(), ListOptions: at,
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("find who else has the commit of #%d: %w", p.number, err)

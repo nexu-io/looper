@@ -43,6 +43,11 @@ func (h *requestHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("base") != "" {
 			path += "?base=" + r.URL.Query().Get("base")
 		}
+		if _, more := h.reads[path+"?page=2"]; more && r.URL.Query().Get("page") == "2" {
+			path += "?page=2"
+		} else if more {
+			w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
+		}
 		answer, ok := h.reads[path]
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -205,7 +210,7 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 	}
 	// Another pull request from the same branch: with this commit the run may be its own.
 	for sha, want := range map[string]error{"abc": ErrRefused, "older": nil} {
-		h.reads["pulls"] = `[{"number":7,"head":{"sha":"abc"}},{"number":9,"state":"closed","head":{"sha":"` + sha + `"}}]`
+		h.reads["pulls"], h.reads["pulls?page=2"] = `[{"number":7,"head":{"sha":"abc"}}]`, `[{"number":9,"state":"closed","head":{"sha":"`+sha+`"}}]`
 		if _, err := c.RequestBefore(t.Context(), "o/r", 7, &Request{Method: "POST", Path: "actions/runs/40/approve"}); !errors.Is(err, want) {
 			t.Errorf("a run when #9 has %s: %v", sha, err)
 		}
