@@ -189,6 +189,25 @@ func (f *Fixer) Issue(slug string, now Status) int {
 	return issue
 }
 
+// AskedFor is what a review of a fix goes by, whatever its description leaves out: the issue, and
+// what the writer said about the latest commit. It is empty for other pull requests.
+func (c *Client) AskedFor(ctx context.Context, f *Fixer, slug string, pr *PR) (string, error) {
+	number := f.Issue(slug, Status{Pull: true, Base: pr.Base, Author: pr.Author, From: pr.HeadRepo + ":" + pr.HeadBranch})
+	if number == 0 {
+		return "", nil
+	}
+	owner, repo, _ := strings.Cut(slug, "/")
+	issue, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+	if err != nil {
+		return "", fmt.Errorf("get issue #%d: %w", number, err)
+	}
+	commit, _, err := c.gh.Repositories.GetCommit(ctx, owner, repo, pr.HeadSHA, nil)
+	if err != nil {
+		return "", fmt.Errorf("get commit %s: %w", pr.HeadSHA, err)
+	}
+	return fmt.Sprintf("Issue #%d: %s\n\n%s\n\nWhat its writer reported with the latest commit:\n%s", number, issue.GetTitle(), issue.GetBody(), commit.GetCommit().GetMessage()), nil
+}
+
 // Add puts a change of head, the latest commit of the fix of an issue, on top of it. GitHub refuses
 // if something else was added meanwhile.
 func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, body string, ch Change) (string, error) {

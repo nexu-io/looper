@@ -148,7 +148,7 @@ func (f *fake) FetchPR(context.Context, string, string, int) (*ghclient.PR, erro
 	if f.open {
 		state = "open"
 	}
-	return &ghclient.PR{State: state, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
+	return &ghclient.PR{State: state, AskedFor: "why " + f.head, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
 }
 
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
@@ -170,8 +170,8 @@ func (f *fake) loop() *Loop {
 			return j, 1, err
 		},
 		Review: Reviewer{Observer: f, Checkout: f.checkout, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
-			if req.Diff != "changes of "+req.HeadSHA {
-				f.t.Errorf("%q for %s", req.Diff, req.HeadSHA)
+			if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
+				f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
 			}
 			if err := f.cut(); err != nil {
 				return nil, 0, err
@@ -1131,6 +1131,7 @@ func TestAnAcceptedRequestIsNotSentAgain(t *testing.T) {
 						return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: "looper"}, nil
 					}
 					var sent, looked time.Time
+					again := 0
 					f.judge = func(m ledger.Matter, n int, prompt string) (Judgment, error) {
 						switch {
 						case m != pr: // somebody else wants something too
@@ -1139,11 +1140,13 @@ func TestAnAcceptedRequestIsNotSentAgain(t *testing.T) {
 							return review(""), nil
 						case n == 2:
 							return Judgment{Steps: []Step{ask(path)}}, nil
+						case !strings.Contains(prompt, "GitHub gave no answer") || !strings.Contains(prompt, path):
+							t.Error("does not know that it may have happened, or what")
 						case looked.IsZero():
 							looked = time.Now()
-							if !strings.Contains(prompt, "GitHub gave no answer") {
-								t.Error("does not know that it may have happened")
-							}
+							return Judgment{NextCheckMinutes: 30}, nil // GitHub does not show it yet
+						default:
+							again++
 						}
 						return Judgment{}, nil
 					}
@@ -1191,6 +1194,9 @@ func TestAnAcceptedRequestIsNotSentAgain(t *testing.T) {
 					}
 					pass(time.Hour)
 					stop()
+					if again == 0 {
+						t.Error("did not look a second time")
+					}
 					if looked.Before(sent.Add(l.Retry)) {
 						t.Errorf("looked again after %s", looked.Sub(sent))
 					}

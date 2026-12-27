@@ -132,6 +132,9 @@ func request(step loop.Step) *ghclient.Request {
 
 func (w world) FetchPR(ctx context.Context, owner, repo string, number int) (*ghclient.PR, error) {
 	pr, err := w.Client.FetchPR(ctx, owner, repo, number)
+	if err == nil {
+		pr.AskedFor, err = w.AskedFor(ctx, w.fixer, owner+"/"+repo, pr)
+	}
 	return pr, final(err)
 }
 

@@ -191,3 +191,34 @@ func TestWhatBecameOfAnEarlierFix(t *testing.T) {
 		hub.Close()
 	}
 }
+
+// Whoever reviews a fix reads the issue and the last report themselves, not only the description.
+func TestWhatAFixWasAskedFor(t *testing.T) {
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/o/r/issues/7":
+			_, _ = io.WriteString(w, `{"title":"It breaks","body":"It must also work offline."}`)
+		case "/repos/o/r/commits/B":
+			_, _ = io.WriteString(w, `{"commit":{"message":"Go on\n\nAll 12 tests passed."}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hub.Close()
+	c, err := NewClient(ClientConfig{BaseURL: hub.URL + "/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Fixer{login: "fixer[bot]", into: map[string]string{"o/r": "main"}}
+	pr := &PR{HeadRepo: "o/r", PRState: PRState{Author: "fixer[bot]", Base: "main", HeadBranch: "looper/fix-7", HeadSHA: "B"}}
+	got, err := c.AskedFor(t.Context(), f, "o/r", pr)
+	if err != nil || !strings.Contains(got, "It must also work offline.") || !strings.Contains(got, "All 12 tests passed.") {
+		t.Fatal(got, err)
+	}
+	pr.Author = "ann"
+	for _, f := range []*Fixer{f, nil} {
+		if got, err := c.AskedFor(t.Context(), f, "o/r", pr); got != "" || err != nil {
+			t.Fatal(got, err)
+		}
+	}
+}
