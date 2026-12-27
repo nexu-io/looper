@@ -112,8 +112,12 @@ func (w world) Before(ctx context.Context, m ledger.Matter, step loop.Step) (str
 	return before, final(err)
 }
 
-func (w world) Act(ctx context.Context, m ledger.Matter, now loop.State, step loop.Step) (string, error) {
-	did, err := w.Request(ctx, m.Repo, m.Number, now.Head, now.Base, request(step))
+func (w world) Act(ctx context.Context, m ledger.Matter, now loop.State, step loop.Step, still func() error) (string, error) {
+	r := request(step)
+	if r != nil {
+		r.Still = still
+	}
+	did, err := w.Request(ctx, m.Repo, m.Number, now.Head, now.Base, r)
 	return did, final(err)
 }
 

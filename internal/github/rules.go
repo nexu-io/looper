@@ -82,7 +82,7 @@ func init() {
 
 		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).own, about: "only your own"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/merge", fields: "body", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit with body as its words and puts it into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
+		{on: "pull", method: "PUT", path: "pulls/{n}/merge", fields: "body", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit with body as its words and puts it into the merge queue, which refuses it until the checks have passed"},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/merge", before: aPull, needs: Branch, instead: (*call).cancelMerge, about: "takes that back as long as it is not merged"},
 		{on: "pull", method: "PATCH", path: "pulls/{n}", fields: "base", before: aPull, check: (*call).notPending, about: "not while a merge is pending; needs a new review afterwards"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/draft", before: aPull, mutation: `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){clientMutationId}}`},
@@ -164,6 +164,9 @@ type Request struct {
 	Path   string `json:"path"`
 	Fields string `json:"fields"`         // a JSON object, or empty
 	Text   string `json:"text,omitempty"` // the field body, which people read
+
+	// Still is asked by a merge at the last moment: does what allowed it still hold?
+	Still func() error `json:"-"`
 }
 
 // call is a request that a rule allows.
@@ -318,7 +321,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		return false
 	case path == "": // GraphQL, only in these exact words
 		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryUses || in.Query == queryMerge || in.Query == queryAgreed ||
-			mayMerge && slices.Contains([]string{mutEnqueue, mutAutoMerge, mutDequeue, mutNoAuto}, in.Query) ||
+			mayMerge && slices.Contains([]string{mutEnqueue, mutDequeue, mutNoAuto}, in.Query) ||
 			slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == in.Query }))
 	case path == "check-runs":
 		return req.Method == http.MethodPost && mayMerge

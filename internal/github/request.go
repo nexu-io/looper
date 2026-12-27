@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -167,6 +168,20 @@ func (p *call) ownRun(ctx context.Context) error {
 	if run["head_sha"] != pr.GetHead().GetSHA() || run["event"] != "pull_request" ||
 		run["head_branch"] != pr.GetHead().GetRef() || from["full_name"] != pr.GetHead().GetRepo().GetFullName() {
 		return p.elsewhere()
+	}
+	// A run from a fork does not say which pull request it belongs to, or into which branch.
+	same, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.PullRequest, *gh.Response, error) {
+		return p.writeGH.PullRequests.List(ctx, p.owner, p.repo, &gh.PullRequestListOptions{
+			State: "all", Head: pr.GetHead().GetUser().GetLogin() + ":" + pr.GetHead().GetRef(), ListOptions: at,
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("find who else has the commit of #%d: %w", p.number, err)
+	}
+	for _, other := range same {
+		if other.GetNumber() != p.number && other.GetHead().GetSHA() == pr.GetHead().GetSHA() {
+			return fmt.Errorf("%w: #%d has the same branch and commit, so the run may belong to that one; a person has to decide", ErrRefused, other.GetNumber())
+		}
 	}
 	return nil
 }

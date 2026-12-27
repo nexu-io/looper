@@ -240,6 +240,18 @@ func TestHear(t *testing.T) {
 	if got := hear(); len(got) != 5 || len(*woken) != 3 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return f.Kind == "review-edited" && strings.HasSuffix(f.Text, "not fine") }) {
 		t.Fatal(got, *woken)
 	}
+	// Words that were taken back come again. Its event, late, says nothing new.
+	const again = `{"id":2,"state":"DISMISSED","body":"not fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`
+	for _, now := range []string{strings.Replace(again, "not fine", "fine", 1), again} {
+		src.reviews[0] = now
+		hear()
+	}
+	if _, err := c.Receive("pull_request_review", "again", []byte(`{"action":"edited","sender":{"login":"ann"},"pull_request":{"number":3},"repository":{"full_name":"nexu-io/looper"},"review":`+again+`}`), at); err != nil {
+		t.Fatal(err)
+	}
+	if got := hear(); len(got) != 7 || len(*woken) != 5 || !strings.HasSuffix(got[6].Text, "\nnot fine") {
+		t.Fatal(got, *woken)
+	}
 }
 
 func TestCatchUp(t *testing.T) {

@@ -30,8 +30,9 @@ type World interface {
 	Needs(m ledger.Matter, step Step) (ghclient.Needs, error)
 	// Before describes what the step will change and GitHub will not remember, so it can be undone.
 	Before(ctx context.Context, m ledger.Matter, step Step) (string, error)
-	// Act carries out a public step. now is the state it was checked against.
-	Act(ctx context.Context, m ledger.Matter, now State, step Step) (string, error)
+	// Act carries out a public step. now is the state it was checked against. A merge asks still
+	// right before it is submitted.
+	Act(ctx context.Context, m ledger.Matter, now State, step Step, still func() error) (string, error)
 }
 
 // State is what a step depends on.
@@ -168,24 +169,36 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case needs == ghclient.Branch: // taking a merge back must never wait for tomorrow
 		return l.actInPublic(m, id, now, step, math.MaxInt)
 	case needs == ghclient.Reviewed:
-		// Somebody may have objected since this was decided, even a moment ago.
-		if err = l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err == nil {
-			st, err = l.load(m)
-		}
-		if errors.Is(err, ErrFinal) {
-			return notDone("could not read what people said: %v", err), nil
-		}
-		if err != nil {
+		if err := l.mayStillMerge(m, now); errors.Is(err, ErrFinal) {
+			return notDone("%v", err), nil
+		} else if err != nil {
 			return ledger.Fact{}, err
-		}
-		if slices.ContainsFunc(st.news, st.wakes) { // which wakes the model already
-			return notDone("something else happened since this was decided"), nil
-		}
-		if missing, err := l.reviewMissing(m, now); err != nil || missing != "" {
-			return notDone("%s", missing), err
 		}
 	}
 	return l.actInPublic(m, id, now, step, l.PublicPerDay)
+}
+
+// mayStillMerge is asked before approving and again before submitting the merge: somebody may have
+// objected since this was decided, even a moment ago.
+func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
+	st, err := l.load(m)
+	if err != nil {
+		return err
+	}
+	if err := l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err != nil {
+		return fmt.Errorf("read what people said: %w", err)
+	}
+	if st, err = l.load(m); err != nil {
+		return err
+	}
+	if slices.ContainsFunc(st.news, st.wakes) { // which wakes the model already
+		return fmt.Errorf("%w: something else happened since this was decided", ErrFinal)
+	}
+	missing, err := l.reviewMissing(m, now)
+	if err == nil && missing != "" {
+		err = fmt.Errorf("%w: %s", ErrFinal, missing)
+	}
+	return err
 }
 
 // fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
@@ -280,7 +293,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step, lim
 	if !reserved {
 		return notDone("today's limit for public steps is reached"), nil
 	}
-	outcome, err := l.World.Act(l.ctx, m, now, step)
+	outcome, err := l.World.Act(l.ctx, m, now, step, func() error { return l.mayStillMerge(m, now) })
 	if errors.Is(err, ErrFinal) {
 		return refused(err), nil
 	}

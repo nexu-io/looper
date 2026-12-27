@@ -133,11 +133,11 @@ func (it *eventItem) comment(kind string, edited bool) ledger.Fact {
 	return f
 }
 
-// review is one version of a review. GitHub does not say when it was edited, so its words tell versions apart.
+// review is what a review says. GitHub does not say when it was edited; add tells versions apart.
 func (it *eventItem) review(edited bool) ledger.Fact {
 	f := ledger.Fact{ID: fmt.Sprintf("review-%d", it.ID), Kind: "review-submitted", By: it.User.Login, At: it.SubmittedAt, Link: it.Link, Commit: it.CommitID, Text: strings.TrimSpace(strings.ToLower(it.State) + "\n" + it.Body)}
 	if edited {
-		f.ID, f.Kind = fmt.Sprintf("%s-%x", f.ID, sha256.Sum256([]byte(it.Body)))[:len(f.ID)+9], "review-edited"
+		f.Kind = "review-edited"
 	}
 	return f
 }
@@ -265,6 +265,18 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 
 func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) {
 	f.Source = "github"
+	if f.Kind == "review-edited" {
+		// Old words can come back and count again, so a version is known by what it follows.
+		last, err := c.version(m, f.ID)
+		if err != nil {
+			return false, err
+		}
+		_, before, _ := strings.Cut(last.Text, "\n")
+		if _, now, _ := strings.Cut(ledger.HideSecrets(f.Text), "\n"); last.ID != "" && now == before { // whether it still counts is no new word
+			return false, nil
+		}
+		f.ID += fmt.Sprintf("-%x", sha256.Sum256([]byte(last.ID+"\n"+f.Text)))[:9]
+	}
 	// An issue Looper opened gets somebody to look after it, like any other, and somebody learns
 	// how a merge it started went.
 	f.Quiet = quiet || c.self != "" && f.By == c.self && !slices.Contains([]string{"opened", "merged", "pull-request.dequeued"}, f.Kind)
@@ -323,13 +335,10 @@ func (c *channel) reviews(ctx context.Context, source changeSource, m ledger.Mat
 		}
 		f := it.review(false)
 		known, err := c.version(m, f.ID)
-		if err != nil || known == "" && it.SubmittedAt.Before(since) {
+		if err != nil || known.ID == "" && it.SubmittedAt.Before(since) {
 			return err
 		}
-		if _, before, _ := strings.Cut(known, "\n"); known != "" {
-			if _, now, _ := strings.Cut(ledger.HideSecrets(f.Text), "\n"); now == before { // whether it still counts is no new word
-				return nil
-			}
+		if known.ID != "" {
 			f = it.review(true)
 		}
 		_, err = c.add(m, f, quiet(f))
@@ -365,7 +374,7 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 				return err
 			}
 			// The time also moves without an edit, when a draft of a review is submitted.
-			if edited := it.UpdatedAt.After(it.CreatedAt); !edited || known != ledger.HideSecrets(first.Text) {
+			if edited := it.UpdatedAt.After(it.CreatedAt); !edited || known.Text != ledger.HideSecrets(first.Text) {
 				facts = append(facts, it.comment(kind, edited))
 			}
 		}
@@ -412,19 +421,18 @@ func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err
 	return out, nil
 }
 
-// version is what a comment says as far as the ledger knows, or "".
-func (c *channel) version(m ledger.Matter, id string) (string, error) {
+// version is the last version of a comment or review that the ledger knows, if any.
+func (c *channel) version(m ledger.Matter, id string) (ledger.Fact, error) {
 	entries, err := c.ledger.Entries(m)
 	if err != nil {
-		return "", err
+		return ledger.Fact{}, err
 	}
 	for _, e := range slices.Backward(entries) {
 		if e.ID == id || strings.HasPrefix(e.ID, id+"-") {
-			f, err := c.ledger.Read(m, e)
-			return f.Text, err
+			return c.ledger.Read(m, e)
 		}
 	}
-	return "", nil
+	return ledger.Fact{}, nil
 }
 
 // latest returns a matter's newest fact of these kinds, or an empty one.
