@@ -139,6 +139,7 @@ const (
 	snapshotFiles   = 40
 	allFiles        = 300
 	snapshotComment = 10
+	whyFailed       = 4000 // characters
 )
 
 func clip(s string, n int) string {

@@ -48,6 +48,7 @@ const (
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
 	kindNotDone      = "not-done"
+	kindRefused      = "refused"  // by the rules or by GitHub; judged again, once for each reason
 	kindMovedOn      = "moved-on" // overtaken by events, unanswered or declined; the matter is judged again
 	kindReviewAsked  = "review-asked"
 	kindReviewRun    = "review-run" // written before paying for it

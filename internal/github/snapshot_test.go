@@ -67,3 +67,24 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		t.Errorf("a fork's branch with the same name is not a stack: %+v", fork)
 	}
 }
+
+func TestWhyFailed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/o/r/check-runs/5/annotations" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `[{"path":".github","start_line":1,"annotation_level":"warning","message":"near its budget"},{"path":".github","start_line":15,"annotation_level":"failure","message":"timed out"}]`)
+	}))
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.WhyFailed(context.Background(), "o/r", 5); err != nil || got != ".github:15 timed out" {
+		t.Fatal(got, err)
+	}
+	if _, err := c.WhyFailed(context.Background(), "o/r", 6); !Final(err) {
+		t.Fatal(err)
+	}
+}

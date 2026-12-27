@@ -37,6 +37,26 @@ func (c *Client) Reviews(ctx context.Context, slug string, number int, each func
 	return nil
 }
 
+// WhyFailed is what GitHub shows about a failed check: a step that ran out of time, or the errors
+// its tools reported.
+func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (string, error) {
+	var out []string
+	err := c.each(ctx, slug, fmt.Sprintf("check-runs/%d/annotations?", check), func(raw json.RawMessage) error {
+		var a gh.CheckRunAnnotation
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return err
+		}
+		if a.GetAnnotationLevel() == "failure" {
+			out = append(out, fmt.Sprintf("%s:%d %s", a.GetPath(), a.GetStartLine(), a.GetMessage()))
+		}
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("read why check %d of %s failed: %w", check, slug, err)
+	}
+	return clip(strings.Join(out, "\n"), whyFailed), nil
+}
+
 // each reads a list without the cache, which would keep every one of these addresses forever.
 func (c *Client) each(ctx context.Context, slug, path string, each func(raw json.RawMessage) error) error {
 	all, err := pages(math.MaxInt, func(at gh.ListOptions) (items []json.RawMessage, resp *gh.Response, err error) {

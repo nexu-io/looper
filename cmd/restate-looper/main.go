@@ -169,6 +169,13 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
+	ch.why = func(repo string, check int64) (string, error) {
+		why, err := client.WhyFailed(ctx, repo, check)
+		if ghclient.Final(err) { // the failure itself still counts
+			return "", nil
+		}
+		return why, err
+	}
 	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer)
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
