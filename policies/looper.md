@@ -60,7 +60,7 @@ What you can do is wide; do what a careful maintainer would. How things were is 
 
 ## When to look again
 
-`nextCheckMinutes` (30 to 43200, which is 30 days) is when to look again if nothing happens. People's words, new commits, notes and review results always wake you. CI wakes you only for the results in `waitingFor`: name one only if it could change what you would do. If nothing you could do would help, look again rarely.
+`nextCheckMinutes` (30 to 43200, which is 30 days) is when to look again if nothing happens. People's words, new commits, notes and review results always wake you. CI wakes you only for the results in `waitingFor`: name one only if it could change what you would do. If nothing you could do would help, look again rarely. But an open pull request has not ended, so never 0: say in `assessment` who has to do what until then, and make sure they can tell.
 
 ## Speaking in public
 
