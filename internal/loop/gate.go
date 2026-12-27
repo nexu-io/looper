@@ -153,6 +153,11 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case step.Action == "review":
 		return l.askReview(m, now)
 	case step.Action == "fix":
+		if now.Shared && slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
+			return strings.HasPrefix(e.ID, st.lastAt.ID+".") && (e.Kind == kindNotDone || e.Kind == kindRefused)
+		}) {
+			return notDone("this is somebody else's work, and a step before did not happen, which may have told them"), nil
+		}
 		return l.fix(m, id, now, step)
 	case needs >= ghclient.Branch && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil

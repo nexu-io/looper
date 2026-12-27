@@ -26,33 +26,33 @@ var (
 
 // fake is GitHub and the model. What it did survives a restart of the loop.
 type fake struct {
-	t       *testing.T
-	l       *ledger.Ledger
-	mu      sync.Mutex
-	open    bool
-	head    string
-	actOff  bool
-	base    string
-	draft   bool
-	issue   bool           // it is no pull request
-	unheard []ledger.Fact  // on GitHub, but no event has told it yet
-	agreed  string         // the commit a person approves
-	noMerge bool           // people merge into this branch
-	mayFix  bool           // a change can be written for it
-	acted   []string       // path@commit
-	posted  map[string]int // matter and text -> how often
-	paid    int            // reviews that were run
-	reading time.Duration  // how long a review takes
-	readers int            // reviews running now
-	most    int            // reviews that ran at the same time
-	asked   map[ledger.Matter][]string
-	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
-	review  func() (*codexrpc.Opinion, error)
-	during  func() // while the pull request is being read
-	approve func() // while a merge approves, before it is submitted
-	down    bool   // GitHub does not answer
-	policy  string
-	cut     func() error
+	t              *testing.T
+	l              *ledger.Ledger
+	mu             sync.Mutex
+	open           bool
+	head           string
+	actOff         bool
+	base           string
+	draft          bool
+	issue          bool           // it is no pull request
+	unheard        []ledger.Fact  // on GitHub, but no event has told it yet
+	agreed         string         // the commit a person approves
+	noMerge        bool           // people merge into this branch
+	mayFix, shared bool           // a change can be written for it
+	acted          []string       // path@commit
+	posted         map[string]int // matter and text -> how often
+	paid           int            // reviews that were run
+	reading        time.Duration  // how long a review takes
+	readers        int            // reviews running now
+	most           int            // reviews that ran at the same time
+	asked          map[ledger.Matter][]string
+	judge          func(m ledger.Matter, nth int, prompt string) (Judgment, error)
+	review         func() (*codexrpc.Opinion, error)
+	during         func() // while the pull request is being read
+	approve        func() // while a merge approves, before it is submitted
+	down           bool   // GitHub does not answer
+	policy         string
+	cut            func() error
 }
 
 func newFake(t *testing.T) *fake {
@@ -89,7 +89,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -682,6 +682,52 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				cancel()
 				l.Wait()
 				if runs != tc.runs || f.judgments() != tc.judged || f.count(pr, tc.want) != 1 {
+					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+// Nobody finds a commit in their branch that they were not told about.
+func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
+	for name, tc := range map[string]struct {
+		theirs  bool
+		perDay  int
+		comment Step
+		runs    int
+	}{
+		"told":                 {true, 5, say("I finish this"), 1},
+		"refused":              {true, 5, ask("impossible"), 0},
+		"no more steps today":  {true, 0, say("I finish this"), 0},
+		"Looper's own, untold": {false, 5, ask("impossible"), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.mayFix, f.shared = true, tc.theirs
+				f.judge = func(_ ledger.Matter, nth int, _ string) (Judgment, error) {
+					if nth > 1 {
+						return Judgment{}, nil
+					}
+					return Judgment{Steps: []Step{tc.comment, {Action: "fix"}}}, nil
+				}
+				l, runs := f.loop(), 0
+				l.PublicPerDay = tc.perDay
+				l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+					runs++
+					return true, "added", nil
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				f.add(l, pr, "c1", "comment", "")
+				time.Sleep(time.Hour / 2)
+				cancel()
+				l.Wait()
+				if runs != tc.runs {
 					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
 				}
 			})
