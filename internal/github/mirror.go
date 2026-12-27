@@ -103,7 +103,7 @@ func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, hea
 	m := &Merge{Head: head, Target: strings.TrimSpace(target), bare: bare, remote: c.Remote}
 	out, err := git(ctx, "--git-dir", bare, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", m.Head, m.Target)
 	list := strings.Split(strings.TrimRight(out, "\x00"), "\x00") // the tree, then the files
-	if err != nil && exitCode(err) != 1 {                         // 1 says that there are conflicts
+	if failed(err) {
 		return nil, err
 	}
 	m.Conflicts = list[1:]
@@ -130,7 +130,7 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 	for i, from := range []string{tree, m.Head, m.Target} {
 		seen[i] = map[string]int{}
 		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, files...)...)
-		if err != nil && exitCode(err) != 1 { // 1 says that there are none
+		if failed(err) {
 			return err
 		}
 		for _, line := range strings.Split(out, "\n") {
@@ -146,12 +146,10 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 	return nil
 }
 
-func exitCode(err error) int {
+// failed leaves out the 1 that git exits with to say that there are conflicts, or that it found nothing.
+func failed(err error) bool {
 	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return exit.ExitCode()
-	}
-	return -1
+	return err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1)
 }
 
 func (m *Merge) commit(ctx context.Context, tree, author, message string) (string, error) {
