@@ -20,9 +20,13 @@ func TestPatrol(t *testing.T) {
 		l, stop := f.run()
 		defer stop()
 		var lists []string
+		var during func()
 		notes, fails := []PatrolNote{{To: []int{8, 7, 99, 7}, Text: "both wait for the same person"}, {To: []int{99}, Text: "nobody there"}}, error(nil)
 		l.Patrol = func(_ context.Context, _ ledger.Matter, list string) ([]PatrolNote, int64, error) {
 			lists = append(lists, list)
+			if during != nil {
+				during()
+			}
 			return notes, 5, fails
 		}
 		other := ledger.Matter{Repo: "o/r", Number: 8}
@@ -68,6 +72,18 @@ func TestPatrol(t *testing.T) {
 		look("p6")
 		if len(lists) != 3 {
 			t.Fatal("nothing was concluded since")
+		}
+
+		f.add(l, pr, "c4", "comment", "more")
+		pass(time.Minute)
+		during = func() { f.add(l, other, "c5", "comment", "more"); time.Sleep(time.Minute) }
+		look("p7")
+		pass(time.Minute)
+		during = nil
+		pass(patrolEvery)
+		look("p8")
+		if len(lists) != 5 {
+			t.Fatalf("%d lists: what was concluded during a patrol is news for the next", len(lists))
 		}
 	})
 }

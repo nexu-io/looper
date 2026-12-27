@@ -27,18 +27,18 @@ type PatrolNote struct {
 // after one does not see what many share. It rides on a look at the repository, at most every four hours
 // and only if there is something new. All it can do is leave notes. They wake nobody and stop no merge.
 func (l *Loop) patrol(repo ledger.Matter, st *state) error {
-	now, last := time.Now(), time.Time{}
+	now, last, saw := time.Now(), time.Time{}, time.Time{} // last ended then, and knows what came before saw
 	var said strings.Builder
 	for _, e := range st.entries {
 		if e.Kind != kindPatrol {
 			continue
 		}
-		last = e.Seen
-		if now.Sub(e.Seen) < patrolWindow {
-			f, err := l.Ledger.Read(repo, e)
-			if err != nil {
-				return err
-			}
+		f, err := l.Ledger.Read(repo, e)
+		if err != nil {
+			return err
+		}
+		last, saw = e.Seen, f.At
+		if now.Sub(last) < patrolWindow {
 			fmt.Fprintf(&said, "%s\n%s\n", e.Seen.Format("01-02 15:04"), f.Text)
 		}
 	}
@@ -62,7 +62,7 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 		}
 		if about != "" {
 			list.WriteString(about)
-			listed[m.Number], news = true, news || judged.After(last)
+			listed[m.Number], news = true, news || judged.After(saw)
 		}
 	}
 	if !news || len(listed) < 2 {
@@ -86,8 +86,11 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 				continue
 			}
 			m := ledger.Matter{Repo: repo.Repo, Number: number}
-			err = errors.Join(err, l.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: kindNote, Quiet: true,
-				Text: "From a look at what all matters concluded, which knows no more than that:\n" + n.Text}))
+			if failed := l.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: kindNote, Quiet: true,
+				Text: "From a look at what all matters concluded, which knows no more than that:\n" + n.Text}); failed != nil {
+				err = errors.Join(err, failed)
+				continue
+			}
 			at = append(at, fmt.Sprintf("#%d", number))
 		}
 		if len(at) > 0 {
@@ -96,7 +99,7 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 		}
 	}
 	fmt.Printf("[loop] %s: patrol of %d matters -> %d findings, %d tokens\n", repo, len(listed), left, tokens)
-	return errors.Join(err, l.record(repo, ledger.Fact{ID: id, Kind: kindPatrol, Quiet: true, Text: fmt.Sprintf("%d matters, %d tokens\n%s", len(listed), tokens, &found)}))
+	return errors.Join(err, l.record(repo, ledger.Fact{ID: id, Kind: kindPatrol, At: now.UTC(), Quiet: true, Text: fmt.Sprintf("%d matters, %d tokens\n%s", len(listed), tokens, &found)}))
 }
 
 // concluded is what the last judgment of a matter says, shortened, and the last thing that went wrong.
