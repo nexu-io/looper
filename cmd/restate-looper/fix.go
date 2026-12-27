@@ -83,10 +83,16 @@ func (w world) fix(checkouts *ghclient.Checkouts, codex *codexrpc.Client, polici
 		case w.fixer == nil:
 			return true, fmt.Sprintf("only recorded as a proposal:\n%s\n\n%s\n\n%s", fix.Title, fix.Body, ch.Diff), nil
 		case now.Pull:
+			// Writing takes minutes. Somebody may have closed it or sent it elsewhere meanwhile.
+			if latest, err := w.Status(ctx, owner, repo, m.Number); err != nil || latest.Head != commit || !w.mayFix(m.Repo, latest) {
+				return false, "no change: the pull request is not as it was when this began", err
+			}
 			sha, err := w.fixer.Add(ctx, m.Repo, req.Number, commit, fix.Title, fix.Body, ch)
 			return err == nil, "added commit " + sha, err
 		}
-		link, err := w.fixer.Open(ctx, m.Repo, m.Number, commit, fix.Title, fix.Body, ch)
+		// Whoever reviews it sees what was asked for, not only what the writer says was done.
+		body := fmt.Sprintf("%s\n\n## What was asked for\n\n%s", fix.Body, brief)
+		link, err := w.fixer.Open(ctx, m.Repo, m.Number, commit, fix.Title, body, ch)
 		return err == nil, "opened " + link, err
 	}
 }

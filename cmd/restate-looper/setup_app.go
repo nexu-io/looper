@@ -42,9 +42,18 @@ func runSetupApp(args []string) error {
 	fs.StringVar(&s.callbackURL, "callback-url", "", "Where your browser reaches this program, if not at http://127.0.0.1:<port>/callback")
 	fs.BoolVar(&s.fixer, "fixer", false, "Create the App that only opens pull requests with fixes (serve --fix-as); needs no --webhook-url")
 	fs.IntVar(&s.port, "port", 18990, "Local port to listen on")
-	fs.StringVar(&s.out, "out", ghclient.DefaultAppPath(), "Where to save the App's credentials")
+	fs.StringVar(&s.out, "out", "", "Where to save the App's credentials, a new file (default "+ghclient.DefaultAppPath()+", or "+ghclient.DefaultFixerPath()+" with --fixer)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if s.out == "" {
+		s.out = ghclient.DefaultAppPath()
+		if s.fixer {
+			s.out = ghclient.DefaultFixerPath()
+		}
+	}
+	if _, err := os.Lstat(s.out); err == nil { // before GitHub makes an App whose key has no place
+		return fmt.Errorf("%s exists already; move it away or choose another --out", s.out)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

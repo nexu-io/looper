@@ -135,11 +135,20 @@ func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title,
 		return "", fmt.Errorf("make the branch %s: %w", branch, err)
 	}
 	body = fmt.Sprintf("Fixes #%d\n\n%s", issue, body)
-	pr, _, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
-	if err != nil {
-		return "", fmt.Errorf("open a pull request for %s: %w", branch, err)
+	for wait := time.Second; ; wait *= 4 { // or the branch would be left without one
+		pr, resp, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
+		if err == nil {
+			return pr.GetHTMLURL(), nil
+		}
+		if wait > 16*time.Second || resp != nil && resp.StatusCode < 500 {
+			return "", fmt.Errorf("the branch %s is there, but not its pull request: %w", branch, err)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(wait):
+		}
 	}
-	return pr.GetHTMLURL(), nil
 }
 
 // Issue is the issue that a pull request of this Fixer's fixes, or 0 if the pull request is not its own.
@@ -147,7 +156,11 @@ func (f *Fixer) Issue(slug string, now Status) int {
 	if f == nil || !now.Pull || now.Author != f.login {
 		return 0
 	}
-	number, _ := strings.CutPrefix(now.From, slug+":"+fixBranch)
+	from, branch, _ := strings.Cut(now.From, ":")
+	number, ours := strings.CutPrefix(branch, fixBranch)
+	if !ours || !strings.EqualFold(from, slug) || now.Base != f.into[strings.ToLower(slug)] {
+		return 0
+	}
 	issue, _ := strconv.Atoi(number)
 	return issue
 }

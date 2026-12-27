@@ -62,6 +62,9 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
 		default:
+			if path == "pulls" && sent[path] == "" { // the branch is there already, so this must not be the end
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 			sent[path] = string(raw)
 			_, _ = io.WriteString(w, `{"sha":"made","html_url":"https://github.com/O/r/pull/9"}`)
 		}
@@ -110,11 +113,13 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 		}
 	}
 	for now, want := range map[Status]int{
-		{Pull: true, Author: "fixer[bot]", From: "O/r:looper/fix-7"}:    7,
-		{Pull: true, Author: "somebody", From: "O/r:looper/fix-7"}:      0,
-		{Pull: true, Author: "fixer[bot]", From: "else/r:looper/fix-7"}: 0,
-		{Pull: true, Author: "fixer[bot]", From: "O/r:something-else"}:  0,
-		{Author: "fixer[bot]", From: "O/r:looper/fix-7"}:                0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:    7,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "o/R:looper/fix-7"}:    7, // GitHub keeps the case, the ledger does not
+		{Pull: true, Base: "release", Author: "fixer[bot]", From: "O/r:looper/fix-7"}: 0,
+		{Pull: true, Base: "main", Author: "somebody", From: "O/r:looper/fix-7"}:      0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "else/r:looper/fix-7"}: 0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:Looper/fix-7"}:    0,
+		{Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:                0,
 	} {
 		if got := f.Issue("O/r", now); got != want {
 			t.Errorf("%+v: %d", now, got)
