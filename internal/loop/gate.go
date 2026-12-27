@@ -83,11 +83,23 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 		f.Quiet = f.Kind != kindMovedOn
 	}
 	f.ID, f.Text = id, step.Action+": "+f.Text
+	if f.Kind == kindRefused {
+		// The model can often put it right once it reads why. The same answer again changes nothing.
+		before, err := l.facts(m, kindRefused)
+		if err != nil {
+			return err
+		}
+		f.Quiet = slices.ContainsFunc(before, func(b ledger.Fact) bool { return b.Text == ledger.HideSecrets(f.Text) })
+	}
 	return l.record(m, f)
 }
 
 func notDone(format string, a ...any) ledger.Fact {
 	return ledger.Fact{Kind: kindNotDone, Text: fmt.Sprintf(format, a...)}
+}
+
+func refused(err error) ledger.Fact {
+	return ledger.Fact{Kind: kindRefused, Text: fmt.Sprintf("failed: %v", err)}
 }
 
 // do is the gate. It returns the outcome as a fact. An error means there is no outcome yet: the
@@ -108,7 +120,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		}
 		var err error
 		if needs, err = l.World.Needs(m, step); err != nil {
-			return notDone("%v", err), nil
+			return refused(err), nil
 		}
 		tried, unclear, err := l.before(m, st, id)
 		if err != nil {
@@ -253,7 +265,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step, lim
 		var before string
 		before, err = l.World.Before(l.ctx, m, step)
 		if errors.Is(err, ErrFinal) {
-			return notDone("failed: %v", err), nil
+			return refused(err), nil
 		}
 		if err != nil {
 			return ledger.Fact{}, err
@@ -270,7 +282,7 @@ func (l *Loop) actInPublic(m ledger.Matter, id string, now State, step Step, lim
 	}
 	outcome, err := l.World.Act(l.ctx, m, now, step)
 	if errors.Is(err, ErrFinal) {
-		return notDone("failed: %v", err), nil
+		return refused(err), nil
 	}
 	if err != nil {
 		return ledger.Fact{}, errors.Join(errUnsure, err)

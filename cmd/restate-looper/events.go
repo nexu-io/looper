@@ -29,7 +29,8 @@ type channel struct {
 	repos  map[string]bool // lowercase owner/repo
 	runIn  string          // lowercase owner/repo where reviews run code, on a branch of its own
 	wake   func(ledger.Matter) error
-	pushed func(repo, ref, sha, by string) error // told about every push
+	pushed func(repo, ref, sha, by string) error          // told about every push
+	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -63,6 +64,7 @@ type eventItem struct {
 }
 
 type checkItem struct {
+	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
@@ -242,6 +244,13 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 		return false, nil // a review ran code there and read the result itself
 	}
 	numbers, f := p.facts(event, guid, at)
+	if p.CheckRun != nil && f.Kind == "ci-failed" && c.why != nil {
+		why, err := c.why(repo, p.CheckRun.ID)
+		if err != nil {
+			return false, err
+		}
+		f.Text = strings.TrimSpace(f.Text + "\n" + why)
+	}
 	if len(numbers) == 0 {
 		numbers = []int{0}
 	}

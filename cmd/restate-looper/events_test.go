@@ -363,3 +363,28 @@ func TestEventsThatRepeatOthers(t *testing.T) {
 		t.Error("a failure was forgotten instead of tried again")
 	}
 }
+
+// A failed check is recorded with its reason, and not before GitHub could be asked for it.
+func TestAFailedCheckSaysWhy(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestChannel(t)
+	down := errors.New("502")
+	c.why = func(repo string, check int64) (string, error) {
+		return fmt.Sprintf("%s %d timed out", repo, check), down
+	}
+	receive := func(conclusion string) error {
+		_, err := c.Receive("check_run", conclusion, fmt.Appendf(nil, `{"action":"completed","check_run":{"id":5,"name":"test","status":"completed","conclusion":%q},"repository":{"full_name":%q}}`, conclusion, slug), time.Now())
+		return err
+	}
+	if err := receive("failure"); !errors.Is(err, down) || len(factsOf(t, c, 0)) != 0 {
+		t.Fatal(err, factsOf(t, c, 0))
+	}
+	down = nil
+	if err := errors.Join(receive("failure"), receive("success")); err != nil {
+		t.Fatal(err)
+	}
+	got := factsOf(t, c, 0)
+	if len(got) != 2 || got[0].Text != "check_run test completed failure\n"+slug+" 5 timed out" || strings.Contains(got[1].Text, "timed out") {
+		t.Fatal(got)
+	}
+}

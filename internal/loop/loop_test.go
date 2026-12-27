@@ -1209,3 +1209,31 @@ func (u *unsure) Act(ctx context.Context, m ledger.Matter, now State, s Step) (s
 	}
 	return u.fake.Act(ctx, m, now, s)
 }
+
+// A refused request is judged again, so it can be put right, but the same refusal only once.
+func TestARefusalIsReadOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		fixed := false
+		f.judge = func(_ ledger.Matter, _ int, prompt string) (Judgment, error) {
+			if fixed && strings.Contains(prompt, "no rule allows it") {
+				return Judgment{Steps: []Step{say("hi")}}, nil
+			}
+			return Judgment{Steps: []Step{ask("impossible")}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c1", "comment", "")
+		pass(24 * time.Hour)
+		if f.count(pr, kindRefused) != 2 || f.judgments() != 2 || f.public() != 0 {
+			t.Fatal(f.kinds(pr))
+		}
+		fixed = true
+		f.add(l, pr, "c2", "comment", "")
+		pass(24 * time.Hour)
+		if f.judgments() != 3 || f.public() != 1 {
+			t.Fatal(f.kinds(pr))
+		}
+	})
+}
