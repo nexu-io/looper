@@ -263,8 +263,9 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	return true, nil
 }
 
-// closes finds the issues that a pull request says it closes, in the words GitHub knows.
-var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)\b`)
+// closes finds the issues that a pull request says it closes, in the words GitHub knows: #2,
+// owner/repo#2 or the address of the issue.
+var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/issues/)|#)(\d+)\b`)
 
 // tell lets the issues that a pull request closes know of it, once. Otherwise whoever looks after
 // one learns only by chance that somebody is on it.
@@ -274,7 +275,10 @@ func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
 	}
 	title, body, _ := strings.Cut(f.Text, "\n")
 	for _, found := range closes.FindAllStringSubmatch(body, 10) {
-		n, _ := strconv.Atoi(found[1])
+		if found[1] != "" && !strings.EqualFold(found[1], m.Repo) {
+			continue
+		}
+		n, _ := strconv.Atoi(found[2])
 		issue := ledger.Matter{Repo: m.Repo, Number: n}
 		if known, err := c.latest(issue, "opened"); err != nil {
 			return err
