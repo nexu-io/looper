@@ -1,6 +1,7 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -90,7 +91,8 @@ type Merge struct {
 }
 
 // Merge changes a folder made by Checkout into one, with git's markers in the files that do not fit.
-func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, head string) (*Merge, error) {
+// from (owner/repo:branch) is where it is to be pushed. It says at once if GitHub would refuse that.
+func (c *Checkouts) Merge(ctx context.Context, slug, from, dir string, number int, head string) (*Merge, error) {
 	defer c.lock(slug)()
 	bare, err := c.bare(ctx, slug)
 	if err != nil {
@@ -110,10 +112,42 @@ func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, hea
 	if i := slices.IndexFunc(m.Conflicts, underGitHub); i >= 0 {
 		return nil, fmt.Errorf("%w: the conflict in %s is for a person", ErrRefused, m.Conflicts[i])
 	}
+	if fork, _, _ := strings.Cut(from, ":"); !strings.EqualFold(fork, slug) {
+		if err := m.bringsWorkflow(ctx, list[0], cmp.Or(c.Remote, "https://github.com/"+fork+".git")); err != nil {
+			return nil, err
+		}
+	}
 	if m.unsettled, err = m.commit(ctx, list[0], "looper", "Not settled"); err == nil {
 		_, err = git(ctx, "-C", dir, "checkout", "--quiet", "--force", "--detach", m.unsettled)
 	}
 	return m, err
+}
+
+var errWorkflow = fmt.Errorf("%w: GitHub lets no App bring a workflow file into a fork that has it on no branch. Once its author has pressed \"Sync fork\" on the page of the fork, this can be asked for again", ErrRefused)
+
+// bringsWorkflow is errWorkflow if the tree has a workflow file that is on no branch of the fork.
+func (m *Merge) bringsWorkflow(ctx context.Context, tree, fork string) error {
+	if _, err := git(ctx, "--git-dir", m.bare, "fetch", "--no-tags", "--prune", fork, "+refs/heads/*:refs/looper/fork/*"); err != nil {
+		return err
+	}
+	refs, err := git(ctx, "--git-dir", m.bare, "for-each-ref", "--format=%(objectname)", "refs/looper/fork/")
+	if err != nil {
+		return err
+	}
+	has := map[string]bool{"": true}
+	for _, at := range append(strings.Fields(refs), tree) { // the tree comes last
+		out, err := git(ctx, "--git-dir", m.bare, "ls-tree", "-r", "-z", at, "--", ".github/workflows/")
+		if err != nil {
+			return err
+		}
+		for _, file := range strings.Split(out, "\x00") {
+			if at == tree && !has[file] {
+				return errWorkflow
+			}
+			has[file] = true
+		}
+	}
+	return nil
 }
 
 // settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.

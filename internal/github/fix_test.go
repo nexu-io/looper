@@ -257,7 +257,23 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	}
 	defer remove()
 	_ = os.Remove(filepath.Join(dir, DiffFile))
-	m, err := c.Merge(t.Context(), "o/r", dir, 9, head)
+	// A fork that was not synced since main got its workflow.
+	own, fork := c.Remote, t.TempDir()
+	if out, err := exec.Command("git", "clone", "-q", "--bare", "--single-branch", "--branch", "feature", own, fork).CombinedOutput(); err != nil {
+		t.Fatal(string(out))
+	}
+	c.Remote = fork
+	if _, err := c.Merge(t.Context(), "o/r", "ann/r:feature", dir, 9, head); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "Sync fork") {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", own, "push", "-q", fork, "main").CombinedOutput(); err != nil {
+		t.Fatal(string(out))
+	}
+	if _, err := c.Merge(t.Context(), "o/r", "ann/r:feature", dir, 9, head); err != nil {
+		t.Fatal(err)
+	}
+	c.Remote = own
+	m, err := c.Merge(t.Context(), "o/r", "ann/r:x", dir, 9, head)
 	if err != nil || m.Target != target || strings.Join(m.Conflicts, " ") != "a.txt" {
 		t.Fatalf("%+v %v", m, err)
 	}
@@ -347,7 +363,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	}
 	defer third()
 	_ = os.Remove(filepath.Join(dir, DiffFile))
-	if m, err = c.Merge(t.Context(), "o/r", dir, 11, theirs); err != nil {
+	if m, err = c.Merge(t.Context(), "o/r", "ann/r:x", dir, 11, theirs); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Push(t.Context(), "o/r", "ann/r:renamed", dir, "Merge main", m); !errors.Is(err, ErrRefused) || at("rev-parse", "renamed") != theirs {
@@ -374,7 +390,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again()
-	if _, err := c.Merge(t.Context(), "o/r", dir, 10, head); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), ".github/workflows/ci.yml") {
+	if _, err := c.Merge(t.Context(), "o/r", "ann/r:x", dir, 10, head); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), ".github/workflows/ci.yml") {
 		t.Error(err)
 	}
 }

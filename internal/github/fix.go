@@ -259,7 +259,7 @@ func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Me
 		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))},
 		"--git-dir", m.bare, "push", "--force-with-lease=refs/heads/"+branch+":"+m.Head, cmp.Or(m.remote, "https://github.com/"+fork+".git"), made+":refs/heads/"+branch)
 	if err != nil && strings.Contains(err.Error(), "`workflows` permission") {
-		return "", fmt.Errorf("%w: GitHub lets no App bring a workflow file into a fork that has it on no branch. Once its author has pressed \"Sync fork\" on the page of the fork, this can be asked for again", ErrRefused)
+		return "", errWorkflow
 	}
 	return made, err
 }
