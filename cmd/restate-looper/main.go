@@ -72,7 +72,7 @@ func runServe(args []string) (err error) {
 	policiesDir := fs.String("policies-dir", "policies", "Folder with the policies")
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
-	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue or auto-merge only")
+	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue only")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
 	fixInto := fs.String("fix-into", "", "Comma-separated owner/repo:branch where Looper may have fixes for issues written; needs --run-in")
 	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it none are opened, but drafts still go to --run-in, whose logs may be public")

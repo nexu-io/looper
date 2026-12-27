@@ -168,6 +168,18 @@ func (p *call) ownRun(ctx context.Context) error {
 		run["head_branch"] != pr.GetHead().GetRef() || from["full_name"] != pr.GetHead().GetRepo().GetFullName() {
 		return p.elsewhere()
 	}
+	// A run from a fork does not say which pull request it belongs to, or into which branch.
+	same, _, err := p.writeGH.PullRequests.List(ctx, p.owner, p.repo, &gh.PullRequestListOptions{
+		State: "all", Head: pr.GetHead().GetUser().GetLogin() + ":" + pr.GetHead().GetRef(), ListOptions: gh.ListOptions{PerPage: 100},
+	})
+	if err != nil {
+		return fmt.Errorf("find who else has the commit of #%d: %w", p.number, err)
+	}
+	for _, other := range same {
+		if other.GetNumber() != p.number && other.GetHead().GetSHA() == pr.GetHead().GetSHA() {
+			return fmt.Errorf("%w: #%d has the same branch and commit, so the run may belong to that one; a person has to decide", ErrRefused, other.GetNumber())
+		}
+	}
 	return nil
 }
 

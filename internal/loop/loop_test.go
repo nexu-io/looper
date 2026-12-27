@@ -49,6 +49,7 @@ type fake struct {
 	judge   func(m ledger.Matter, nth int, prompt string) (Judgment, error)
 	review  func() (*codexrpc.Opinion, error)
 	during  func() // while the pull request is being read
+	approve func() // while a merge approves, before it is submitted
 	down    bool   // GitHub does not answer
 	policy  string
 	cut     func() error
@@ -116,9 +117,17 @@ func (f *fake) Needs(_ ledger.Matter, s Step) (ghclient.Needs, error) {
 	}
 	return ghclient.Nothing, nil
 }
-func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step) (string, error) {
+func (f *fake) Act(_ context.Context, m ledger.Matter, now State, s Step, still func() error) (string, error) {
 	if err := f.cut(); err != nil {
 		return "", err
+	}
+	if s.Request.Path == "merge" {
+		if f.approve != nil {
+			f.approve()
+		}
+		if err := still(); err != nil {
+			return "", err
+		}
 	}
 	f.mu.Lock()
 	f.acted = append(f.acted, s.Request.Path+"@"+now.Head)
@@ -1203,11 +1212,11 @@ type unsure struct {
 	tries atomic.Int32
 }
 
-func (u *unsure) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
+func (u *unsure) Act(ctx context.Context, m ledger.Matter, now State, s Step, still func() error) (string, error) {
 	if u.tries.Add(1) == 1 {
 		return "", errors.New("timeout")
 	}
-	return u.fake.Act(ctx, m, now, s)
+	return u.fake.Act(ctx, m, now, s, still)
 }
 
 // A refused request is judged again, so it can be put right, but the same refusal only once.

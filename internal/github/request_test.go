@@ -203,6 +203,13 @@ func TestRequestsLooperMayNotMake(t *testing.T) {
 			t.Errorf("%q: %s %v", r, before, err)
 		}
 	}
+	// Another pull request from the same branch: with this commit the run may be its own.
+	for sha, want := range map[string]error{"abc": ErrRefused, "older": nil} {
+		h.reads["pulls"] = `[{"number":7,"head":{"sha":"abc"}},{"number":9,"state":"closed","head":{"sha":"` + sha + `"}}]`
+		if _, err := c.RequestBefore(t.Context(), "o/r", 7, &Request{Method: "POST", Path: "actions/runs/40/approve"}); !errors.Is(err, want) {
+			t.Errorf("a run when #9 has %s: %v", sha, err)
+		}
+	}
 	for _, slug := range []string{"o/other", ""} {
 		if _, err := c.RequestBefore(t.Context(), slug, 7, &Request{Method: "PUT", Path: "issues/7/lock"}); !errors.Is(err, ErrWriteBlocked) {
 			t.Errorf("another repository %q: %v", slug, err)
@@ -303,7 +310,7 @@ func TestTheGuardKnowsTheRules(t *testing.T) {
 	if !allowed("POST", reviews, `{"event":"COMMENT"}`) {
 		t.Error("a review with comments is blocked")
 	}
-	for _, q := range []string{mutAutoMerge, mutEnqueue, "", "mutation{x}"} {
+	for _, q := range []string{mutEnqueue, "", "mutation{x}"} {
 		if err := c.graphQL(t.Context(), "o/r", q, nil, nil); !errors.Is(err, ErrWriteBlocked) {
 			t.Errorf("%q: %v", q, err)
 		}

@@ -89,7 +89,7 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 
 // Whoever asks to wait after the decision, but before it is carried out, is heard first.
 func TestNoMergeOverNews(t *testing.T) {
-	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "draft": nil, "after an earlier step": {"comments@A"}, "after an earlier step, not reported yet": {"comments@A"}, "never": {"comments@A", "merge@A"}} {
+	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "while approving": nil, "draft": nil, "after an earlier step": {"comments@A"}, "after an earlier step, not reported yet": {"comments@A"}, "never": {"comments@A", "merge@A"}} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newFake(t)
 			quietRepo(f)
@@ -120,6 +120,8 @@ func TestNoMergeOverNews(t *testing.T) {
 						w.slow = wait
 					case "not reported yet":
 						f.says("please wait")
+					case "while approving":
+						f.approve = func() { f.says("please wait") }
 					case "draft":
 						f.mu.Lock()
 						f.draft = true
@@ -167,8 +169,8 @@ func (w *interrupted) State(ctx context.Context, m ledger.Matter) (State, error)
 	return st, err
 }
 
-func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Step) (string, error) {
-	did, err := w.fake.Act(ctx, m, now, s)
+func (w *interrupted) Act(ctx context.Context, m ledger.Matter, now State, s Step, still func() error) (string, error) {
+	did, err := w.fake.Act(ctx, m, now, s, still)
 	if w.after != nil {
 		w.after()
 		w.after = nil

@@ -13,16 +13,16 @@ import (
 )
 
 // Queues and auto-merge exist only in GraphQL. The transport lets through exactly these texts;
-// which pull request they are about is checked by mergeable.
+// which pull request they are about is checked by mergeable. Looper takes auto-merge back but never
+// asks for it: GitHub keeps it on when a new commit arrives, and could merge that one unreviewed.
 const (
 	queryMerge = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 id state baseRefName headRefOid isMergeQueueEnabled autoMergeRequest{enabledAt} mergeQueueEntry{id}}}}`
 	queryAgreed = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 author{login} comments(last:100){nodes{author{login} createdAt}} latestOpinionatedReviews(first:100,writersOnly:true){nodes{state author{__typename} commit{oid}}}}}}`
-	mutEnqueue   = `mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){clientMutationId}}`
-	mutAutoMerge = `mutation($id:ID!,$head:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$head,mergeMethod:SQUASH}){clientMutationId}}`
-	mutDequeue   = `mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}`
-	mutNoAuto    = `mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}`
+	mutEnqueue = `mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){clientMutationId}}`
+	mutDequeue = `mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}`
+	mutNoAuto  = `mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}`
 )
 
 const graphQLPath = "/graphql"
@@ -155,14 +155,14 @@ func (p *call) isOpen(ctx context.Context) (*mergePR, error) {
 }
 
 // merge approves one commit, sets the check that a protected branch wants to see, and puts it into
-// the merge queue. If there is none, or it is not ready for it, GitHub is told to merge it once
-// everything the branch requires is there. It never merges directly, so a branch that requires
-// nothing gets nothing.
+// the merge queue, which refuses it until everything else the branch requires is there.
 func (p *call) merge(ctx context.Context) (string, error) {
-	const queued, later = "in the merge queue", "GitHub merges it once the branch's requirements are met"
 	pr, err := p.isOpen(ctx)
 	if err != nil {
 		return "", err
+	}
+	if !pr.IsMergeQueueEnabled {
+		return "", fmt.Errorf("%w: %s has no merge queue", ErrRefused, p.base)
 	}
 	approval := map[string]any{"event": "APPROVE", "commit_id": p.head}
 	if words := p.body["body"]; words != nil {
@@ -174,31 +174,24 @@ func (p *call) merge(ctx context.Context) (string, error) {
 	if err := p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true); err != nil {
 		return "", err
 	}
-	slug, vars := p.owner+"/"+p.repo, map[string]any{"id": pr.ID, "head": p.head}
-	var notReady error
-	switch {
-	case pr.MergeQueueEntry != nil:
-		return queued, nil
-	case pr.AutoMergeRequest != nil: // a person may have asked for it and wait for the approval
-		return later, nil
-	case pr.IsMergeQueueEnabled:
-		if notReady = p.graphQL(ctx, slug, mutEnqueue, vars, nil); notReady == nil {
-			return queued, nil
-		} else if !errors.Is(notReady, ErrRefused) {
-			return "", notReady
-		}
-		// The queue may have refused because the pull request changed.
-		if _, err := p.mergeable(ctx); err != nil {
-			return "", err
-		}
+	// Meanwhile somebody may have objected or changed the target branch.
+	if err = p.asked.Still(); err == nil {
+		pr, err = p.isOpen(ctx)
 	}
-	if err := p.graphQL(ctx, slug, mutAutoMerge, vars, nil); err != nil {
-		if notReady != nil {
-			err = fmt.Errorf("%w (the queue said: %v)", err, notReady)
+	if err != nil {
+		if undo := p.setCheck(ctx, p.owner, p.repo, p.base, p.head, false); undo != nil {
+			return "", undo
 		}
 		return "", err
 	}
-	return later, nil
+	const queued = "in the merge queue"
+	switch {
+	case pr.MergeQueueEntry != nil:
+		return queued, nil
+	case pr.AutoMergeRequest != nil: // a person asked for it and waited for the approval
+		return "GitHub merges it once the branch's requirements are met", nil
+	}
+	return queued, p.graphQL(ctx, p.owner+"/"+p.repo, mutEnqueue, map[string]any{"id": pr.ID, "head": p.head}, nil)
 }
 
 // cancelMerge undoes merge as long as the pull request is not merged.

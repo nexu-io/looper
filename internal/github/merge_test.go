@@ -94,17 +94,19 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		}
 		return pr
 	}
+	still := func() error { return nil }
 	ask := func(method, path, fields string) func(*Client) (string, error) {
 		return func(c *Client) (string, error) {
-			return c.Request(ctx, "o/r", 5, "H", "v2/x", &Request{Method: method, Path: path, Fields: fields, Text: "fine"})
+			return c.Request(ctx, "o/r", 5, "H", "v2/x", &Request{Method: method, Path: path, Fields: fields, Text: "fine", Still: func() error { return still() }})
 		}
 	}
+	revoked := "Looper: into v2/x H action_required"
 	merge, cancel := ask("PUT", "pulls/5/merge", ""), ask("DELETE", "pulls/5/merge", "")
 	approved := func(calls ...string) []string {
 		return append([]string{"POST /repos/o/r/pulls/5/reviews APPROVE H fine", "Looper: into v2/x H success"}, calls...)
 	}
 	pinned, old := ask("PUT", "pulls/5/merge", `{"sha":"H"}`), ask("PUT", "pulls/5/merge", `{"sha":"G"}`)
-	enqueue, auto := "enqueuePullRequest", "enablePullRequestAutoMerge"
+	enqueue := "enqueuePullRequest"
 	for _, c := range []struct {
 		name   string
 		pr     map[string]any
@@ -117,14 +119,13 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		{"queue", open(nil), nil, merge, approved(enqueue + " H"), "in the merge queue", nil},
 		{"the model names the commit", open(nil), nil, pinned, approved(enqueue + " H"), "in the merge queue", nil},
 		{"the model means another commit", open(nil), nil, old, nil, "", ErrRefused},
-		{"not ready for the queue", open(nil), map[string]string{enqueue: "UNPROCESSABLE"}, merge, approved(enqueue+" H", auto+" H"), "GitHub merges it", nil},
-		{"no queue", open(map[string]any{"isMergeQueueEnabled": false}), nil, merge, approved(auto + " H"), "GitHub merges it", nil},
-		{"nothing required", open(map[string]any{"isMergeQueueEnabled": false}), map[string]string{auto: "UNPROCESSABLE"}, merge, approved(auto + " H"), "", ErrRefused},
+		{"not ready for the queue", open(nil), map[string]string{enqueue: "UNPROCESSABLE"}, merge, approved(enqueue + " H"), "", ErrRefused},
+		{"no queue", open(map[string]any{"isMergeQueueEnabled": false}), nil, merge, nil, "", ErrRefused},
 		{"already queued", open(map[string]any{"mergeQueueEntry": map[string]any{"id": "q"}}), nil, merge, approved(), "in the merge queue", nil},
 		{"already automatic", open(map[string]any{"autoMergeRequest": map[string]any{}}), nil, merge, approved(), "GitHub merges it", nil},
 		{"already merged", open(map[string]any{"state": "MERGED"}), nil, merge, nil, "", ErrRefused},
 		{"new commit", open(map[string]any{"headRefOid": "I"}), nil, merge, nil, "", ErrRefused},
-		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, approved(enqueue + " H"), "", ErrWriteBlocked},
+		{"moved while asking the queue", open(nil), map[string]string{enqueue: "MOVED"}, merge, approved(enqueue + " H"), "", ErrRefused},
 		{"moved to another allowed branch", open(map[string]any{"baseRefName": "v3"}), nil, merge, nil, "", ErrRefused},
 		{"other branch", open(map[string]any{"baseRefName": "main"}), nil, merge, nil, "", ErrWriteBlocked},
 		{"closed", open(map[string]any{"state": "CLOSED"}), nil, merge, nil, "", ErrRefused},
@@ -160,7 +161,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 			}
 		})
 	}
-	s := &mergeServer{pr: open(nil), refuse: map[string]string{enqueue: "UNPROCESSABLE", auto: "TIMEOUT"}}
+	s := &mergeServer{pr: open(nil), refuse: map[string]string{enqueue: "TIMEOUT"}}
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 	cl, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:v2/x"}})
@@ -168,7 +169,20 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := merge(cl); err == nil || Final(err) {
-		t.Fatalf("an outage after the queue refused must be tried again: %v", err)
+		t.Fatalf("an outage of the queue must be tried again: %v", err)
+	}
+	// What changes while it approves stops the merge and takes the check back.
+	objection := errors.New("please wait")
+	for name, during := range map[string]func() error{
+		"objection":              func() error { return objection },
+		"other branch":           func() error { s.pr["baseRefName"] = "main"; return nil },
+		"another allowed branch": func() error { s.pr["baseRefName"] = "v3"; return nil },
+		"new commit":             func() error { s.pr["headRefOid"] = "I"; return nil },
+	} {
+		s.pr, s.refuse, s.calls, still = open(nil), nil, nil, during
+		if _, err := merge(cl); err == nil || name == "objection" && !errors.Is(err, objection) || !slices.Equal(s.calls, approved(revoked)) {
+			t.Fatalf("%s: %v, calls %q", name, err, s.calls)
+		}
 	}
 	s.pr = open(map[string]any{"mergeQueueEntry": map[string]any{}, "autoMergeRequest": map[string]any{}})
 	s.refuse = map[string]string{"disablePullRequestAutoMerge": "UNPROCESSABLE", "dequeuePullRequest": "TIMEOUT"}
