@@ -85,12 +85,15 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 	}
 	f.ID, f.Text = id, step.Action+": "+f.Text
 	if f.Kind == kindRefused {
-		// The model can often put it right once it reads why. The same answer again changes nothing.
+		// The model can often put it right once it reads why. The same answer again changes nothing, and
+		// neither does another failed fix: its errors differ in names and times, and each attempt is paid for.
 		before, err := l.facts(m, kindRefused)
 		if err != nil {
 			return err
 		}
-		f.Quiet = slices.ContainsFunc(before, func(b ledger.Fact) bool { return b.Text == ledger.HideSecrets(f.Text) })
+		f.Quiet = slices.ContainsFunc(before, func(b ledger.Fact) bool {
+			return b.Text == ledger.HideSecrets(f.Text) || step.Action == "fix" && strings.HasPrefix(b.Text, "fix: ")
+		})
 	}
 	return l.record(m, f)
 }
@@ -207,7 +210,7 @@ func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 }
 
 // fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
-// The model reads it at once, but not when the same went wrong before.
+// The model reads the first failure at once, and later ones at its next look.
 func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
 	if !now.MayFix {
 		return notDone("only recorded as a proposal"), nil
