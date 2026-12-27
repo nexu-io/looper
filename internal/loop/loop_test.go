@@ -644,7 +644,7 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 		"opened":     {calls: 60, result: func() (bool, string, error) { return true, "opened #9", nil }, runs: 1, judged: 1, want: "did-fix"},
 		"added to":   {calls: 60, pull: true, result: func() (bool, string, error) { return true, "added commit c2", nil }, runs: 1, judged: 2, want: "did-fix"},
 		"declined":   {calls: 60, pull: true, result: func() (bool, string, error) { return false, "no change: not mine", nil }, runs: 1, judged: 3, want: kindMovedOn},
-		"failed":     {calls: 60, result: func() (bool, string, error) { return false, "", errors.New("502") }, runs: 1, judged: 1, want: kindNotDone},
+		"failed":     {calls: 60, result: func() (bool, string, error) { return false, "", errors.New("502") }, runs: 1, judged: 2, want: kindRefused},
 		"no calls":   {calls: 3, judged: 1, want: kindNotDone},
 		"closed":     {calls: 60, closed: true, judged: 1, want: kindNotDone},
 		"turned off": {calls: 60, off: true, judged: 1, want: kindNotDone},
@@ -687,6 +687,34 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A fix that keeps failing in the same way is paid for twice, not for ever.
+func TestAFixThatKeepsFailing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.issue, f.mayFix = true, true
+		quietRepo(f)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{{Action: "fix"}}}, nil
+		}
+		l, runs := f.loop(), 0
+		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+			runs++
+			return false, "", errors.New("502")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.add(l, pr, "c1", "comment", "it is broken")
+		time.Sleep(24 * time.Hour)
+		cancel()
+		l.Wait()
+		if runs != 2 || f.judgments() != 2 {
+			t.Errorf("ran %d times: %v", runs, f.kinds(pr))
+		}
+	})
 }
 
 // Nobody finds a commit in their branch that they were not told about.

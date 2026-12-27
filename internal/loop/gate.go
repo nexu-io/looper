@@ -207,6 +207,7 @@ func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 }
 
 // fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
+// The model reads it at once, but not when the same went wrong before.
 func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
 	if !now.MayFix {
 		return notDone("only recorded as a proposal"), nil
@@ -230,7 +231,7 @@ func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fac
 	case l.ctx.Err() != nil:
 		return ledger.Fact{}, l.ctx.Err()
 	case err != nil:
-		return notDone("it failed: %v", err), nil
+		return refused(err), nil
 	case !done: // what now is for the model to say
 		return ledger.Fact{Kind: kindMovedOn, Text: result}, nil
 	}
