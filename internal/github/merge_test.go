@@ -79,7 +79,7 @@ func (s *mergeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
-		s.calls = append(s.calls, r.Method+" "+r.URL.Path+" "+in["event"].(string)+" "+in["commit_id"].(string))
+		s.calls = append(s.calls, r.Method+" "+r.URL.Path+" "+in["event"].(string)+" "+in["commit_id"].(string)+" "+in["body"].(string))
 		_, _ = io.WriteString(w, `{"html_url":"u"}`)
 	}
 }
@@ -101,7 +101,7 @@ func TestMergeUsesTheQueueThenAutoMerge(t *testing.T) {
 	}
 	merge, cancel := ask("PUT", "pulls/5/merge", ""), ask("DELETE", "pulls/5/merge", "")
 	approved := func(calls ...string) []string {
-		return append([]string{"POST /repos/o/r/pulls/5/reviews APPROVE H", "Looper: into v2/x H success"}, calls...)
+		return append([]string{"POST /repos/o/r/pulls/5/reviews APPROVE H fine", "Looper: into v2/x H success"}, calls...)
 	}
 	pinned, old := ask("PUT", "pulls/5/merge", `{"sha":"H"}`), ask("PUT", "pulls/5/merge", `{"sha":"G"}`)
 	enqueue, auto := "enqueuePullRequest", "enablePullRequestAutoMerge"

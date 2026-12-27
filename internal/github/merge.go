@@ -164,7 +164,11 @@ func (p *call) merge(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := p.write(ctx, http.MethodPost, p.expand("pulls/{n}/reviews"), map[string]any{"event": "APPROVE", "commit_id": p.head}); err != nil {
+	approval := map[string]any{"event": "APPROVE", "commit_id": p.head}
+	if words := p.body["body"]; words != nil {
+		approval["body"] = words
+	}
+	if _, err := p.write(ctx, http.MethodPost, p.expand("pulls/{n}/reviews"), approval); err != nil {
 		return "", err
 	}
 	if err := p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true); err != nil {

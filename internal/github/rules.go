@@ -82,7 +82,7 @@ func init() {
 
 		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).own, about: "only your own"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/merge", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit and puts it into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
+		{on: "pull", method: "PUT", path: "pulls/{n}/merge", fields: "body", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit with body as its words and puts it into the merge queue, or lets GitHub merge it once the branch's requirements are met"},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/merge", before: aPull, needs: Branch, instead: (*call).cancelMerge, about: "takes that back as long as it is not merged"},
 		{on: "pull", method: "PATCH", path: "pulls/{n}", fields: "base", before: aPull, check: (*call).notPending, about: "not while a merge is pending; needs a new review afterwards"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/draft", before: aPull, mutation: `mutation($id:ID!){convertPullRequestToDraft(input:{pullRequestId:$id}){clientMutationId}}`},
