@@ -73,6 +73,7 @@ func runServe(args []string) (err error) {
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue only")
+	peopleDecide := fs.String("people-decide", "", "Comma-separated owner/repo:path of files or folders; a pull request that changes one is merged only after a person agrees")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
 	fixInto := fs.String("fix-into", "", "Comma-separated owner/repo:branch where Looper may have fixes for issues written; needs --run-in")
 	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it none are opened, but drafts still go to --run-in, whose logs may be public")
@@ -129,6 +130,14 @@ func runServe(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	var people []string
+	for _, target := range strings.Split(*peopleDecide, ",") {
+		if slug, path, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && path != "" && ch.repos[strings.ToLower(slug)] {
+			people = append(people, target)
+		} else if target != "" {
+			return fmt.Errorf("--people-decide %q must be owner/repo:path of a repository in --repos", target)
+		}
+	}
 	fixIn := map[string]string{}
 	for _, target := range strings.Split(*fixInto, ",") {
 		if slug, branch, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && branch != "" && client.CanAct(slug) && *runIn != "" {
@@ -176,7 +185,7 @@ func runServe(args []string) (err error) {
 		}
 		return why, err
 	}
-	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer)
+	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer, people)
 	l.Report = ch.report
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}

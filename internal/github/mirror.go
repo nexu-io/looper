@@ -20,6 +20,8 @@ import (
 type Checkouts struct {
 	Dir    string // absolute; keeps a copy of each repository, and the folders
 	Remote string // instead of GitHub, for tests
+	// People lists owner/repo:path of files and folders that only a person may agree to change.
+	People []string
 
 	mu    sync.Mutex
 	repos map[string]*sync.Mutex
@@ -53,6 +55,31 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 		return "", nil, err
 	}
 	return dir, func() { defer c.lock(slug)(); gone() }, nil
+}
+
+// ForPeople lists the paths of People in which a checked-out commit changes, moves or removes something.
+// Like the diff, it comes from the commit itself, so it cannot be about another one.
+func (c *Checkouts) ForPeople(ctx context.Context, slug string, number int, sha string) (touched []string, err error) {
+	defer c.lock(slug)()
+	for _, p := range c.People {
+		repo, path, _ := strings.Cut(strings.TrimSpace(p), ":")
+		if !strings.EqualFold(repo, slug) {
+			continue
+		}
+		bare, err := c.bare(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		out, err := git(ctx, "--literal-pathspecs", "--git-dir", bare, "diff", "--name-only", "--no-renames",
+			fmt.Sprintf("refs/looper/base/%d...%s", number, sha), "--", path)
+		if err != nil {
+			return nil, err
+		}
+		if out != "" {
+			touched = append(touched, path)
+		}
+	}
+	return touched, nil
 }
 
 // Branch puts the latest commit of a branch into a new folder, to be changed there.

@@ -87,6 +87,40 @@ func TestMergingNeedsAReviewThatAllowsIt(t *testing.T) {
 	}
 }
 
+// Some files are for people, however sure the review is. The model reads which, so it can ask.
+func TestSomeFilesAreForPeople(t *testing.T) {
+	for agreed, want := range map[string][]string{"": nil, "A": {"merge@A"}} {
+		for _, decider := range []string{"looper", "human"} {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.forPeople, f.agreed = []string{"exams/one"}, agreed
+				f.review = func() (*codexrpc.Opinion, error) {
+					return &codexrpc.Opinion{Verdict: "approve_advisory", Decider: decider, DeciderWhy: "asks of its own"}, nil
+				}
+				f.judge = func(m ledger.Matter, _ int, prompt string) (Judgment, error) {
+					if m == home || !strings.Contains(prompt, "approve_advisory") {
+						return Judgment{Steps: []Step{{Action: "review"}}}, nil
+					}
+					if !strings.Contains(prompt, "exams/one") || strings.Contains(prompt, `"decider": "looper"`) || (decider == "human") != strings.Contains(prompt, "asks of its own") {
+						t.Errorf("the model is not told: %s", prompt)
+					}
+					return Judgment{Steps: []Step{ask("merge")}}, nil
+				}
+				l, stop := f.run()
+				defer stop()
+				f.add(l, pr, "c", "comment", "")
+				pass(time.Minute)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if !slices.Equal(f.acted, want) {
+					t.Errorf("agreed %q: %v", agreed, f.acted)
+				}
+			})
+		}
+	}
+}
+
 // Whoever asks to wait after the decision, but before it is carried out, is heard first.
 func TestNoMergeOverNews(t *testing.T) {
 	for name, want := range map[string][]string{"while deciding": nil, "while GitHub is down": nil, "during a slow check": nil, "not reported yet": nil, "while approving": nil, "draft": nil, "after an earlier step": {"comments@A"}, "after an earlier step, not reported yet": {"comments@A"}, "never": {"comments@A", "merge@A"}} {

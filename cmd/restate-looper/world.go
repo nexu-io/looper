@@ -167,14 +167,14 @@ var judgmentSchema = func() json.RawMessage {
 	return raw
 }()
 
-func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer) *loop.Loop {
+func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer, people []string) *loop.Loop {
 	w := world{client, workDir, ch, fixIn, fixer}
-	checkouts := &ghclient.Checkouts{Dir: workDir}
+	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
 	l := &loop.Loop{
 		Ledger: facts, World: w,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
-			Observer: w, Checkout: checkouts.Checkout, PolicyHash: func() string { return computePolicyHash(policiesDir) },
+			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, PolicyHash: func() string { return computePolicyHash(policiesDir) },
 			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.

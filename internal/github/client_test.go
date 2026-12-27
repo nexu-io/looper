@@ -258,6 +258,39 @@ func TestCheckout(t *testing.T) {
 	}
 	see(commit("many"), "many", "0\t0\tf300\n")
 	see(third, "three", "+three")
+
+	// What only a person may agree to is found however it is changed.
+	c.People = []string{"O/R:a.go", "o/r:exams", "o/other:f0"}
+	touched := func(want string) {
+		t.Helper()
+		sha := run(work, "rev-parse", "HEAD")
+		if _, remove, err := c.Checkout(t.Context(), "o/r", 7, sha, "v2/x"); err != nil {
+			t.Fatal(err)
+		} else {
+			remove()
+		}
+		if got, err := c.ForPeople(t.Context(), "o/r", 7, sha); err != nil || strings.Join(got, " ") != want {
+			t.Errorf("%q %v instead of %q", got, err, want)
+		}
+	}
+	run(work, "reset", "--hard", first)
+	run(work, "commit", "--allow-empty", "-m", "nothing")
+	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
+	touched("")
+	for _, name := range []string{"exams/one", "exams/two words", "exams-not"} {
+		_ = os.MkdirAll(filepath.Join(work, "exams"), 0o755)
+		if err := os.WriteFile(filepath.Join(work, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("one")
+	touched("exams")
+	run(work, "push", "origin", "HEAD:refs/heads/v2/x")
+	run(work, "mv", "exams/one", "elsewhere")
+	run(work, "mv", "a.go", "b.go")
+	run(work, "commit", "-m", "moved away")
+	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
+	touched("a.go exams")
 	bare := filepath.Join(c.Dir, "mirrors", "o", "r.git")
 	if to := run(tmp, "--git-dir", bare, "remote", "get-url", "--push", "origin"); to != "no_push" {
 		t.Errorf("would push to %s", to)
