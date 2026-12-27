@@ -75,7 +75,9 @@ type Loop struct {
 	Review Reviewer
 	// Fix has a change written for an issue and offers it as a pull request, or goes on with such a
 	// pull request, given its review. done is false if there is no change; result says what came of it.
-	Fix    func(ctx context.Context, m ledger.Matter, now State, brief, review string) (done bool, result string, err error)
+	Fix func(ctx context.Context, m ledger.Matter, now State, brief, review string) (done bool, result string, err error)
+	// Patrol reads what all matters of a repository concluded and says what they share. Optional.
+	Patrol func(ctx context.Context, repo ledger.Matter, list string) ([]PatrolNote, int64, error)
 	Report func(error) // told about every failure of Looper itself
 
 	Batch        time.Duration // lets a burst of events become one judgment
@@ -391,6 +393,11 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	defer l.slots.free()
 	if err := l.reviewNewCode(m, st); err != nil {
 		return again, err
+	}
+	if m.Number == 0 && l.Patrol != nil {
+		if err := l.patrol(m, st); err != nil && l.ctx.Err() == nil {
+			l.Report(fmt.Errorf("%s: %w", m, err)) // the look itself goes on
+		}
 	}
 	if st, err = l.load(m); err != nil {
 		return again, err

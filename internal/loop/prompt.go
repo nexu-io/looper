@@ -129,23 +129,11 @@ func (l *Loop) writeIndex(repo string) error {
 		if m.Number == 0 || len(entries) == 0 {
 			continue
 		}
-		title, state := entries[0], "open"
-		for _, e := range entries {
-			switch e.Kind {
-			case "opened":
-				title = e
-			case "closed", "merged":
-				state = e.Kind
-			case "reopened":
-				state = "open"
-			}
-		}
-		f, err := l.Ledger.Read(m, title)
+		line, err := l.line(m, entries)
 		if err != nil {
 			return err
 		}
-		first, _, _ := strings.Cut(f.Text, "\n")
-		fmt.Fprintf(&b, "#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries))
+		b.WriteString(line)
 	}
 	path := filepath.Join(l.Ledger.RepoDir(repo), "index.md")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -155,4 +143,25 @@ func (l *Loop) writeIndex(repo string) error {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
+}
+
+// line says what an issue or pull request is.
+func (l *Loop) line(m ledger.Matter, entries []ledger.Entry) (string, error) {
+	title, state := entries[0], "open"
+	for _, e := range entries {
+		switch e.Kind {
+		case "opened":
+			title = e
+		case "closed", "merged":
+			state = e.Kind
+		case "reopened":
+			state = "open"
+		}
+	}
+	f, err := l.Ledger.Read(m, title)
+	if err != nil {
+		return "", err
+	}
+	first, _, _ := strings.Cut(f.Text, "\n")
+	return fmt.Sprintf("#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries)), nil
 }

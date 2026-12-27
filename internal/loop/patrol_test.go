@@ -1,0 +1,73 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"restate-looper/internal/ledger"
+)
+
+// A patrol rides on a look at the repository. It leaves notes that wake nobody, says nothing twice
+// within four hours, and does not run if nothing was concluded since.
+func TestPatrol(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		l, stop := f.run()
+		defer stop()
+		var lists []string
+		notes, fails := []PatrolNote{{To: []int{8, 7, 99, 7}, Text: "both wait for the same person"}, {To: []int{99}, Text: "nobody there"}}, error(nil)
+		l.Patrol = func(_ context.Context, _ ledger.Matter, list string) ([]PatrolNote, int64, error) {
+			lists = append(lists, list)
+			return notes, 5, fails
+		}
+		other := ledger.Matter{Repo: "o/r", Number: 8}
+		look := func(id string) { f.add(l, home, id, "push", "a push"); pass(time.Minute) }
+
+		f.add(l, pr, "c1", "comment", "hello")
+		pass(time.Minute)
+		look("p1")
+		if len(lists) != 0 {
+			t.Fatal("one matter alone shares nothing")
+		}
+		f.add(l, other, "c2", "comment", "hello")
+		pass(time.Minute)
+		before := f.judgments()
+		look("p2")
+		if len(lists) != 1 || !strings.Contains(lists[0], "#7 ") || !strings.Contains(lists[0], "#8 ") {
+			t.Fatalf("%d lists: %q", len(lists), lists)
+		}
+		if f.count(pr, kindNote) != 1 || f.count(other, kindNote) != 1 || f.count(ledger.Matter{Repo: "o/r", Number: 99}, kindNote) != 0 || f.count(home, kindPatrol) != 1 {
+			t.Fatal(f.kinds(pr), f.kinds(other), f.kinds(home))
+		}
+		if n := f.judgments() - before; n != 1 {
+			t.Fatalf("%d judgments, but a patrol wakes nobody", n)
+		}
+		f.add(l, pr, "c3", "comment", "more")
+		pass(time.Minute)
+		if p := f.prompts(pr); !strings.Contains(p[len(p)-1], "both wait for the same person") {
+			t.Fatal("whoever looks next does not read the note")
+		}
+		look("p3")
+		if len(lists) != 1 {
+			t.Fatal("too soon")
+		}
+		pass(patrolEvery)
+		fails = errors.New("no answer")
+		look("p4")
+		fails = nil
+		look("p5") // a failed one is made up for
+		if len(lists) != 3 || !strings.Contains(lists[2], "at #7, #8: both wait for the same person") {
+			t.Fatalf("%d lists, or it does not know what it said: %q", len(lists), lists[len(lists)-1])
+		}
+		pass(patrolEvery)
+		look("p6")
+		if len(lists) != 3 {
+			t.Fatal("nothing was concluded since")
+		}
+	})
+}
