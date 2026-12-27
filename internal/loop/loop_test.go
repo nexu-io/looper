@@ -516,6 +516,29 @@ func TestLookingInVainIsSaid(t *testing.T) {
 	})
 }
 
+func TestALookThatMissedAFactIsNotInVain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		var l *Loop
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n == 1 {
+				f.add(l, pr, "late", "comment", "one more thing")
+				time.Sleep(time.Minute)
+			}
+			return Judgment{NextCheckMinutes: 30}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c1", "comment", "hello")
+		pass(80 * time.Minute) // the second look sees it, the third is the first in vain
+		p := f.prompts(pr)
+		if len(p) != 4 || strings.Contains(p[2], "in a row with nothing new") || !strings.Contains(p[3], "This is look number 2 in a row") {
+			t.Fatal(len(p))
+		}
+	})
+}
+
 func TestWhatArrivesWhileThinkingIsSeenNext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)

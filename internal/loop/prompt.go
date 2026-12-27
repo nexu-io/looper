@@ -96,7 +96,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	}
 	fmt.Fprintf(&b, "%s\n# Now\n\nIt is %s. Facts marked NEW arrived since your last judgment.\n\n%s\n", strings.Join(shown, "\n"), time.Now().UTC().Format(time.RFC3339), now)
 	if looks >= looksInVain {
-		fmt.Fprintf(&b, "\nThis is look number %d in a row with nothing new: since %s nothing happened here and you did nothing.\n", looks, since.UTC().Format("2006-01-02 15:04"))
+		fmt.Fprintf(&b, "\nThis is look number %d in a row with nothing new: since %s no fact arrived here that needs attention, and you did nothing.\n", looks, since.UTC().Format("2006-01-02 15:04"))
 	}
 	if len(present.Requests) > 0 {
 		fmt.Fprintf(&b, "\n# Requests you can make\n\n%s\n", strings.Join(present.Requests, "\n"))
@@ -110,25 +110,27 @@ func (l *Loop) inVain(m ledger.Matter, st *state) (looks int, since time.Time, e
 	if len(st.news) > 0 {
 		return 0, since, nil
 	}
+	var through string // what the oldest counted judgment could know of
+	var next time.Time // the judgment after that one
 	for _, e := range slices.Backward(st.entries) {
 		f, err := l.Ledger.Read(m, e)
 		if err != nil {
 			return 0, since, err
 		}
 		if !f.Quiet {
+			if looks > 0 && e.Name > through { // it came while that judgment was thinking, so the next one saw it first
+				looks, since = looks-1, next
+			}
 			break
 		}
 		if e.Kind != kindJudgment {
 			continue
 		}
 		j, err := l.readJudgment(m, e)
-		if err != nil {
-			return 0, since, err
-		}
-		if len(j.Steps) > 0 {
+		if err != nil || len(j.Steps) > 0 { // an old one that cannot be read only ends the count
 			break
 		}
-		looks, since = looks+1, e.Seen
+		looks, next, since, through = looks+1, since, e.Seen, j.Through
 	}
 	return looks, since, nil
 }
