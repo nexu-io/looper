@@ -277,20 +277,20 @@ func TestCheckout(t *testing.T) {
 	run(work, "commit", "--allow-empty", "-m", "nothing")
 	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
 	touched("")
-	for _, name := range []string{"exams/one", "exams-not"} {
+	for _, name := range []string{"exams/one", "exams/two words", "exams-not"} {
 		_ = os.MkdirAll(filepath.Join(work, "exams"), 0o755)
 		if err := os.WriteFile(filepath.Join(work, name), []byte(name), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	commit("one")
-	touched("exams/one")
+	touched("exams")
 	run(work, "push", "origin", "HEAD:refs/heads/v2/x")
 	run(work, "mv", "exams/one", "elsewhere")
 	run(work, "mv", "a.go", "b.go")
 	run(work, "commit", "-m", "moved away")
 	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
-	touched("a.go exams/one")
+	touched("a.go exams")
 	bare := filepath.Join(c.Dir, "mirrors", "o", "r.git")
 	if to := run(tmp, "--git-dir", bare, "remote", "get-url", "--push", "origin"); to != "no_push" {
 		t.Errorf("would push to %s", to)

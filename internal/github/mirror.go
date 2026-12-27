@@ -57,26 +57,29 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 	return dir, func() { defer c.lock(slug)(); gone() }, nil
 }
 
-// ForPeople lists what a commit that was checked out changes, moves or removes of People. Like the diff,
-// it comes from the commit itself, so it cannot be about another one.
-func (c *Checkouts) ForPeople(ctx context.Context, slug string, number int, sha string) ([]string, error) {
-	var paths []string
+// ForPeople lists the paths of People in which a checked-out commit changes, moves or removes something.
+// Like the diff, it comes from the commit itself, so it cannot be about another one.
+func (c *Checkouts) ForPeople(ctx context.Context, slug string, number int, sha string) (touched []string, err error) {
+	defer c.lock(slug)()
 	for _, p := range c.People {
-		if repo, path, _ := strings.Cut(strings.TrimSpace(p), ":"); strings.EqualFold(repo, slug) {
-			paths = append(paths, path)
+		repo, path, _ := strings.Cut(strings.TrimSpace(p), ":")
+		if !strings.EqualFold(repo, slug) {
+			continue
+		}
+		bare, err := c.bare(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		out, err := git(ctx, "--literal-pathspecs", "--git-dir", bare, "diff", "--name-only", "--no-renames",
+			fmt.Sprintf("refs/looper/base/%d...%s", number, sha), "--", path)
+		if err != nil {
+			return nil, err
+		}
+		if out != "" {
+			touched = append(touched, path)
 		}
 	}
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	defer c.lock(slug)()
-	bare, err := c.bare(ctx, slug)
-	if err != nil {
-		return nil, err
-	}
-	out, err := git(ctx, append([]string{"--literal-pathspecs", "--git-dir", bare, "diff", "--name-only", "--no-renames",
-		fmt.Sprintf("refs/looper/base/%d...%s", number, sha), "--"}, paths...)...)
-	return strings.Fields(out), err
+	return touched, nil
 }
 
 // Branch puts the latest commit of a branch into a new folder, to be changed there.
