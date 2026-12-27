@@ -85,6 +85,7 @@ type Merge struct {
 	Head, Target string   // the two commits
 	Conflicts    []string // files that git could not settle
 
+	unsettled    string // the commit with git's markers
 	bare, remote string
 }
 
@@ -109,19 +110,26 @@ func (c *Checkouts) Merge(ctx context.Context, slug, dir string, number int, hea
 	if i := slices.IndexFunc(m.Conflicts, underGitHub); i >= 0 {
 		return nil, fmt.Errorf("%w: the conflict in %s is for a person", ErrRefused, m.Conflicts[i])
 	}
-	made, err := m.commit(ctx, list[0], "looper", "Not settled")
-	if err == nil {
-		_, err = git(ctx, "-C", dir, "checkout", "--quiet", "--force", "--detach", made)
+	if m.unsettled, err = m.commit(ctx, list[0], "looper", "Not settled"); err == nil {
+		_, err = git(ctx, "-C", dir, "checkout", "--quiet", "--force", "--detach", m.unsettled)
 	}
 	return m, err
 }
 
 // settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
 func (m *Merge) settled(ctx context.Context, tree string) error {
+	changed, err := git(ctx, "--git-dir", m.bare, "diff-tree", "-r", "--name-only", "--no-renames", "-z", m.unsettled, tree)
+	if err != nil {
+		return err
+	}
+	files := m.Conflicts // and where the writer may have moved them
+	if changed = strings.TrimRight(changed, "\x00"); changed != "" {
+		files = slices.Concat(files, strings.Split(changed, "\x00"))
+	}
 	var seen [3]map[string]int
 	for i, from := range []string{tree, m.Head, m.Target} {
 		seen[i] = map[string]int{}
-		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, m.Conflicts...)...)
+		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "-hE", "-e", "^(<{7,} |={7,}|>{7,} )", from, "--"}, files...)...)
 		if err != nil && exitCode(err) != 1 { // 1 says that there are none
 			return err
 		}
@@ -132,7 +140,7 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 	delete(seen[0], "")
 	for line, n := range seen[0] {
 		if n > max(seen[1][line], seen[2][line]) {
-			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, strings.Join(m.Conflicts, ", "), line)
+			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, strings.Join(files, ", "), line)
 		}
 	}
 	return nil

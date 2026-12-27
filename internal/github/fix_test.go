@@ -285,6 +285,15 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 			t.Fatal(left, err)
 		}
 	}
+	write(dir, "a.txt", "both\n")
+	write(dir, "moved.txt", "<<<<<<< x\none\n=======\ntwo\n>>>>>>> x\n")
+	if _, err := Changed(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, "moved.txt"))
 	write(dir, "a.txt", "License\n=======\nboth\n")
 	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
 		t.Fatal(ch.Diff, err)
