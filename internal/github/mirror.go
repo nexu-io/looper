@@ -82,12 +82,20 @@ func (c *Checkouts) Branch(ctx context.Context, slug, branch string) (dir, sha s
 }
 
 // Merge is a pull request put together with its target branch, for someone to settle what does not fit.
+// Without a target it is the pull request alone, for one more commit on top.
 type Merge struct {
 	Head, Target string   // the two commits
 	Conflicts    []string // files that git could not settle
 
 	unsettled    string // the commit with git's markers
 	bare, remote string
+}
+
+// OnTopOf is for a commit on top of head, in the branch that a pull request comes from.
+func (c *Checkouts) OnTopOf(ctx context.Context, slug, head string) (*Merge, error) {
+	defer c.lock(slug)()
+	bare, err := c.bare(ctx, slug)
+	return &Merge{Head: head, bare: bare, remote: c.Remote}, err
 }
 
 // Merge changes a folder made by Checkout into one, with git's markers in the files that do not fit.
@@ -152,6 +160,9 @@ func (m *Merge) bringsWorkflow(ctx context.Context, tree, fork string) error {
 
 // settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
 func (m *Merge) settled(ctx context.Context, tree string) error {
+	if m.Target == "" {
+		return nil
+	}
 	changed, err := git(ctx, "--git-dir", m.bare, "diff-tree", "-r", "--name-status", "--no-renames", "-z", m.unsettled, tree)
 	if err != nil {
 		return err
@@ -194,7 +205,11 @@ func failed(err error) bool {
 }
 
 func (m *Merge) commit(ctx context.Context, tree, author, message string) (string, error) {
-	sha, err := git(ctx, "--git-dir", m.bare, "-c", "user.name="+author, "-c", "user.email="+author+"@users.noreply.github.com", "commit-tree", tree, "-p", m.Head, "-p", m.Target, "-m", message)
+	args := []string{"--git-dir", m.bare, "-c", "user.name=" + author, "-c", "user.email=" + author + "@users.noreply.github.com", "commit-tree", tree, "-p", m.Head, "-m", message}
+	if m.Target != "" {
+		args = append(args, "-p", m.Target)
+	}
+	sha, err := git(ctx, args...)
 	return strings.TrimSpace(sha), err
 }
 
