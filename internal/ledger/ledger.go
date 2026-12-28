@@ -52,6 +52,8 @@ type Fact struct {
 	At     time.Time `json:"at"` // when it happened
 	Link   string    `json:"link,omitempty"`
 	Commit string    `json:"commit,omitempty"`
+	Policy string    `json:"policy,omitempty"`
+	Tokens int64     `json:"tokens,omitempty"`
 	Quiet  bool      `json:"quiet,omitempty"` // nobody needs to look at the matter because of it
 	Text   string    `json:"-"`               // the original words
 }

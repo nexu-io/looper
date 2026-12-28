@@ -86,8 +86,9 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 		return "", present, err
 	}
 	looks, since := l.inVain(m, st)
+	present.Goals = strings.TrimSpace(present.Goals)
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, strings.TrimSpace(present.Goals))
+	fmt.Fprintf(&b, "You are looking after %s. Its facts are in the folder %s/.\n\n# Goals of the repository\n\n%s\n\n# Facts\n\n", m, folder, present.Goals)
 	if left > 0 {
 		fmt.Fprintf(&b, "(%d facts, older ones, CI progress or bookkeeping, are only in the folder.)\n\n", left)
 	}

@@ -54,6 +54,7 @@ type fake struct {
 	approve        func() // while a merge approves, before it is submitted
 	down           bool   // GitHub does not answer
 	policy         string
+	goals          string
 	cut            func() error
 }
 
@@ -62,14 +63,14 @@ func newFake(t *testing.T) *fake {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fake{t: t, l: l, open: true, head: "A", posted: map[string]int{}, asked: map[ledger.Matter][]string{},
+	return &fake{t: t, l: l, goals: "be good", open: true, head: "A", posted: map[string]int{}, asked: map[ledger.Matter][]string{},
 		cut: func() error { return nil }}
 }
 
 func (f *fake) Present(context.Context, ledger.Matter, []string) (Present, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return Present{Goals: "be good", Now: "now", Head: f.head}, nil
+	return Present{Goals: f.goals, Now: "now", Head: f.head}, nil
 }
 
 func (f *fake) Hear(_ context.Context, m ledger.Matter, _ time.Time) error {
@@ -194,7 +195,7 @@ func (f *fake) loop() *Loop {
 				return nil, 0, ctx.Err()
 			}
 			if f.review == nil {
-				return &codexrpc.Opinion{Verdict: "approve"}, 0, nil
+				return &codexrpc.Opinion{Verdict: "approve"}, 123, nil
 			}
 			o, err := f.review()
 			return o, 0, err
@@ -1077,6 +1078,39 @@ func TestAStepCountsOnTheDayItHappens(t *testing.T) {
 	})
 }
 
+func TestJudgmentPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		var instructions string
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Instructions: instructions}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		for i, tc := range []struct{ policy, goals, want string }{
+			{"one", " be good\n", "7692c3ad3540bb80@b92ea8b341999534"},
+			{"two", "be good", "3fc4ccfe745870e2@b92ea8b341999534"},
+			{"two", "new goals", "3fc4ccfe745870e2@e3bf0f6fb7b95b72"},
+		} {
+			instructions, f.goals = tc.policy, tc.goals
+			f.add(l, pr, fmt.Sprint(i), "comment", "look")
+			pass(time.Minute)
+			facts, err := l.facts(pr, kindJudgment)
+			if err != nil || len(facts) != i+1 || facts[i].Policy != tc.want || facts[i].Tokens != 0 {
+				t.Fatalf("judgment %d: %+v, %v", i, facts, err)
+			}
+			for _, fact := range facts {
+				for _, hash := range strings.Split(fact.Policy, "@") {
+					if strings.Contains(f.prompts(pr)[i], hash) || strings.Contains(fact.Text, hash) {
+						t.Fatalf("policy hash %s leaked into prompt or judgment", hash)
+					}
+				}
+			}
+		}
+	})
+}
+
 func TestANewPolicyStartsNoOldReview(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
@@ -1090,11 +1124,15 @@ func TestANewPolicyStartsNoOldReview(t *testing.T) {
 			}
 			return Judgment{}, nil
 		}
-		_, stop := f.run()
+		l, stop := f.run()
 		defer stop()
 		pass(time.Hour)
 		if f.reviews() != 1 || f.count(pr, kindReviewFailed) != 1 || f.count(pr, kindReview) != 1 {
 			t.Fatal(f.reviews(), f.kinds(pr))
+		}
+		reviews, err := l.facts(pr, kindReview)
+		if err != nil || len(reviews) != 1 || reviews[0].Tokens != 123 || reviews[0].Policy != "" {
+			t.Fatalf("review: %+v, %v", reviews, err)
 		}
 	})
 }

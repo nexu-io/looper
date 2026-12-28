@@ -8,6 +8,7 @@ package loop
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -38,6 +39,7 @@ type Judgment struct {
 	NextCheckMinutes int      `json:"nextCheckMinutes"` // 0 is never, for a matter with nothing left to learn from
 	Head             string   `json:"head,omitempty"`   // set by code: the commit it was looking at
 	Through          string   `json:"through"`          // set by code: the last fact it could know of
+	Instructions     string   `json:"-"`                // set by code: the looper.md used for this judgment
 	Tokens           int64    `json:"tokens"`           // set by code
 }
 
@@ -428,7 +430,8 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if err != nil {
 		return again, err
 	}
-	if err := l.record(m, ledger.Fact{ID: id, Kind: kindJudgment, Quiet: true, Text: string(raw)}); err != nil {
+	policy := fingerprint(j.Instructions) + "@" + fingerprint(present.Goals)
+	if err := l.record(m, ledger.Fact{ID: id, Kind: kindJudgment, Quiet: true, Policy: policy, Text: string(raw)}); err != nil {
 		return again, err
 	}
 	fmt.Printf("[loop] %s: %d new facts -> %d steps, %d tokens\n", m, len(st.news), len(j.Steps), tokens)
@@ -439,6 +442,11 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 		}
 	}
 	return again, err
+}
+
+func fingerprint(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return fmt.Sprintf("%x", sum[:8])
 }
 
 // judge turns a panic into an error, so one bad answer cannot restart the process forever.
