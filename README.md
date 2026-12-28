@@ -58,6 +58,16 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper
 
 **How good are its decisions?** `cmd/restate-looper/testdata/bench` has one file for each situation where Looper really got something wrong, or easily could: the ledger at that moment, and what a good outcome is. `LOOPER_BENCH=3 go test ./cmd/restate-looper -run TestBench -count=1 -v` asks the model about each three times and has the answers graded, which takes about three minutes and spends model calls. Before changing a text that a model is given, ask with the old and the new one five times each on the same cases (`LOOPER_BENCH_POLICY` names another `looper.md`; for the code, use two checkouts) and put both results for every situation into the pull request. The same text asked twice already differs by one or two in a situation, so ask five more times only where the new one has two or more fewer. If it then has four or more fewer out of ten, ask 20 more times with both and count only these: four or more fewer among them is worse. Without that last step, an estimated one harmless change in nine would look worse by chance. It measures judgment only: whether a step then works, or a review is good, it does not show. When Looper gets something wrong, add a file, judged by what could be known then and without anything private.
 
+**Would a review change?** Before editing `charter.md`, `review.md` or `settle.md`, put one `<PR number> <review fact ID>` per line in `ids.txt`. Compare the two policies on the same historical diffs and inspect the changes yourself.
+
+```sh
+LOOPER_REPLAY=ids.txt LOOPER_REPLAY_LEDGER=/path/to/ledger/owner__repo \
+LOOPER_REPLAY_MIRROR=/path/to/mirror.git LOOPER_REPLAY_OLD=old/policies LOOPER_REPLAY_NEW=policies \
+go test ./cmd/restate-looper -run TestReplayReviews -count=1 -timeout 4h -v
+```
+
+Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<base>`). Set `LOOPER_REPLAY_CHECK=1` to inspect inputs for free. Otherwise each pair costs two model sessions. `LOOPER_REPLAY_TOKENS` defaults to 3,400,000 tokens, an estimate based on completed reviews that can overrun. Set `LOOPER_REPLAY_OUT` to a fresh directory per comparison to save opinions and resume. This neither runs PR code nor measures what happened after merge.
+
 **How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 5s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
 
 **Goals.** A `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`). Every judgment reads it, so rules that must always hold belong there.
