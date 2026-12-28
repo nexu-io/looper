@@ -65,11 +65,13 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper
 
 ```sh
 LOOPER_REPLAY=ids.txt LOOPER_REPLAY_LEDGER=/path/to/ledger/owner__repo \
-LOOPER_REPLAY_MIRROR=/path/to/mirror.git LOOPER_REPLAY_OLD=old/policies LOOPER_REPLAY_NEW=policies \
+LOOPER_REPLAY_MIRROR=/path/to/mirror.git LOOPER_REPLAY_RUNS=owner/repo LOOPER_REPLAY_NEW=policies \
 go test ./cmd/restate-looper -run TestReplayReviews -count=1 -timeout 4h -v
 ```
 
-Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<base>`). Set `LOOPER_REPLAY_CHECK=1` to inspect inputs for free. Otherwise each pair costs two model sessions. `LOOPER_REPLAY_TOKENS` defaults to 3,400,000 tokens, an estimate based on completed reviews that can overrun. Set `LOOPER_REPLAY_OUT` to a fresh directory per comparison to save opinions and resume. This neither runs PR code nor measures what happened after merge.
+Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<base>`). Set `LOOPER_REPLAY_CHECK=1` to inspect inputs for free. Otherwise each side costs a model session. `LOOPER_REPLAY_TOKENS` defaults to 3,400,000 tokens, an estimate based on completed reviews that can overrun. Set `LOOPER_REPLAY_OUT` to a fresh directory per comparison to save opinions and resume. Without `LOOPER_REPLAY_OLD` the recorded review stands for the old side and costs nothing.
+
+`LOOPER_REPLAY_RUNS` is the `--run-in` repository. When the reviewer wants to run something, it gets the scripts and output recorded during the original review, read from the old logs with `gh`; a review without them is skipped. Leave it out and nearly everything passes. Those logs already hold the answer, so this shows whether the new text still holds a merge for what was found, not whether a review would find it. It neither runs PR code nor measures what happened after merge.
 
 **How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 5s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
 
