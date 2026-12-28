@@ -143,9 +143,12 @@ func (l *Loop) reviewNewCode(m ledger.Matter, st *state) error {
 	if m.Number == 0 || !slices.ContainsFunc(st.news, func(f ledger.Fact) bool {
 		return slices.Contains([]string{kindOpened, kindReopened, kindPushed, kindReady}, f.Kind)
 	}) {
-		return nil
+		return l.checkBase(m) // do not prepare a prompt for a pull request that moved away
 	}
 	now, err := l.World.State(l.ctx, m)
+	if err == nil && l.outside(m, now) {
+		return errOutside
+	}
 	if err != nil || !now.Open || !now.Pull || now.Draft {
 		return err
 	}
@@ -253,6 +256,12 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 			return ctx.Err() // shutting down, or the code was replaced
 		}
 		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Tokens: tokens, Text: text})
+	}
+	// A restart can pick up a review requested before the target changed.
+	if err := l.checkBase(m); errors.Is(err, errOutside) {
+		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: err.Error()})
+	} else if err != nil {
+		return err
 	}
 	runs, err := l.facts(m, kindReviewRun, kindReview)
 	if err != nil {

@@ -27,7 +27,7 @@ func TestOwnErrorsWakeOnceAndShowHowLongTheyLast(t *testing.T) {
 		if len(*woken) != 3 {
 			t.Fatal(*woken)
 		}
-		c.repos = map[string]bool{"o/r": true}
+		c.repos = map[string]string{"o/r": ""}
 		c.report(errors.New("nobody here can fix Looper"))
 		if n := len(factsOf(t, c, 0)); n != 32 {
 			t.Fatal(n)
@@ -73,7 +73,7 @@ func TestAFailedStartIsReported(t *testing.T) {
 // Other repositories may be private, and what is recorded here can become a public issue.
 func TestOwnErrorsDoNotNameOtherRepositories(t *testing.T) {
 	c, _ := newTestChannel(t)
-	c.repos["acme/secret.plan"], c.repos["acme/api"], c.repos["acme/api-hidden"] = true, true, true
+	c.repos["acme/secret.plan"], c.repos["acme/api"], c.repos["acme/api-hidden"] = "", "", ""
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)

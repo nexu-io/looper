@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -72,7 +73,8 @@ const (
 // Loop looks after every matter of the listed repositories.
 type Loop struct {
 	Ledger *ledger.Ledger
-	Repos  []string // lowercase owner/repo
+	Repos  []string          // lowercase owner/repo
+	Bases  map[string]string // target branch, or empty for all
 	World  World
 	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
 	Review Reviewer
@@ -187,6 +189,9 @@ func (l *Loop) alarm(m ledger.Matter, at time.Time) {
 			}
 			again, err := l.look(m)
 			busy.free()
+			if errors.Is(err, errOutside) {
+				return // wait for a new event: the same facts would wake it at once
+			}
 			if err != nil && l.ctx.Err() == nil {
 				l.Report(fmt.Errorf("%s: %w", m, err))
 				again = time.Now().Add(l.Retry)
@@ -375,6 +380,27 @@ func (l *Loop) settled(st *state) (at time.Time) {
 		}
 	}
 	return at
+}
+
+var errOutside = errors.New("outside the watched branch")
+
+func (l *Loop) outside(m ledger.Matter, now State) bool {
+	base := l.Bases[m.Repo]
+	return base != "" && m.Number != 0 && (!now.Pull || now.Base != base)
+}
+
+func (l *Loop) checkBase(m ledger.Matter) error {
+	if l.Bases[m.Repo] == "" || m.Number == 0 {
+		return nil
+	}
+	now, err := l.World.State(l.ctx, m)
+	if err != nil {
+		return err
+	}
+	if l.outside(m, now) {
+		return fmt.Errorf("%w: %s has base %q, watching %q", errOutside, m, now.Base, l.Bases[m.Repo])
+	}
+	return nil
 }
 
 // look finishes what was left over and then, if it is time, takes one judgment. A time means

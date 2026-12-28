@@ -24,7 +24,7 @@ func newTestChannel(t *testing.T) (*channel, *[]string) {
 		t.Fatal(err)
 	}
 	var woken []string
-	return &channel{ledger: l, self: "looper[bot]", repos: map[string]bool{slug: true}, wake: func(m ledger.Matter) error {
+	return &channel{ledger: l, self: "looper[bot]", repos: map[string]string{slug: ""}, wake: func(m ledger.Matter) error {
 		woken = append(woken, m.String())
 		return nil
 	}}, &woken
@@ -292,6 +292,7 @@ func TestOnlyIssuesFromHereCount(t *testing.T) {
 }
 
 type fakeChanges struct {
+	changeSource
 	since   []time.Time
 	items   [][2]string
 	reviews []string

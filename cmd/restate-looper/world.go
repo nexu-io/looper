@@ -75,7 +75,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 	}
 	p.MayFix = w.mayFix(m.Repo, now)
 	if w.CanAct(m.Repo) {
-		p.Requests = ghclient.Requests(m.Number, now.Pull, mayMerge)
+		p.Requests = w.Requests(m.Repo, m.Number, now.Pull, mayMerge)
 	}
 	for _, login := range who {
 		if _, done := p.People[login]; done || login == "" {
@@ -188,7 +188,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	w := world{client, workDir, ch, fixIn, fixer}
 	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
 	l := &loop.Loop{
-		Ledger: facts, World: w,
+		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
 			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, PolicyHash: func() string { return computePolicyHash(policiesDir) },
