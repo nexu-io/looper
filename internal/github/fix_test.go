@@ -74,10 +74,10 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if link, err := f.Open(t.Context(), "O/r", 7, sha, "Fix it", "Because.", ch); err == nil {
+	if link, err := f.Open(t.Context(), "O/r", "looper/fix-7", 7, sha, "Fix it", "Because.", ch); err == nil {
 		t.Fatal("GitHub failed, but not this: ", link)
 	}
-	link, err := f.Offer(t.Context(), "O/r", 7, "Fix it\n\nFixes #7\n\nBecause.")
+	link, err := f.Offer(t.Context(), "O/r", "looper/fix-7", "Fix it\n\nFixes #7\n\nBecause.")
 	if err != nil || link != "https://github.com/O/r/pull/9" {
 		t.Fatal(link, err)
 	}
@@ -105,7 +105,7 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 	}
 
 	// The next round goes on top of the first.
-	if made, err := f.Add(t.Context(), "O/r", 7, "head", "Go on", "Because.", ch); err != nil || made != "made" {
+	if made, err := f.Add(t.Context(), "O/r", "O/r:looper/fix-7", "head", "Go on", "Because.", ch); err != nil || made != "made" {
 		t.Fatal(made, err)
 	}
 	for path, want := range map[string]string{
@@ -116,13 +116,14 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 		}
 	}
 	for now, want := range map[Status]int{
-		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:    7,
-		{Pull: true, Base: "main", Author: "fixer[bot]", From: "o/R:looper/fix-7"}:    7, // GitHub keeps the case, the ledger does not
-		{Pull: true, Base: "release", Author: "fixer[bot]", From: "O/r:looper/fix-7"}: 0,
-		{Pull: true, Base: "main", Author: "somebody", From: "O/r:looper/fix-7"}:      0,
-		{Pull: true, Base: "main", Author: "fixer[bot]", From: "else/r:looper/fix-7"}: 0,
-		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:Looper/fix-7"}:    0,
-		{Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:                0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:       7,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "o/R:looper/fix-7"}:       7, // GitHub keeps the case, the ledger does not
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7-again"}: 7,
+		{Pull: true, Base: "release", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:    0,
+		{Pull: true, Base: "main", Author: "somebody", From: "O/r:looper/fix-7"}:         0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "else/r:looper/fix-7"}:    0,
+		{Pull: true, Base: "main", Author: "fixer[bot]", From: "O/r:Looper/fix-7"}:       0,
+		{Base: "main", Author: "fixer[bot]", From: "O/r:looper/fix-7"}:                   0,
 	} {
 		if got := f.Issue("O/r", now); got != want {
 			t.Errorf("%+v: %d", now, got)
@@ -161,21 +162,47 @@ func TestWhatAFixMayNotContain(t *testing.T) {
 	}
 }
 
-// A fix is never written twice, and one that waits for its pull request is not lost.
+// Only a fix that was closed without being merged can be tried again, and only once. One that waits for
+// its pull request is not lost.
 func TestWhatBecameOfAnEarlierFix(t *testing.T) {
+	const (
+		first, again = "looper/fix-7", "looper/fix-7-again"
+		closed9      = `{"state":"closed","html_url":"https://github.com/o/r/pull/9"}`
+		closed12     = `{"state":"closed","html_url":"https://github.com/o/r/pull/12"}`
+		open12       = `{"state":"open","html_url":"https://github.com/o/r/pull/12"}`
+		merged12     = `{"state":"closed","merged_at":"2026-12-28T00:00:00Z","html_url":"https://github.com/o/r/pull/12"}`
+		link9        = "https://github.com/o/r/pull/9"
+		link12       = "https://github.com/o/r/pull/12"
+		ours         = `{"author":{"login":"fixer[bot]"},"commit":{"message":"Fix it\n\nBecause."}}`
+		theirs       = `{"author":{"login":"somebody"},"commit":{"message":"x"}}`
+	)
 	f := &Fixer{login: "fixer[bot]"}
-	for name, x := range map[string]struct{ pulls, commit, link, message string }{
-		"nothing yet":     {pulls: `[]`},
-		"a pull request":  {pulls: `[{"html_url":"https://github.com/o/r/pull/9"}]`, link: "https://github.com/o/r/pull/9"},
-		"only a branch":   {pulls: `[]`, commit: `{"author":{"login":"fixer[bot]"},"commit":{"message":"Fix it\n\nBecause."}}`, message: "Fix it\n\nBecause."},
-		"somebody else's": {pulls: `[]`, commit: `{"author":{"login":"somebody"},"commit":{"message":"x"}}`},
+	type on = map[string]string // by branch
+	for name, x := range map[string]struct {
+		pulls, commits        on
+		branch, link, message string
+		refused               bool
+	}{
+		"nothing yet":             {branch: first},
+		"open":                    {pulls: on{first: open12}, link: link12},
+		"merged":                  {pulls: on{first: merged12}, link: link12},
+		"merged, then closed":     {pulls: on{first: closed9 + "," + merged12}, link: link12},
+		"closed":                  {pulls: on{first: closed9}, commits: on{first: ours}, branch: again, link: link9},
+		"closed, then open":       {pulls: on{first: closed9, again: open12}, link: link12},
+		"closed, then merged":     {pulls: on{first: closed9, again: merged12}, link: link12},
+		"closed twice":            {pulls: on{first: closed9, again: closed12}, link: link12},
+		"only a branch":           {commits: on{first: ours}, branch: first, message: "Fix it\n\nBecause."},
+		"closed, then a branch":   {pulls: on{first: closed9}, commits: on{again: ours}, branch: again, link: link9, message: "Fix it\n\nBecause."},
+		"somebody else's":         {commits: on{first: theirs}, refused: true},
+		"closed, somebody else's": {pulls: on{first: closed9}, commits: on{again: theirs}, refused: true},
 	} {
 		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			commit := x.commits[strings.TrimPrefix(r.URL.Path, "/repos/o/r/commits/heads/")]
 			switch {
-			case r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("head") == "o:looper/fix-7" && r.URL.Query().Get("state") == "all":
-				_, _ = io.WriteString(w, x.pulls)
-			case r.URL.Path == "/repos/o/r/commits/heads/looper/fix-7" && x.commit != "":
-				_, _ = io.WriteString(w, x.commit)
+			case r.URL.Path == "/repos/o/r/pulls" && r.URL.Query().Get("state") == "all":
+				_, _ = io.WriteString(w, "["+x.pulls[strings.TrimPrefix(r.URL.Query().Get("head"), "o:")]+"]")
+			case commit != "":
+				_, _ = io.WriteString(w, commit)
 			default:
 				w.WriteHeader(http.StatusUnprocessableEntity)
 			}
@@ -184,9 +211,9 @@ func TestWhatBecameOfAnEarlierFix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		link, message, err := c.Earlier(t.Context(), f, "o/r", 7)
-		if link != x.link || message != x.message || errors.Is(err, ErrRefused) != (name == "somebody else's") {
-			t.Errorf("%s: %q %q %v", name, link, message, err)
+		branch, link, message, err := c.Earlier(t.Context(), f, "o/r", 7)
+		if branch != x.branch || link != x.link || message != x.message || errors.Is(err, ErrRefused) != x.refused || err != nil && !x.refused {
+			t.Errorf("%s: %q %q %q %v", name, branch, link, message, err)
 		}
 		hub.Close()
 	}
