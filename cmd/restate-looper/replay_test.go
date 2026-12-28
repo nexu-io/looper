@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,8 +48,8 @@ func replayRequest(root string, n int, id string) (c replayCase, err error) {
 		}
 		key, _ := url.PathUnescape(p[2])
 		at, _ := time.Parse("20060102T150405.000000000Z", p[0])
-		if p[1] == "review-run" && c.from.IsZero() && strings.HasPrefix(key, strings.TrimSuffix(id, "result")) {
-			c.from = at
+		if p[1] == "review-run" && strings.HasPrefix(key, strings.TrimSuffix(id, "result")) {
+			c.from = at // the last attempt is the one that gave the result
 		}
 		if p[1] != "opened" && p[1] != "review" && !(p[1] == "judgment" && key == judgment) {
 			continue
@@ -126,9 +127,9 @@ func replayRuns(slug string, c replayCase) (string, error) {
 		}
 		log = replayLogTime.ReplaceAllString(strings.ReplaceAll(log, "\r\n", "\n"), "")
 		_, log, _ = strings.Cut(log, "##[group]Run git init")
-		env, printed, _ := strings.Cut(log, "\n##[endgroup]\n")
-		env, script, _ := strings.Cut(env, "\n  SCRIPT: ")
-		if !strings.Contains(env, "COMMIT: "+c.req.HeadSHA) {
+		env, printed, whole := strings.Cut(log, "\n##[endgroup]\n")
+		env, script, ran := strings.Cut(env, "\n  SCRIPT: ")
+		if !whole || !ran || !strings.Contains(env, "COMMIT: "+c.req.HeadSHA) {
 			continue
 		}
 		printed, _, _ = strings.Cut(printed, "\nCleaning up orphan processes")
@@ -225,9 +226,6 @@ cases:
 			}
 		}
 		var recorded string
-		if err == nil && runsIn != "" {
-			recorded, err = replayRuns(runsIn, asked)
-		}
 		if err != nil {
 			summary.Skipped = append(summary.Skipped, line+": "+err.Error())
 			continue
@@ -241,10 +239,10 @@ cases:
 			var result struct {
 				*codexrpc.Opinion
 				Tokens int64 `json:"tokens"`
-				Ran    int   `json:"ran"` // how often it asked to run code
+				Ran    int64 `json:"ran"` // how often it asked to run code; -1 is unknown
 			}
 			if k == 0 && policies[0] == "" { // the live review stands for the old side
-				result.Opinion = &asked.live
+				result.Opinion, result.Ran = &asked.live, -1
 			}
 			if result.Opinion == nil && out != "" && !dry {
 				raw, err := os.ReadFile(path)
@@ -258,6 +256,13 @@ cases:
 					summary.BudgetStopped = true
 					summary.Skipped = append(summary.Skipped, lines[i:]...)
 					break cases
+				}
+				// Only now: what is already paid for counts even when its old logs are gone.
+				if runsIn != "" && recorded == "" {
+					if recorded, err = replayRuns(runsIn, asked); err != nil {
+						summary.Skipped = append(summary.Skipped, line+": "+err.Error())
+						continue cases
+					}
 				}
 				dir, remove, err := c.Checkout(t.Context(), req.Repo, n, req.HeadSHA, branch)
 				if err == nil {
@@ -283,7 +288,7 @@ cases:
 				}
 				if recorded != "" {
 					req.Run = func(context.Context, string) (string, error) {
-						if result.Ran++; result.Ran > 1 {
+						if atomic.AddInt64(&result.Ran, 1) > 1 {
 							return "Nothing more was recorded.", nil
 						}
 						return "Your script was not run. No machine is available for this review. These are scripts that did run against this commit and its base, with their real output:\n\n" + recorded, nil
@@ -327,4 +332,65 @@ cases:
 		}
 	}
 	check(json.NewEncoder(os.Stdout).Encode(summary))
+}
+
+func TestReplayCountsWhatIsAlreadyPaid(t *testing.T) {
+	dir := t.TempDir()
+	mirror, root, out := filepath.Join(dir, "m"), filepath.Join(dir, "o__r"), filepath.Join(dir, "out")
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q", "-b", "main", mirror}, {"-C", mirror, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x", "--date=2020-01-01T00:00:00Z"}} {
+		if _, err := replayGit(args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head, err := replayGit("-C", mirror, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"1", "2"} {
+		write(filepath.Join(root, n, "20990101T000000.000000000Z_review_"+n+"-a.result.md"), `{"commit":"`+head+`@p@main"}`+"\n"+`{"verdict":"approve_advisory"}`+"\n")
+	}
+	for _, side := range []string{"old", "new"} {
+		write(filepath.Join(out, "1-1-a.result-"+side+".json"), `{"verdict":"approve_advisory","tokens":100}`)
+	}
+	write(filepath.Join(dir, "ids"), "1 1-a.result\n2 2-a.result\n")
+	write(filepath.Join(dir, "p", "review.md"), "x")
+	for k, v := range map[string]string{"": filepath.Join(dir, "ids"), "_LEDGER": root, "_MIRROR": mirror, "_OUT": out, "_OLD": filepath.Join(dir, "p"), "_NEW": filepath.Join(dir, "p"), "_TOKENS": "200", "_RUNS": "none/none", "_BASE": "", "_CHECK": ""} {
+		t.Setenv("LOOPER_REPLAY"+k, v)
+	}
+	// No gh here, so looking up any old log fails, as when it has expired.
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(git, filepath.Join(dir, "bin", "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Join(dir, "bin"))
+	printed, err := os.Create(filepath.Join(dir, "printed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = printed
+	defer func() { os.Stdout = stdout }()
+	TestReplayReviews(t)
+	raw, err := os.ReadFile(printed.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); !strings.Contains(got, `"Pairs":1`) || !strings.Contains(got, `"Tokens":200,"BudgetStopped":true`) {
+		t.Fatalf("a finished pair was not counted: %s", got)
+	}
 }
