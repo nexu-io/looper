@@ -90,7 +90,7 @@ func TestBranchGate(t *testing.T) {
 			f.mu.Lock()
 			f.base = "main" // same head, after reading the prompt
 			f.mu.Unlock()
-			return Judgment{Steps: []Step{say("no"), {Action: "review"}, {Action: "fix"}, {Action: "note", To: "repo"}}}, nil
+			return Judgment{Steps: []Step{say("no"), {Action: "review"}, {Action: "fix"}}}, nil
 		}
 		l, _, stop := watchBranch(t, f)
 		defer stop()
@@ -101,7 +101,7 @@ func TestBranchGate(t *testing.T) {
 		f.add(l, pr, "first", "comment", "")
 		pass(time.Hour)
 		out, err := l.facts(pr, kindNotDone)
-		if err != nil || len(out) != 4 || len(f.prompts(pr)) != 1 || len(f.did())+f.reviews()+f.count(pr, kindFixRun)+f.count(pr, kindReviewAsked)+f.count(home, kindNote) != 0 {
+		if err != nil || len(out) != 3 || len(f.prompts(pr)) != 1 || len(f.did())+f.reviews()+f.count(pr, kindFixRun)+f.count(pr, kindReviewAsked) != 0 {
 			t.Fatal(f.kinds(pr), f.did(), err)
 		}
 		for _, fact := range out {

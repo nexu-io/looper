@@ -211,12 +211,6 @@ func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 	if err != nil {
 		return err
 	}
-	if err := l.checkBase(m); err != nil {
-		if errors.Is(err, errOutside) {
-			return fmt.Errorf("%w: %v", ErrFinal, err)
-		}
-		return err
-	}
 	if err := l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err != nil {
 		return fmt.Errorf("read what people said: %w", err)
 	}
@@ -294,13 +288,6 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	}
 	if to == m {
 		return notDone("a note goes to another matter"), nil
-	}
-	for _, matter := range []ledger.Matter{m, to} {
-		if err := l.checkBase(matter); errors.Is(err, errOutside) || errors.Is(err, ErrFinal) {
-			return notDone("%v", err), nil
-		} else if err != nil {
-			return ledger.Fact{}, err
-		}
 	}
 	if err := l.record(to, ledger.Fact{ID: "note-" + id, Kind: kindNote, Text: fmt.Sprintf("From the one looking after %s:\n%s", m, step.Text)}); err != nil {
 		return ledger.Fact{}, err

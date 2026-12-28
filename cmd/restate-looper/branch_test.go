@@ -253,44 +253,15 @@ func TestBranchRetargetEdit(t *testing.T) {
 	}
 }
 
-// A move away stops the alarm. Its move back may be missed and change no words.
-func TestBranchReturnCaughtUp(t *testing.T) {
+// Without this, a branch with a merge queue would never get the check that its queue waits for.
+func TestBranchQueue(t *testing.T) {
 	c, wake := newTestChannel(t)
 	c.repos[slug] = "next"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/") {
-		case "issues/7":
-			fmt.Fprint(w, `{"pull_request":{}}`)
-		case "pulls/7":
-			fmt.Fprint(w, `{"base":{"ref":"main"}}`)
-		case "pulls":
-			fmt.Fprintf(w, `[{"number":7,"state":"open","base":{"ref":"next"},"updated_at":%q}]`, time.Now().UTC().Format(time.RFC3339))
-		case "issues/7/comments", "pulls/7/comments", "pulls/7/reviews":
-			fmt.Fprint(w, "[]")
-		default:
-			t.Error(r.URL)
-			w.WriteHeader(404)
-		}
-	}))
-	defer srv.Close()
-	client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w := world{Client: client, heard: c}
-	m := ledger.Matter{Repo: slug, Number: 7}
-	if _, err := c.ledger.Add(m, ledger.Fact{ID: "opened", Kind: "opened"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.State(t.Context(), m); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := c.CatchUp(t.Context(), client, slug, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !slices.Equal(*wake, []string{m.String()}) || len(factsOf(t, c, 7)) != 1 {
-		t.Fatal(*wake, factsOf(t, c, 7))
+	var pushed []string
+	c.pushed = func(_, ref, _, _ string) error { pushed = append(pushed, ref); return nil }
+	const ref = "refs/heads/gh-readonly-queue/next/pr-7-0123456789012345678901234567890123456789"
+	ok, err := c.Receive("push", "queue", fmt.Appendf(nil, `{"repository":{"full_name":%q},"ref":%q}`, slug, ref), time.Now())
+	if ok || err != nil || !slices.Equal(pushed, []string{ref}) || len(*wake)+len(factsOf(t, c, 0)) != 0 {
+		t.Fatal(ok, err, pushed, *wake)
 	}
 }

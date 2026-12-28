@@ -33,7 +33,7 @@ type channel struct {
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
-	asleep sync.Map                                       // matters to wake even on a repeated fact
+	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -251,7 +251,7 @@ func (c *channel) onBranch(p *eventPayload, event, repo, base string) (bool, err
 		}
 		return branch == base, nil
 	case "push":
-		return p.Ref == "refs/heads/"+base, nil
+		return p.Ref == "refs/heads/"+base || ghclient.IsQueueRef(p.Ref), nil // pushed knows whose queue it is
 	case "check_run", "check_suite":
 		check := p.CheckRun
 		if event == "check_suite" {
@@ -544,9 +544,6 @@ func (c *channel) changes(ctx context.Context, source changeSource, target ledge
 					return added, err
 				}
 				if err := record(m, facts); err != nil {
-					return added, err
-				}
-				if err := c.rouse(m, false); err != nil {
 					return added, err
 				}
 				if err := comments(pr.Number); err != nil {

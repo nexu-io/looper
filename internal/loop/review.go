@@ -312,11 +312,6 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := l.checkBase(m); errors.Is(err, errOutside) {
-		return result(kindReviewFailed, err.Error())
-	} else if err != nil {
-		return err
-	}
 	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err

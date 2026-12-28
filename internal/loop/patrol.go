@@ -61,11 +61,6 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 			return err
 		}
 		if about != "" {
-			if err := l.checkBase(m); errors.Is(err, errOutside) {
-				continue
-			} else if err != nil {
-				return err
-			}
 			list.WriteString(about)
 			listed[m.Number], news = true, news || judged.After(saw)
 		}
@@ -91,12 +86,6 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 				continue
 			}
 			m := ledger.Matter{Repo: repo.Repo, Number: number}
-			if failed := l.checkBase(m); failed != nil {
-				if !errors.Is(failed, errOutside) {
-					err = errors.Join(err, failed)
-				}
-				continue
-			}
 			if failed := l.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: kindNote, Quiet: true,
 				Text: "From a look at what all matters concluded, which knows no more than that:\n" + n.Text}); failed != nil {
 				err = errors.Join(err, failed)

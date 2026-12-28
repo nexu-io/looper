@@ -199,7 +199,11 @@ func runServe(args []string) (err error) {
 
 	ch.self = client.Login()
 	ch.base = func(slug string, number int) (string, error) {
-		return client.PullBase(ctx, slug, number)
+		base, err := client.PullBase(ctx, slug, number)
+		if ghclient.Final(err) { // asking forever would hold up every other event
+			return "", fmt.Errorf("%w: %w", errBadEvent, err)
+		}
+		return base, err
 	}
 	ch.pushed = func(repo, ref, sha, by string) error {
 		err := final(client.Queued(ctx, repo, ref, sha, by))

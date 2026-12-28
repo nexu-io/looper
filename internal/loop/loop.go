@@ -434,9 +434,6 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if err != nil {
 		return again, err // GitHub could not be read; nothing was spent
 	}
-	if err := l.checkBase(m); err != nil {
-		return again, err
-	}
 	// The number of facts only grows, so two judgments of a matter never share an ID, whatever the
 	// clock says. The matter is part of it because notes and comments carry the ID elsewhere.
 	id := fmt.Sprintf("%d-%s-%d", m.Number, strconv.FormatInt(time.Now().Unix(), 36), len(st.entries))
