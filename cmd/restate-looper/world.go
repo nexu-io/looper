@@ -75,7 +75,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 	}
 	p.MayFix = w.mayFix(m.Repo, now)
 	if w.CanAct(m.Repo) {
-		p.Requests = ghclient.Requests(m.Number, now.Pull, mayMerge)
+		p.Requests = w.Requests(m.Repo, m.Number, now.Pull, mayMerge)
 	}
 	for _, login := range who {
 		if _, done := p.People[login]; done || login == "" {
@@ -91,6 +91,12 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
+	if err == nil && s.Pull && w.heard != nil {
+		if base := w.heard.repos[m.Repo]; base != "" && s.Base != base {
+			// A missed move back can leave the same title and comments.
+			w.heard.asleep.Store(m, true)
+		}
+	}
 	s.MayMerge, s.MayFix = s.Pull && w.MayMerge(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
 	return s, final(err)
 }
@@ -188,7 +194,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	w := world{client, workDir, ch, fixIn, fixer}
 	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
 	l := &loop.Loop{
-		Ledger: facts, World: w,
+		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
 			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, PolicyHash: func() string { return computePolicyHash(policiesDir) },
@@ -198,6 +204,9 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
 				if runCode {
 					req.Run = func(ctx context.Context, script string) (string, error) {
+						if err := client.CheckBase(ctx, req.Repo, req.PRNumber); err != nil {
+							return "", err
+						}
 						out, err := client.RunCode(ctx, req.Repo, req.HeadSHA, req.BaseRef, script)
 						fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
 						return out, err

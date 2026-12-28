@@ -63,9 +63,34 @@ Add -h to either for all flags.
 
 // --- serve subcommand ---
 
+func parseRepos(list, fix, merge string) (map[string]string, error) {
+	repos := map[string]string{}
+	for _, item := range strings.Split(list, ",") {
+		slug, base, scoped := strings.Cut(strings.TrimSpace(item), ":")
+		slug = strings.ToLower(slug)
+		owner, repo, _ := strings.Cut(slug, "/")
+		if owner == "" || repo == "" || strings.Contains(repo, "/") || scoped && (base == "" || strings.ContainsAny(base, ": ")) {
+			return nil, fmt.Errorf("--repos: %q must be owner/repo or owner/repo:branch", item)
+		}
+		if _, exists := repos[slug]; exists {
+			return nil, fmt.Errorf("--repos: %s is listed twice", slug)
+		}
+		repos[slug] = base
+	}
+	for flag, targets := range map[string]string{"--fix-into": fix, "--merge-into": merge} {
+		for _, target := range strings.Split(targets, ",") {
+			slug, branch, _ := strings.Cut(strings.TrimSpace(target), ":")
+			if base := repos[strings.ToLower(slug)]; base != "" && branch != base {
+				return nil, fmt.Errorf("%s %q must target %s as in --repos", flag, target, base)
+			}
+		}
+	}
+	return repos, nil
+}
+
 func runServe(args []string) (err error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle; events from other repos are ignored")
+	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo or owner/repo:branch list to handle")
 	pollEvery := fs.Duration("poll-deliveries", 5*time.Second, "How often to read new events from GitHub")
 	appCreds := fs.String("app-creds", ghclient.DefaultAppPath(), "The GitHub App's credentials, as setup-app saved them")
 	workDir := fs.String("work-dir", ".restate-looper", "Folder for the ledger, the goals and checkouts")
@@ -103,14 +128,15 @@ func runServe(args []string) (err error) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	bases, err := parseRepos(*repos, *fixInto, *mergeInto)
+	if err != nil {
+		return err
+	}
 	facts, err := ledger.Open(filepath.Join(*workDir, "ledger"))
 	if err != nil {
 		return err
 	}
-	ch := &channel{ledger: facts, repos: map[string]bool{}, runIn: strings.ToLower(*runIn)}
-	for _, slug := range strings.Split(*repos, ",") {
-		ch.repos[strings.ToLower(strings.TrimSpace(slug))] = true
-	}
+	ch := &channel{ledger: facts, repos: bases, runIn: strings.ToLower(*runIn)}
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			ch.report(fmt.Errorf("could not start: %w", err))
@@ -122,7 +148,8 @@ func runServe(args []string) (err error) {
 
 	var people []string
 	for _, target := range strings.Split(*peopleDecide, ",") {
-		if slug, path, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && filepath.IsLocal(path) && ch.repos[strings.ToLower(slug)] {
+		slug, path, _ := strings.Cut(strings.TrimSpace(target), ":")
+		if _, ok := ch.repos[strings.ToLower(slug)]; ok && filepath.IsLocal(path) {
 			people = append(people, target)
 		} else if target != "" {
 			return fmt.Errorf("--people-decide %q must be owner/repo:path of a repository in --repos, with a path inside it", target)
@@ -133,7 +160,7 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	client, err := ghclient.NewClient(ghclient.ClientConfig{
-		App: app, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
+		App: app, Bases: bases, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
 	})
 	if err != nil {
 		return err
@@ -171,6 +198,9 @@ func runServe(args []string) (err error) {
 	defer codex.Close()
 
 	ch.self = client.Login()
+	ch.base = func(slug string, number int) (string, error) {
+		return client.PullBase(ctx, slug, number)
+	}
 	ch.pushed = func(repo, ref, sha, by string) error {
 		err := final(client.Queued(ctx, repo, ref, sha, by))
 		if errors.Is(err, loop.ErrFinal) {
@@ -191,9 +221,6 @@ func runServe(args []string) (err error) {
 	repoIDs := map[int64]bool{}
 	for slug := range ch.repos {
 		owner, repo, _ := strings.Cut(slug, "/")
-		if owner == "" || repo == "" || strings.Contains(repo, "/") {
-			return fmt.Errorf("--repos: %q is not owner/repo", slug)
-		}
 		id, err := client.RepositoryID(ctx, owner, repo)
 		if err != nil {
 			return err

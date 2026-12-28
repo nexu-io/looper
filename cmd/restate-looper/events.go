@@ -26,13 +26,14 @@ var errBadEvent = errors.New("bad event")
 // deliveries and the daily catch-up share it; a thing reported twice has one ID and is kept once.
 type channel struct {
 	ledger *ledger.Ledger
-	self   string          // our own account; its actions are recorded but wake nobody
-	repos  map[string]bool // lowercase owner/repo
-	runIn  string          // lowercase owner/repo where reviews run code, on a branch of its own
+	self   string            // our own account; its actions are recorded but wake nobody
+	repos  map[string]string // lowercase owner/repo -> target branch, or empty for all
+	base   func(repo string, number int) (string, error)
+	runIn  string // lowercase owner/repo where reviews run code, on a branch of its own
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
-	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
+	asleep sync.Map                                       // matters to wake even on a repeated fact
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -56,6 +57,7 @@ type eventItem struct {
 	User        struct {
 		Login string `json:"login"`
 	} `json:"user"`
+	Base struct{ Ref string } `json:"base"`
 	Head struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
@@ -63,6 +65,11 @@ type eventItem struct {
 	PullRequest *struct {
 		MergedAt time.Time `json:"merged_at"`
 	} `json:"pull_request"`
+}
+
+type checkPull struct {
+	Number int                  `json:"number"`
+	Base   struct{ Ref string } `json:"base"`
 }
 
 type checkItem struct {
@@ -75,11 +82,9 @@ type checkItem struct {
 	Suite      struct {
 		HeadBranch string `json:"head_branch"`
 	} `json:"check_suite"`
-	Link         string `json:"html_url"`
-	PullRequests []struct {
-		Number int `json:"number"`
-	} `json:"pull_requests"`
-	App struct {
+	Link         string      `json:"html_url"`
+	PullRequests []checkPull `json:"pull_requests"`
+	App          struct {
 		Slug string `json:"slug"`
 	} `json:"app"`
 }
@@ -223,16 +228,68 @@ func ciKind(event string, c *checkItem) string {
 	}
 }
 
-// Receive records one event and wakes what it belongs to. It reports false for repositories we
-// do not look after.
+// On a shared check only the matching pull requests hear the result. Only a check
+// with none to begin with can belong to the branch itself.
+func (c *channel) onBranch(p *eventPayload, event, repo, base string) (bool, error) {
+	switch event {
+	case "pull_request", "pull_request_review", "pull_request_review_comment":
+		return p.PullRequest != nil && p.PullRequest.Number > 0 && p.PullRequest.Base.Ref == base, nil
+	case "issue_comment":
+		if p.Issue == nil || p.Issue.PullRequest == nil || p.Issue.Number <= 0 {
+			return false, nil
+		}
+		// Even a known pull request may have changed its target.
+		if c.base == nil {
+			return false, errors.New("cannot look up the target branch")
+		}
+		branch, err := c.base(repo, p.Issue.Number)
+		if err != nil {
+			return false, err
+		}
+		if branch == "" {
+			return false, fmt.Errorf("no target branch for %s#%d", repo, p.Issue.Number)
+		}
+		return branch == base, nil
+	case "push":
+		return p.Ref == "refs/heads/"+base, nil
+	case "check_run", "check_suite":
+		check := p.CheckRun
+		if event == "check_suite" {
+			check = p.CheckSuite
+		}
+		if check == nil {
+			return false, nil
+		}
+		if len(check.PullRequests) == 0 {
+			branch := check.HeadBranch
+			if branch == "" && event == "check_run" {
+				branch = check.Suite.HeadBranch
+			}
+			return branch == base, nil
+		}
+		check.PullRequests = slices.DeleteFunc(check.PullRequests, func(pr checkPull) bool {
+			return pr.Number <= 0 || pr.Base.Ref != base
+		})
+		return len(check.PullRequests) > 0, nil
+	}
+	return false, nil
+}
+
+// Receive records one event and wakes what it belongs to.
 func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, error) {
 	var p eventPayload
 	if err := json.Unmarshal(body, &p); err != nil {
 		return false, fmt.Errorf("%w: invalid json payload", errBadEvent)
 	}
 	repo := strings.ToLower(p.Repository.FullName)
-	if !c.repos[repo] {
+	base, ok := c.repos[repo]
+	if !ok {
 		return false, nil
+	}
+	if base != "" {
+		if keep, err := c.onBranch(&p, event, repo, base); err != nil || !keep {
+			return false, err
+		}
 	}
 	if event == "push" && c.pushed != nil {
 		if err := c.pushed(repo, p.Ref, p.After, p.Sender.Login); err != nil {
@@ -258,7 +315,7 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
-		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, event == "push" && p.Ref != "refs/heads/"+p.Repository.DefaultBranch); err != nil {
+		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, event == "push" && base == "" && p.Ref != "refs/heads/"+p.Repository.DefaultBranch); err != nil {
 			return false, err
 		}
 	}
@@ -272,7 +329,7 @@ var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)
 // tell lets the issues that a pull request closes know of it, once. Otherwise whoever looks after
 // one learns only by chance that somebody is on it.
 func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
-	if f.Kind != "opened" && f.Kind != "edited" || !strings.HasSuffix(f.Link, fmt.Sprintf("/pull/%d", m.Number)) {
+	if c.repos[m.Repo] != "" || f.Kind != "opened" && f.Kind != "edited" || !strings.HasSuffix(f.Link, fmt.Sprintf("/pull/%d", m.Number)) {
 		return nil
 	}
 	title, body, _ := strings.Cut(f.Text, "\n")
@@ -346,6 +403,8 @@ const (
 )
 
 type changeSource interface {
+	Pulls(ctx context.Context, slug, base string, page int) ([]json.RawMessage, int, error)
+	Comments(ctx context.Context, slug string, number int, each func(string, json.RawMessage) error) error
 	Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error
 	Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error
 }
@@ -362,7 +421,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	if last.ID != "" {
 		since = last.At.Add(-time.Hour)
 	}
-	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return last.ID == "" && f.At.Before(boundary) })
+	added, err := c.changes(ctx, source, home, since, func(f ledger.Fact) bool { return last.ID == "" && f.At.Before(boundary) })
 	if err != nil {
 		return err
 	}
@@ -373,7 +432,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 
 // Hear reads what was said lately, before a step that rests on nobody objecting. Events can be late.
 func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter, since time.Time) error {
-	if _, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }); err != nil {
+	if _, err := c.changes(ctx, source, m, since, func(ledger.Fact) bool { return false }); err != nil {
 		return err
 	}
 	return c.reviews(ctx, source, m, since, func(ledger.Fact) bool { return false })
@@ -401,8 +460,21 @@ func (c *channel) reviews(ctx context.Context, source changeSource, m ledger.Mat
 
 // changes records what changed in a repository since then, with the reviews of open pull requests,
 // and says how much of the rest was new.
-func (c *channel) changes(ctx context.Context, source changeSource, repo string, since time.Time, quiet func(ledger.Fact) bool) (added int, err error) {
-	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
+func (c *channel) changes(ctx context.Context, source changeSource, target ledger.Matter, since time.Time, quiet func(ledger.Fact) bool) (added int, err error) {
+	repo := target.Repo
+	record := func(m ledger.Matter, facts []ledger.Fact) error {
+		for _, f := range facts {
+			isNew, err := c.add(m, f, quiet(f))
+			if err != nil {
+				return err
+			}
+			if isNew {
+				added++
+			}
+		}
+		return nil
+	}
+	one := func(number int, what string, raw json.RawMessage) error {
 		var it eventItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
@@ -413,12 +485,15 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 				return err
 			}
 		} else {
-			url := it.IssueURL
-			if what == "line_comment" {
-				url = it.PullURL
-			}
-			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
-				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
+			m.Number = number
+			if number == 0 {
+				url := it.IssueURL
+				if what == "line_comment" {
+					url = it.PullURL
+				}
+				if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
+					return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
+				}
 			}
 			kind := strings.ReplaceAll(what, "_", "-")
 			first := it.comment(kind, false)
@@ -431,20 +506,59 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 				facts = append(facts, it.comment(kind, edited))
 			}
 		}
-		for _, f := range facts {
-			isNew, err := c.add(m, f, quiet(f))
-			if err != nil {
-				return err
-			}
-			if isNew {
-				added++
-			}
+		if err := record(m, facts); err != nil {
+			return err
 		}
 		if it.PullRequest != nil && it.State == "open" {
 			return c.reviews(ctx, source, m, since, quiet)
 		}
 		return nil
-	})
+	}
+	comments := func(n int) error {
+		return source.Comments(ctx, repo, n, func(what string, raw json.RawMessage) error { return one(n, what, raw) })
+	}
+	if base := c.repos[repo]; base == "" {
+		err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error { return one(0, what, raw) })
+	} else if target.Number != 0 { // Hear only needs this pull request.
+		err = comments(target.Number)
+	} else {
+		for page := 1; page > 0; {
+			items, next, err := source.Pulls(ctx, repo, base, page)
+			if err != nil {
+				return added, err
+			}
+			for _, raw := range items {
+				var pr eventItem
+				if err := json.Unmarshal(raw, &pr); err != nil {
+					return added, err
+				}
+				if pr.UpdatedAt.Before(since) {
+					return added, nil
+				}
+				if pr.Number <= 0 || pr.Base.Ref != base {
+					continue
+				}
+				m := ledger.Matter{Repo: repo, Number: pr.Number}
+				facts, err := c.missed(m, &pr)
+				if err != nil {
+					return added, err
+				}
+				if err := record(m, facts); err != nil {
+					return added, err
+				}
+				if err := c.rouse(m, false); err != nil {
+					return added, err
+				}
+				if err := comments(pr.Number); err != nil {
+					return added, err
+				}
+				if err := c.reviews(ctx, source, m, time.Time{}, quiet); err != nil {
+					return added, err
+				}
+			}
+			page = next
+		}
+	}
 	return added, err
 }
 
@@ -460,6 +574,14 @@ func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err
 	}
 	changed := func(kind, text string) ledger.Fact {
 		return ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.UpdatedAt.Unix()), Kind: kind, At: it.UpdatedAt, Link: it.Link, Text: text}
+	}
+	// An edit that brought a pull request here can arrive before its opening.
+	if c.repos[m.Repo] != "" && words.Kind == "edited" {
+		if known, err := c.ledger.Has(m, "opened"); err != nil {
+			return nil, err
+		} else if !known {
+			words = ledger.Fact{}
+		}
 	}
 	if now := it.opened(); words.ID == "" {
 		out = append(out, now)

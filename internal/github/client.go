@@ -19,7 +19,8 @@ var ErrWriteBlocked = errors.New("not allowed to change this on GitHub")
 // ClientConfig says who Looper is on GitHub and what it may do there.
 type ClientConfig struct {
 	// App is Looper's identity. Without it the client only reads what is public.
-	App *App
+	App   *App
+	Bases map[string]string // lowercase owner/repo -> target branch, or empty for all
 	// ActIn lists owner/repo where Looper may send what the rules allow. Everywhere else it only reads.
 	ActIn []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
@@ -38,6 +39,7 @@ type Client struct {
 	gh             *gh.Client // only reads, with a cache
 	writeGH        *gh.Client // no cache, and lets only what a rule allows through
 	slug           string
+	bases          map[string]string
 	actIn          []string
 	mergeInto      []string
 	reservedLabels []string
@@ -75,7 +77,7 @@ func given(in []string) (out []string) {
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	c := &Client{reservedLabels: given(cfg.ReservedLabels), runIn: strings.ToLower(cfg.RunIn), runPoll: 5 * time.Second, logWait: 10 * time.Second}
+	c := &Client{bases: cfg.Bases, reservedLabels: given(cfg.ReservedLabels), runIn: strings.ToLower(cfg.RunIn), runPoll: 5 * time.Second, logWait: 10 * time.Second}
 	for _, slug := range given(cfg.ActIn) {
 		c.actIn = append(c.actIn, strings.ToLower(slug))
 	}
@@ -106,7 +108,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
-	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, runIn: c.runIn, next: login})
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, bases: c.bases, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }
 

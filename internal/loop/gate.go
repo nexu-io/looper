@@ -149,6 +149,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("could not read the current state: %v", err), nil
 	case err != nil:
 		return ledger.Fact{}, err
+	case l.outside(m, now):
+		return notDone("outside the watched branch: base is %q, watching %q", now.Base, l.Bases[m.Repo]), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
 	case !now.Open && (step.Action == "review" || step.Action == "fix"):
@@ -207,6 +209,12 @@ func (st *state) told(m ledger.Matter) bool {
 func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 	st, err := l.load(m)
 	if err != nil {
+		return err
+	}
+	if err := l.checkBase(m); err != nil {
+		if errors.Is(err, errOutside) {
+			return fmt.Errorf("%w: %v", ErrFinal, err)
+		}
 		return err
 	}
 	if err := l.World.Hear(l.ctx, m, st.lastAt.Seen.Add(-time.Hour)); err != nil {
@@ -286,6 +294,13 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	}
 	if to == m {
 		return notDone("a note goes to another matter"), nil
+	}
+	for _, matter := range []ledger.Matter{m, to} {
+		if err := l.checkBase(matter); errors.Is(err, errOutside) || errors.Is(err, ErrFinal) {
+			return notDone("%v", err), nil
+		} else if err != nil {
+			return ledger.Fact{}, err
+		}
 	}
 	if err := l.record(to, ledger.Fact{ID: "note-" + id, Kind: kindNote, Text: fmt.Sprintf("From the one looking after %s:\n%s", m, step.Text)}); err != nil {
 		return ledger.Fact{}, err
