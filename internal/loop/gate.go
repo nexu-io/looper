@@ -149,8 +149,8 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("could not read the current state: %v", err), nil
 	case err != nil:
 		return ledger.Fact{}, err
-	case l.outside(m, now):
-		return notDone("outside the watched branch: base is %q, watching %q", now.Base, l.Bases[m.Repo]), nil
+	case l.Bases[m.Repo] != "" && now.Base != l.Bases[m.Repo]:
+		return notDone("it goes into %q, and Looper only looks after %q here", now.Base, l.Bases[m.Repo]), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
 	case !now.Open && (step.Action == "review" || step.Action == "fix"):

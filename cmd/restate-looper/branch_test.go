@@ -19,19 +19,9 @@ import (
 )
 
 func TestBranchFlags(t *testing.T) {
-	repos, err := parseRepos("O/r:Release/Next, O/s", "o/R:Release/Next", "o/r:Release/Next,o/s:main")
-	if err != nil || len(repos) != 2 || repos["o/r"] != "Release/Next" || repos["o/s"] != "" {
-		t.Fatal(repos, err)
-	}
-	for _, tc := range []struct{ list, fix, merge, want string }{
-		{"o/r,o/R", "", "", "--repos"},
-		{"o/r:next,O/r:main", "", "", "--repos"},
-		{"o/r:", "", "", "--repos"},
-		{"o/r:next", "o/R:main", "", "--fix-into"},
-		{"o/r:next", "", "o/r:next,O/r:Next", "--merge-into"},
-	} {
-		if _, err := parseRepos(tc.list, tc.fix, tc.merge); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%+v: %v", tc, err)
+	for _, list := range []string{"o/r,o/R", "o/r:next,O/r", "o/r:"} {
+		if err := runServe([]string{"--repos", list, "--work-dir", t.TempDir(), "--app-creds", "missing"}); err == nil || !strings.Contains(err.Error(), "--repos") {
+			t.Errorf("%s: %v", list, err)
 		}
 	}
 }
@@ -56,6 +46,7 @@ func TestBranchEvents(t *testing.T) {
 		{"issue_comment", `"comment":{"id":4},"issue":{"number":9}`, -1},
 		{"label", `"label":{"name":"bug"}`, -1},
 		{"pull_request", `"pull_request":{"number":7}`, -1},
+		{"create", `"ref":"next","ref_type":"branch"`, -1},
 		{"check_run", `"check_run":{"status":"completed","head_branch":"next","pull_requests":[{"number":7}]}`, -1},
 		{"push", `"ref":"refs/tags/next"`, -1},
 	} {
@@ -127,7 +118,7 @@ func TestBranchCommentRetries(t *testing.T) {
 		case 1:
 			w.WriteHeader(502)
 		case 2:
-			fmt.Fprint(w, `{}`)
+			w.WriteHeader(500)
 		case 3:
 			fmt.Fprint(w, `{"base":{"ref":"next"}}`)
 		default:
@@ -172,28 +163,25 @@ func TestBranchCatchUp(t *testing.T) {
 		q := r.URL.Query()
 		switch path {
 		case "pulls":
-			if q.Get("state") != "all" || q.Get("base") != "release/Next" || q.Get("sort") != "updated" || q.Get("direction") != "desc" {
+			if q.Get("state") != "all" || q.Get("base") != "release/Next" {
 				t.Error(r.URL)
 			}
 			switch q.Get("page") {
 			case "1":
 				w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
-				fmt.Fprintf(w, `[{"number":7,"state":"closed","base":{"ref":"release/Next"},"created_at":%s,"closed_at":%s,"merged_at":%s,"updated_at":%q},{"number":8,"base":{"ref":"main"},"updated_at":%q}]`, old, old, old, now.Format(time.RFC3339), now.Format(time.RFC3339))
+				fmt.Fprintf(w, `[{"number":7,"state":"closed","base":{"ref":"release/Next"},"created_at":%s,"closed_at":%s,"merged_at":%s,"updated_at":%q}]`, old, old, old, now.Format(time.RFC3339))
 			case "2":
 				if round.Load() == 0 {
 					fmt.Fprint(w, "[]")
 					return
 				}
-				w.Header().Set("Link", `<https://x/?page=3>; rel="next"`)
 				fmt.Fprintf(w, `[{"number":9,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q},{"number":10,"base":{"ref":"release/Next"},"updated_at":%s}]`, old, now.Format(time.RFC3339), old)
-			default:
-				t.Error("past since", r.URL)
 			}
 		case "issues/7/comments", "issues/9/comments":
-			fmt.Fprintf(w, `[{"id":11,"body":"comment","created_at":%s}]`, old)
+			fmt.Fprintf(w, `[{"id":11,"issue_url":%q,"body":"comment","created_at":%s}]`, strings.TrimSuffix(path, "/comments"), old)
 		case "pulls/7/comments", "pulls/9/comments":
-			fmt.Fprintf(w, `[{"id":12,"body":"line","created_at":%s}]`, old)
-		case "pulls/7/reviews", "pulls/9/reviews":
+			fmt.Fprintf(w, `[{"id":12,"pull_request_url":%q,"body":"line","created_at":%s}]`, strings.TrimSuffix(path, "/comments"), old)
+		case "pulls/9/reviews":
 			fmt.Fprintf(w, `[{"id":13,"body":"review","submitted_at":%s}]`, old)
 		default:
 			t.Error("unexpected list", r.URL)
@@ -201,7 +189,7 @@ func TestBranchCatchUp(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL})
+	client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL, Bases: c.repos})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,10 +213,10 @@ func TestBranchCatchUp(t *testing.T) {
 	if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, now); err != nil {
 		t.Fatal(err)
 	}
-	if len(*wake) != 0 || len(factsOf(t, c, 8))+len(factsOf(t, c, 10)) != 0 {
+	if len(*wake) != 0 || len(factsOf(t, c, 10)) != 0 {
 		t.Fatal(*wake)
 	}
-	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment", "review-submitted"}, 9: {"opened", "comment", "line-comment", "review-submitted"}} {
+	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment"}, 9: {"opened", "review-submitted", "comment", "line-comment"}} {
 		var kinds []string
 		for _, f := range factsOf(t, c, n) {
 			kinds = append(kinds, f.Kind)
@@ -236,20 +224,6 @@ func TestBranchCatchUp(t *testing.T) {
 		if !slices.Equal(kinds, want) {
 			t.Fatal(n, kinds)
 		}
-	}
-}
-
-func TestBranchRetargetEdit(t *testing.T) {
-	c, wake := newTestChannel(t)
-	c.repos[slug] = "next"
-	raw := fmt.Appendf(nil, `{"repository":{"full_name":%q},"action":"edited","pull_request":{"number":7,"base":{"ref":"next"},"title":"change"}}`, slug)
-	if ok, err := c.Receive("pull_request", "edit", raw, time.Now()); !ok || err != nil {
-		t.Fatal(ok, err)
-	}
-	m := ledger.Matter{Repo: slug, Number: 7}
-	got, err := c.missed(m, &eventItem{Number: 7, Title: "change"})
-	if err != nil || len(got) != 1 || got[0].Kind != "opened" || len(*wake) != 1 {
-		t.Fatal(got, err, *wake)
 	}
 }
 

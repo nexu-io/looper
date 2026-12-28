@@ -15,7 +15,11 @@ import (
 
 // Changed passes on every issue, pull request and comment changed since then, as GitHub's own
 // JSON. They have the same shape as in webhook payloads. what is issue, comment or line_comment.
+// Of a repository with one branch to look after it is only the pull requests into that.
 func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error {
+	if base := c.bases[slug]; base != "" {
+		return c.changedInto(ctx, slug, base, since, each)
+	}
 	for _, list := range []struct{ what, path string }{
 		{"issue", "issues?state=all&"}, {"comment", "issues/comments?"}, {"line_comment", "pulls/comments?"},
 	} {
@@ -30,26 +34,23 @@ func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each
 	return nil
 }
 
-// Pulls lists one page, newest first. GitHub has no since for pull requests.
-func (c *Client) Pulls(ctx context.Context, slug, base string, page int) ([]json.RawMessage, int, error) {
-	path := "pulls?state=all&base=" + url.QueryEscape(base) + "&sort=updated&direction=desc&"
-	items, resp, err := c.page(ctx, slug, path, page)
-	if err != nil {
-		return nil, 0, err
-	}
-	return items, resp.NextPage, nil
-}
-
-// Comments reads both conversations of one pull request, including what was said
-// before it changed its target.
-func (c *Client) Comments(ctx context.Context, slug string, number int, each func(string, json.RawMessage) error) error {
-	for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
-		path := fmt.Sprintf("%s/%d/comments?", list.path, number)
-		if err := c.each(ctx, slug, path, func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
+func (c *Client) changedInto(ctx context.Context, slug, base string, since time.Time, each func(what string, raw json.RawMessage) error) error {
+	return c.each(ctx, slug, "pulls?state=all&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) error {
+		var pr gh.PullRequest
+		if err := json.Unmarshal(raw, &pr); err != nil || pr.GetUpdatedAt().Before(since) { // GitHub cannot leave these out
 			return err
 		}
-	}
-	return nil
+		if err := each("issue", raw); err != nil {
+			return err
+		}
+		for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
+			path := fmt.Sprintf("%s/%d/comments?", list.path, pr.GetNumber())
+			if err := c.each(ctx, slug, path, func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // Reviews passes on every review of a pull request.
@@ -91,19 +92,15 @@ func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (strin
 	return why, nil
 }
 
-func (c *Client) page(ctx context.Context, slug, path string, page int) (items []json.RawMessage, resp *gh.Response, err error) {
-	req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%sper_page=100&page=%d", slug, path, page), nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	resp, err = c.writeGH.Do(ctx, req, &items)
-	return items, resp, err
-}
-
 // each reads a list without the cache, which would keep every one of these addresses forever.
 func (c *Client) each(ctx context.Context, slug, path string, each func(raw json.RawMessage) error) error {
-	all, err := pages(math.MaxInt, func(at gh.ListOptions) ([]json.RawMessage, *gh.Response, error) {
-		return c.page(ctx, slug, path, at.Page)
+	all, err := pages(math.MaxInt, func(at gh.ListOptions) (items []json.RawMessage, resp *gh.Response, err error) {
+		req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%sper_page=100&page=%d", slug, path, at.Page), nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		resp, err = c.writeGH.Do(ctx, req, &items)
+		return items, resp, err
 	})
 	if err != nil {
 		return err

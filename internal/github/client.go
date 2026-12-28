@@ -19,8 +19,9 @@ var ErrWriteBlocked = errors.New("not allowed to change this on GitHub")
 // ClientConfig says who Looper is on GitHub and what it may do there.
 type ClientConfig struct {
 	// App is Looper's identity. Without it the client only reads what is public.
-	App   *App
-	Bases map[string]string // lowercase owner/repo -> target branch, or empty for all
+	App *App
+	// Bases names, for a lowercase owner/repo, the one branch Looper looks after there; empty means all.
+	Bases map[string]string
 	// ActIn lists owner/repo where Looper may send what the rules allow. Everywhere else it only reads.
 	ActIn []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
@@ -108,7 +109,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
-	c.writeGH = client(&actGuardTransport{repos: c.actIn, bases: c.bases, merge: c.mergeInto, runIn: c.runIn, next: login})
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }
 
