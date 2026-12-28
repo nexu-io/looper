@@ -247,11 +247,12 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 		return err
 	}
 	head, _, _ := strings.Cut(asked.Commit, "@")
+	var tokens int64
 	result := func(kind, text string) error {
 		if ctx.Err() != nil {
 			return ctx.Err() // shutting down, or the code was replaced
 		}
-		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Text: text})
+		return l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kind, Commit: asked.Commit, Tokens: tokens, Text: text})
 	}
 	runs, err := l.facts(m, kindReviewRun, kindReview)
 	if err != nil {

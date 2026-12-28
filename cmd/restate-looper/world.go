@@ -218,12 +218,14 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			}
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
+			instructions := string(policy)
 			tokens, err = codex.Ask(ctx, codexrpc.Question{
-				Instructions: string(policy), Prompt: prompt, Dir: dir, Model: model, Schema: judgmentSchema,
+				Instructions: instructions, Prompt: prompt, Dir: dir, Model: model, Schema: judgmentSchema,
 			}, &j)
 			if err != nil {
 				return j, tokens, fmt.Errorf("after %d tokens: %w", tokens, err)
 			}
+			j.Instructions = instructions
 			return j, tokens, nil
 		},
 	}
