@@ -297,8 +297,12 @@ func (c *Client) observe(ctx context.Context, owner, repo string, number int) (*
 	for _, r := range runs {
 		s := CheckRunSummary{Name: r.GetName(), Status: r.GetStatus(), Conclusion: r.GetConclusion(), HTMLURL: r.GetHTMLURL(), DetailsURL: r.GetDetailsURL()}
 		if s.Status == "queued" && r.GetApp().GetSlug() == "github-actions" { // its check has the ID of the job
-			// Without an answer the check is still worth showing.
-			if job, _, err := c.gh.Actions.GetWorkflowJobByID(ctx, owner, repo, r.GetID()); err == nil && job.GetStatus() == "queued" {
+			// Without an answer the check is still worth showing, unless GitHub wants to be left alone.
+			job, resp, err := c.gh.Actions.GetWorkflowJobByID(ctx, owner, repo, r.GetID())
+			if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+				return nil, fmt.Errorf("get the queued job %d: %w", r.GetID(), err)
+			}
+			if err == nil && job.GetStatus() == "queued" {
 				s.QueuedSince, s.RunsOn = job.GetCreatedAt().Time, job.Labels
 			}
 		}

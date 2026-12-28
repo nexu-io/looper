@@ -34,12 +34,13 @@ type fake struct {
 	actOff         bool
 	base           string
 	draft          bool
-	issue          bool           // it is no pull request
-	unheard        []ledger.Fact  // on GitHub, but no event has told it yet
-	agreed         string         // the commit a person approves
-	forPeople      []string       // files in it that only a person may agree to
-	noMerge        bool           // people merge into this branch
-	mayFix, shared bool           // a change can be written for it
+	issue          bool          // it is no pull request
+	unheard        []ledger.Fact // on GitHub, but no event has told it yet
+	agreed         string        // the commit a person approves
+	forPeople      []string      // files in it that only a person may agree to
+	noMerge        bool          // people merge into this branch
+	mayFix, shared bool          // a change can be written for it
+	conflict       bool
 	acted          []string       // path@commit
 	posted         map[string]int // matter and text -> how often
 	paid           int            // reviews that were run
@@ -90,7 +91,7 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared, Conflict: f.conflict}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -772,42 +773,61 @@ func TestAFixThatKeepsFailing(t *testing.T) {
 
 // Nobody finds a commit in their branch that they were not told about.
 func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
+	comment := func(method, path string) Step {
+		return Step{Action: "github", Text: "I finish this", Request: &ghclient.Request{Method: method, Path: path}}
+	}
+	tell := comment("POST", "issues/7/comments")
 	for name, tc := range map[string]struct {
-		theirs  bool
-		perDay  int
-		comment Step
-		runs    int
+		theirs, conflict bool
+		perDay           int
+		before           Step
+		silent           bool // GitHub gives no answer
+		runs             int
 	}{
-		"told":                 {true, 5, say("I finish this"), 1},
-		"refused":              {true, 5, ask("impossible"), 0},
-		"no more steps today":  {true, 0, say("I finish this"), 0},
-		"Looper's own, untold": {false, 5, ask("impossible"), 1},
+		"told":                    {theirs: true, perDay: 5, before: tell, runs: 1},
+		"told, with slashes":      {theirs: true, perDay: 5, before: comment("POST", "/issues/7/comments/"), runs: 1},
+		"a label taken off":       {theirs: true, perDay: 5, before: comment("DELETE", "issues/7/labels/needs-comments")},
+		"refused":                 {theirs: true, perDay: 5, before: ask("impossible")},
+		"no more steps today":     {theirs: true, before: tell},
+		"left out":                {theirs: true, perDay: 5, before: Step{Action: "note", To: "repo"}},
+		"only something else":     {theirs: true, perDay: 5, before: ask("labels")},
+		"no answer":               {theirs: true, perDay: 5, before: tell, silent: true},
+		"a conflict, untold":      {theirs: true, conflict: true, perDay: 5, before: Step{Action: "note", To: "repo"}, runs: 1},
+		"Looper's own, untold":    {perDay: 5, before: ask("impossible"), runs: 1},
+		"Looper's own, no answer": {perDay: 5, before: tell, silent: true, runs: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFake(t)
 				quietRepo(f)
-				f.mayFix, f.shared = true, tc.theirs
+				f.mayFix, f.shared, f.conflict = true, tc.theirs, tc.conflict
 				f.judge = func(_ ledger.Matter, nth int, _ string) (Judgment, error) {
 					if nth > 1 {
 						return Judgment{}, nil
 					}
-					return Judgment{Steps: []Step{tc.comment, {Action: "fix"}}}, nil
+					return Judgment{Steps: []Step{tc.before, {Action: "fix"}}}, nil
 				}
 				l, runs := f.loop(), 0
+				if tc.silent {
+					l.World = &unsure{fake: f}
+				}
 				l.PublicPerDay = tc.perDay
 				l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 					runs++
 					return true, "added", nil
 				}
-				ctx, cancel := context.WithCancel(t.Context())
-				if err := l.Start(ctx); err != nil {
-					t.Fatal(err)
+				for i := range 2 { // a restart in between changes nothing
+					ctx, cancel := context.WithCancel(t.Context())
+					if err := l.Start(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if i == 0 {
+						f.add(l, pr, "c1", "comment", "")
+					}
+					time.Sleep(time.Duration(1+i*30) * time.Minute)
+					cancel()
+					l.Wait()
 				}
-				f.add(l, pr, "c1", "comment", "")
-				time.Sleep(time.Hour / 2)
-				cancel()
-				l.Wait()
 				if runs != tc.runs {
 					t.Errorf("ran %d times: %v", runs, f.kinds(pr))
 				}

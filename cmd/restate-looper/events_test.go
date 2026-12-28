@@ -210,6 +210,87 @@ func TestAnIssueHearsWhoClosesIt(t *testing.T) {
 	}
 }
 
+// What was recorded before waking failed is not lost, and who was woken is not woken again.
+func TestAMissedWakeIsMadeUpFor(t *testing.T) {
+	t.Parallel()
+	for _, broken := range []int{2, 3, 7} {
+		c, woken := newTestChannel(t)
+		for _, n := range []int{2, 3} {
+			if _, err := c.add(ledger.Matter{Repo: slug, Number: n}, ledger.Fact{ID: "o", Kind: "opened"}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wake, fails := c.wake, true
+		c.wake = func(m ledger.Matter) error {
+			if m.Number == broken && fails {
+				fails = false
+				return errors.New("the disk is full")
+			}
+			return wake(m)
+		}
+		for i := range 3 {
+			_, err := c.Receive("pull_request", "guid", []byte(`{"action":"opened","pull_request":{"number":7,"title":"T","body":"Fixes #2, fixes #3","user":{"login":"bob"},"html_url":"https://x/pull/7"},"repository":{"full_name":"nexu-io/looper"}}`), time.Now())
+			if (err != nil) != (i == 0) {
+				t.Fatal(broken, i, err)
+			}
+		}
+		if want := []string{slug + "#2", slug + "#3", slug + "#7"}; !slices.Equal(*woken, want) {
+			t.Error(broken, *woken)
+		}
+	}
+}
+
+func TestAMissedWakeForAnEditedReview(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	send := func(action, body string) error {
+		_, err := c.Receive("pull_request_review", "guid "+action, []byte(fmt.Sprintf(`{"action":%q,"review":{"id":2,"state":"commented","body":%q,"submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}},"pull_request":{"number":7},"repository":{"full_name":"nexu-io/looper"}}`, action, body)), time.Now())
+		return err
+	}
+	if err := send("submitted", "fine"); err != nil {
+		t.Fatal(err)
+	}
+	*woken = nil
+	wake := c.wake
+	c.wake = func(ledger.Matter) error { return errors.New("the disk is full") }
+	if err := send("edited", "not fine"); err == nil {
+		t.Fatal("not tried again")
+	}
+	c.wake = wake
+	for range 2 {
+		if err := send("edited", "not fine"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*woken) != 1 || len(factsOf(t, c, 7)) != 2 {
+		t.Fatal(*woken, factsOf(t, c, 7))
+	}
+}
+
+// Ten issues hear of a pull request, whatever else it names.
+func TestOnlyIssuesFromHereCount(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestChannel(t)
+	for n := 1; n <= 11; n++ {
+		if _, err := c.add(ledger.Matter{Repo: slug, Number: n}, ledger.Fact{ID: "o", Kind: "opened"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := strings.Repeat("Fixes other/repo#5\n", 10) + strings.Repeat("Fixes "+slug+"#1\n", 10)
+	for n := 2; n <= 11; n++ {
+		body += fmt.Sprintf("Fixes #%d\n", n)
+	}
+	m := ledger.Matter{Repo: slug, Number: 20}
+	if _, err := c.add(m, ledger.Fact{ID: "o", Kind: "opened", Link: "https://x/pull/20", Text: "T\n" + body}, false); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 11; n++ {
+		if got := len(factsOf(t, c, n)) == 2; got != (n <= 10) {
+			t.Errorf("#%d heard of it: %v", n, got)
+		}
+	}
+}
+
 type fakeChanges struct {
 	since   []time.Time
 	items   [][2]string

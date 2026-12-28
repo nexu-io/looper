@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	ghclient "restate-looper/internal/github"
@@ -31,6 +32,7 @@ type channel struct {
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
+	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -274,15 +276,19 @@ func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
 		return nil
 	}
 	title, body, _ := strings.Cut(f.Text, "\n")
-	for _, found := range closes.FindAllStringSubmatch(body, 10) {
-		if found[1] != "" && !strings.EqualFold(found[1], m.Repo) {
+	issues := map[int]bool{}
+	for _, found := range closes.FindAllStringSubmatch(body, -1) {
+		n, _ := strconv.Atoi(found[2])
+		if found[1] != "" && !strings.EqualFold(found[1], m.Repo) || n == m.Number || issues[n] {
 			continue
 		}
-		n, _ := strconv.Atoi(found[2])
+		if issues[n] = true; len(issues) > 10 {
+			break
+		}
 		issue := ledger.Matter{Repo: m.Repo, Number: n}
 		if known, err := c.latest(issue, "opened"); err != nil {
 			return err
-		} else if known.ID == "" || n == m.Number {
+		} else if known.ID == "" {
 			continue
 		}
 		if _, err := c.add(issue, ledger.Fact{ID: fmt.Sprintf("closed-by-%d", m.Number), Kind: "pull-request-linked", By: f.By, At: f.At, Link: f.Link, Text: fmt.Sprintf("#%d says that it closes this: %s", m.Number, title)}, quiet); err != nil {
@@ -305,7 +311,7 @@ func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) 
 		}
 		_, before, _ := strings.Cut(last.Text, "\n")
 		if _, now, _ := strings.Cut(ledger.HideSecrets(f.Text), "\n"); last.ID != "" && now == before { // whether it still counts is no new word
-			return false, nil
+			return false, c.rouse(m, false)
 		}
 		f.ID += fmt.Sprintf("-%x", sha256.Sum256([]byte(last.ID+"\n"+f.Text)))[:9]
 	}
@@ -313,10 +319,25 @@ func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) 
 	// how a merge it started went.
 	f.Quiet = quiet || c.self != "" && f.By == c.self && !slices.Contains([]string{"opened", "merged", "pull-request.dequeued"}, f.Kind)
 	isNew, err := c.ledger.Add(m, f)
-	if err != nil || !isNew || f.Quiet || c.wake == nil {
+	if err != nil || f.Quiet {
 		return isNew, err
 	}
-	return true, c.wake(m)
+	return isNew, c.rouse(m, isNew)
+}
+
+// rouse wakes a matter that has something new, or that could not be woken before.
+func (c *channel) rouse(m ledger.Matter, isNew bool) error {
+	if c.wake == nil {
+		return nil
+	}
+	if _, asleep := c.asleep.LoadAndDelete(m); !isNew && !asleep {
+		return nil
+	}
+	err := c.wake(m)
+	if err != nil {
+		c.asleep.Store(m, true)
+	}
+	return err
 }
 
 const (

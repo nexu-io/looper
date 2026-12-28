@@ -313,9 +313,32 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
 		t.Fatal(err)
 	}
+	// Nor does it once it is gone from there, if the line in the new file is under something else.
+	for _, left := range []string{"one\n=======\ntwo\n", "one\r\n=======\r\ntwo\r\n", "=======\ntwo\n"} {
+		write(dir, "moved.txt", left)
+		if _, err := Changed(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+			t.Fatal(left, err)
+		}
+	}
+	// Nor may a heading lend its line to a second place, whether it stays or moves. The one of notes.md stays here.
+	write(dir, "notes.md", "Notes\n=======\n")
+	for _, left := range []string{"License\n=======\nboth\n", "one\n=======\ntwo\n"} {
+		write(dir, "a.txt", left)
+		write(dir, "moved.txt", "License\n=======\ntwo\n")
+		if _, err := Changed(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+			t.Fatal(left, err)
+		}
+	}
+	_ = os.Remove(filepath.Join(dir, "notes.md"))
 	_ = os.Remove(filepath.Join(dir, "moved.txt"))
-	write(dir, "a.txt", "License\n=======\nboth\n")
-	write(dir, "renamed.md", "Notes\n=======\n")
+	write(dir, "a.txt", "License\n=======\nboth\n>>>>>>>>reply\n")
+	write(dir, "renamed.md", "Notes\r\n=======\r\n")
 	if ch, err := Changed(t.Context(), dir); err != nil || !strings.Contains(ch.Diff, "+both") || strings.Contains(ch.Diff, "ci.yml") {
 		t.Fatal(ch.Diff, err)
 	}
@@ -331,7 +354,7 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 	if err != nil || at("rev-parse", "feature") != made || at("log", "-1", "--format=%P %an", made) != head+" "+target+" fixer[bot]" {
 		t.Fatal(made, err)
 	}
-	if at("show", made+":a.txt") != "License\n=======\nboth" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
+	if at("show", made+":a.txt") != "License\n=======\nboth\n>>>>>>>>reply" || at("show", made+":.github/workflows/ci.yml") != "on: pull_request" {
 		t.Error("the merge is not what was handed in")
 	}
 

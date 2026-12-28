@@ -120,6 +120,14 @@ func runServe(args []string) (err error) {
 		return err
 	}
 
+	var people []string
+	for _, target := range strings.Split(*peopleDecide, ",") {
+		if slug, path, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && filepath.IsLocal(path) && ch.repos[strings.ToLower(slug)] {
+			people = append(people, target)
+		} else if target != "" {
+			return fmt.Errorf("--people-decide %q must be owner/repo:path of a repository in --repos, with a path inside it", target)
+		}
+	}
 	app, err := ghclient.LoadApp(*appCreds)
 	if err != nil {
 		return err
@@ -129,14 +137,6 @@ func runServe(args []string) (err error) {
 	})
 	if err != nil {
 		return err
-	}
-	var people []string
-	for _, target := range strings.Split(*peopleDecide, ",") {
-		if slug, path, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && path != "" && ch.repos[strings.ToLower(slug)] {
-			people = append(people, target)
-		} else if target != "" {
-			return fmt.Errorf("--people-decide %q must be owner/repo:path of a repository in --repos", target)
-		}
 	}
 	fixIn := map[string]string{}
 	for _, target := range strings.Split(*fixInto, ",") {
