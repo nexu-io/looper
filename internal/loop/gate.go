@@ -118,7 +118,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if strings.TrimSpace(step.Text) == "" || step.To != "" || step.Request != nil {
 			return refused(errors.New("tell needs text only")), nil
 		}
-		if err := l.Tell(l.ctx, id, m.String()+"\n"+step.Text); err != nil {
+		if err := l.Tell(l.ctx, fingerprint(m.Repo)+"-"+id, m.String()+"\n"+step.Text); err != nil {
 			// The command's error may contain the private message.
 			return refused(errors.New("message not sent: lark-cli failed")), nil
 		}

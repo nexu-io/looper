@@ -129,7 +129,7 @@ func (s *sentryProject) read(ctx context.Context, c *channel, now time.Time) err
 	if err := get("sessions", url.Values{"field": {"sum(session)"}, "groupBy": {"release"}, "interval": {"1d"}}, &sessions); err != nil {
 		return err
 	}
-	if totals.Data == nil || details.Data == nil || sessions.Groups == nil {
+	if totals.Data == nil || details.Data == nil || sessions.Groups == nil || len(totals.Data) == 0 && len(details.Data) > 0 {
 		return badAnswer
 	}
 	// Without interval labels, the rolling window ends in today's partial bucket.
@@ -146,10 +146,11 @@ func (s *sentryProject) read(ctx context.Context, c *channel, now time.Time) err
 	return c.rouse(m, added)
 }
 
-// Only these shapes can leave Sentry. In particular, never print a free-form title.
+// Only these can leave Sentry. A title may hold what somebody typed, so its type must name an error and
+// its code must be one the app is known to send. A new code reads `unknown` until it is added here.
 var (
-	errorType = regexp.MustCompile(`^[A-Z][A-Za-z]*$`)
-	reason    = regexp.MustCompile(`^[a-z][a-z_]{0,39}$`)
+	errorType = regexp.MustCompile(`^([A-Z][A-Za-z]*)?(Error|Exception)$`)
+	reason    = regexp.MustCompile(`^(route_boundary|window_error|unhandled_rejection|uncaught_exception|startup_failed|health_check_failed|unexpected_exit|unclean_exit|event_loop_stall|unresponsive|load-failed|crashed|killed|oom|abnormal-exit|launch-failed|integrity-failure|memory-eviction|SIG(ABRT|BUS|FPE|ILL|INT|KILL|SEGV|TERM|TRAP))$`)
 	location  = regexp.MustCompile(`^[\w$.<>?-]+\((@?[\w\[][\w.\[\]-]*/)*[\w\[][\w.\[\]-]*\)$`) // no absolute paths
 	process   = regexp.MustCompile(`^[a-z]+$`)
 	version   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)

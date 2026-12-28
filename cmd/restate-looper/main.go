@@ -285,7 +285,9 @@ func tellLark(owner string) func(context.Context, string, string) error {
 	return func(ctx context.Context, key, text string) error {
 		ctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		return exec.CommandContext(ctx, "lark-cli", "im", "+messages-send", "--as", "bot", "--user-id", owner, "--text", text, "--idempotency-key", key).Run()
+		cmd := exec.CommandContext(ctx, "lark-cli", "im", "+messages-send", "--as", "bot", "--user-id", owner, "--text", "-", "--idempotency-key", key)
+		cmd.Stdin = strings.NewReader(text) // arguments can be read by others on the machine
+		return cmd.Run()
 	}
 }
 

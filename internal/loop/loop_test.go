@@ -1453,7 +1453,7 @@ func TestTell(t *testing.T) {
 		t.Fatal(f, err)
 	}
 	l.Tell = func(_ context.Context, key, text string) error {
-		switch key {
+		switch strings.TrimPrefix(key, fingerprint("o/r")+"-") {
 		case "j.0":
 			if text != "o/r#7\nprivate" {
 				t.Fatal(text)

@@ -102,7 +102,7 @@ func TestTellLark(t *testing.T) {
 	t.Setenv("PATH", dir)
 	script := `#!/bin/sh
 [ "$#" = 10 ] && [ "$1 $2 $3 $4 $5 $6 $7" = "im +messages-send --as bot --user-id ou_owner --text" ] &&
-[ "$8" = 'o/r#12
+[ "$8" = - ] && [ "$(/bin/cat)" = 'o/r#12
 $private' ] && [ "$9" = --idempotency-key ] && [ "${10}" = step ] || exit 1
 exit "$RESULT"
 `
@@ -127,6 +127,19 @@ func TestSentryNeedsOwnerTokenAndRepository(t *testing.T) {
 		if _, err := parseSentry(tc.spec, tc.file, tc.owner, map[string]string{"o/r": "stable"}); err == nil {
 			t.Fatal(tc.spec)
 		}
+	}
+}
+
+func TestNamesDoNotPass(t *testing.T) {
+	n := 1
+	var rows []eventCounts
+	for _, title := range []string{"Alice: smith", "Alice", "smith", "TypeError: smith", "Error: launch-failed"} {
+		rows = append(rows, eventCounts{problem: problem{Title: title, Level: "fatal"}, Users: &n, Reports: &n})
+	}
+	got, err := (&sentryProject{}).summary(rows, nil, nil, false)
+	if err != nil || strings.Contains(got, "Alice") || strings.Contains(got, "smith") || strings.Count(got, "fatal unknown unknown:") != 3 ||
+		!strings.Contains(got, "fatal TypeError unknown:") || !strings.Contains(got, "fatal Error launch-failed:") {
+		t.Fatal(err, got)
 	}
 }
 
@@ -157,5 +170,18 @@ func TestProductionErrorsFitPrompt(t *testing.T) {
 	got, err := s.summary(rows, details, nil, false)
 	if err != nil || len(got) >= 6000 || strings.Count(got, "TypeError") != 25 || !strings.Contains(got, "more rows") {
 		t.Fatal(err, len(got))
+	}
+}
+
+func TestOnlyWithTellIsItMentioned(t *testing.T) {
+	plain, err := os.ReadFile("../../policies/looper.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tell := range []bool{false, true} {
+		got, schema, err := instructed("../../policies", tell)
+		if err != nil || (got == string(plain)) == tell || !strings.HasPrefix(got, string(plain)) || strings.Contains(string(schema), `"tell"`) != tell {
+			t.Fatal(tell, err)
+		}
 	}
 }
