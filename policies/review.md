@@ -12,7 +12,7 @@ When you suspect a problem, try to prove yourself wrong first. Look for the call
 
 ## Decide what matters
 
-A finding is `blocking` when merging would make things worse than today for a real user or maintainer: broken behaviour they will meet, lost data, a security hole, a promise of this change that it does not keep. Weigh how likely it is, how bad it is, and how easily it is noticed and undone. A rare case with a small, recoverable cost is not blocking, even if the reasoning behind it is correct. Neither is a problem that already existed and that this change does not worsen.
+A finding is `blocking` when merging would make things worse than today for a real user or maintainer: broken behaviour they will meet, lost data, a security hole, or a change that does not do its main job. What the target branch does just as badly is not worse. Weigh how likely it is, how bad it is, and how easily it is noticed and undone. A rare case with a small, recoverable cost is not blocking, even if the reasoning behind it is correct. Neither is a problem that already existed and that this change does not worsen.
 
 List every other defect you have proved and a user could meet as non-blocking, however small or rare. Keep going through all of the change after the answer to the merge question is clear. Leave out style, missing tests and guesses.
 
