@@ -168,3 +168,33 @@ func TestWhyFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Once GitHub says that it is asked too much, no more jobs are looked up.
+func TestQueuedJobsWaitWhenGitHubAsks(t *testing.T) {
+	t.Parallel()
+	asked := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := strings.TrimPrefix(r.URL.Path, "/repos/o/r/"); {
+		case path == "pulls/7":
+			_, _ = io.WriteString(w, `{"number":7,"head":{"sha":"s7"}}`)
+		case path == "commits/s7/check-runs":
+			_, _ = io.WriteString(w, `{"check_runs":[`+strings.Repeat(`{"id":61,"status":"queued","app":{"slug":"github-actions"}},`, 7)+`{"id":61,"status":"queued","app":{"slug":"github-actions"}}]}`)
+		case path == "actions/jobs/61":
+			if asked++; asked > 1 {
+				w.Header().Set("Retry-After", "30")
+				w.WriteHeader(http.StatusTooManyRequests)
+			}
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			_, _ = io.WriteString(w, `[]`)
+		}
+	}))
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ViewPR(t.Context(), "o", "r", 7); err == nil || Final(err) || asked != 2 {
+		t.Fatalf("asked %d times: %v", asked, err)
+	}
+}

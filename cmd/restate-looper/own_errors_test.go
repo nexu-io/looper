@@ -84,3 +84,15 @@ func TestOwnErrorsDoNotNameOtherRepositories(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+// Git would refuse such a path at every review.
+func TestAPathForPeopleIsInTheRepository(t *testing.T) {
+	defer func() { _ = debug.SetCrashOutput(nil, debug.CrashOptions{}) }()
+	for path, valid := range map[string]bool{"docs": true, "docs/": true, "docs/a file.md": true, "..a": true, "/etc": false, "../docs": false, "docs/../../x": false, "": false} {
+		dir := t.TempDir()
+		err := runServe([]string{"--work-dir", dir, "--app-creds", filepath.Join(dir, "missing.json"), "--people-decide", "nexu-io/looper:" + path})
+		if err == nil || strings.Contains(err.Error(), "--people-decide") == valid { // a valid one gets as far as the credentials
+			t.Errorf("%q: %v", path, err)
+		}
+	}
+}

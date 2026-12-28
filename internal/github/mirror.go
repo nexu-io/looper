@@ -185,6 +185,9 @@ func (m *Merge) bringsWorkflow(ctx context.Context, tree, fork string) error {
 	return nil
 }
 
+// markers are lines as git writes them: a name comes after a space.
+var markers = regexp.MustCompile(`^(<{7,}|={7,}|>{7,})([[:space:]]|$)`)
+
 // settled looks for lines like git's markers that neither side had. A heading in Markdown can look like one.
 func (m *Merge) settled(ctx context.Context, tree string) error {
 	if m.Target == "" {
@@ -194,27 +197,30 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 	if err != nil {
 		return err
 	}
-	files, added := slices.Clone(m.Conflicts), map[string]bool{} // and where the writer may have moved them
+	files, added := slices.Clone(m.Conflicts), map[string]bool{} // and where the writer may have moved something
 	for status := strings.Split(changed, "\x00"); len(status) > 1; status = status[2:] {
 		files, added[status[1]] = append(files, status[1]), status[0] == "A"
 	}
-	type marker struct{ file, line string }
-	var seen [3]map[marker]int // in each file, and with no file in all of them together: a line can move to a new file
+	type marker struct{ file, above, line string }
+	var seen [3]map[marker]int // in each file, and with the line above instead: a heading can move to a new file
 	for i, from := range []string{tree, m.Head, m.Target} {
 		seen[i] = map[marker]int{}
-		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "--null", "-E", "-e", "^(<{7,}|={7,}|>{7,})", from, "--"}, files...)...)
+		out, err := git(ctx, append([]string{"--git-dir", m.bare, "--literal-pathspecs", "grep", "--null", "-B1", "-E", "-e", markers.String(), from, "--"}, files...)...)
 		if failed(err) {
 			return err
 		}
+		above := ""
 		for _, line := range strings.Split(out, "\n") {
-			file, line, found := strings.Cut(strings.TrimPrefix(line, from+":"), "\x00")
-			if line = strings.TrimSpace(line); !found {
-				continue
+			file, line, _ := strings.Cut(strings.TrimPrefix(line, from+":"), "\x00") // or -- between two places
+			if text := strings.TrimSpace(line); markers.MatchString(line) {
+				if i > 0 || added[file] {
+					seen[i][marker{"", above, text}]++
+				}
+				if !added[file] {
+					seen[i][marker{file, "", text}]++
+				}
 			}
-			seen[i][marker{"", line}]++
-			if !added[file] {
-				seen[i][marker{file, line}]++
-			}
+			above = strings.TrimSpace(line)
 		}
 	}
 	for at, n := range seen[0] {
