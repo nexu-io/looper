@@ -165,6 +165,74 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 	}
 }
 
+// A fix that was closed without being merged gets one more try, once it is said what is different.
+func TestASecondTrySaysWhatIsDifferent(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs := t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"commit", "-q", "--allow-empty", "-m", "first"}} {
+		if out, err := exec.Command("git", append([]string{"-C", theirs, "-c", "user.name=T", "-c", "user.email=t@example.com"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatal(string(out))
+		}
+	}
+	var made []string
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/repos/o/r/"):
+			var in struct{ Ref, Head, Body string }
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			made = append(made, in.Ref+in.Head+in.Body)
+			fmt.Fprint(w, `{"sha":"made","html_url":"https://github.com/o/r/pull/12"}`)
+		case r.Method == http.MethodPost: // signing in
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id":3,"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
+		case strings.HasSuffix(r.URL.Path, "/pulls") && r.URL.Query().Get("head") == "o:looper/fix-7":
+			fmt.Fprint(w, `[{"state":"closed","html_url":"https://github.com/o/r/pull/9"}]`)
+		case strings.HasSuffix(r.URL.Path, "/pulls"), strings.HasSuffix(r.URL.Path, "/labels"), strings.HasSuffix(r.URL.Path, "/milestones"):
+			fmt.Fprint(w, `[]`)
+		case strings.Contains(r.URL.Path, "/commits/heads/"):
+			w.WriteHeader(http.StatusNotFound)
+		case strings.HasSuffix(r.URL.Path, "/issues/7"):
+			fmt.Fprint(w, `{"number":7,"state":"open","title":"It breaks","body":"Often"}`)
+		default:
+			fmt.Fprint(w, `{"id":3}`)
+		}
+	}))
+	defer hub.Close()
+	app := &ghclient.App{ID: 1, Slug: "fixer", PEM: string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))}
+	into := map[string]string{"o/r": "main"}
+	c, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: hub.URL, App: app, ActIn: []string{"o/r"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixer, err := ghclient.NewFixer(app, hub.URL, into)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, m := world{Client: c, fixIn: into, fixer: fixer}, ledger.Matter{Repo: "o/r", Number: 7}
+	status, err := w.Status(t.Context(), "o", "r", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote := 0
+	fix := w.fix(&ghclient.Checkouts{Dir: t.TempDir(), Remote: theirs}, func(_ context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+		wrote++
+		return &codexrpc.Fix{Done: true, Title: "Fix it", Body: "Why"}, 0, os.WriteFile(filepath.Join(req.Dir, "a.txt"), []byte("fixed\n"), 0o644)
+	})
+	if done, result, err := fix(t.Context(), m, loop.State{Status: status}, "Go on from #9.", ""); done || err != nil || wrote != 0 || !strings.Contains(result, `"Different from #9:"`) {
+		t.Fatal(done, result, err, wrote)
+	}
+	const says = "Different from #9: it keeps the order."
+	if done, result, err := fix(t.Context(), m, loop.State{Status: status}, "Go on.\n"+says, ""); !done || err != nil || wrote != 1 {
+		t.Fatal(done, result, err, wrote)
+	}
+	if len(made) != 4 || made[2] != "refs/heads/looper/fix-7-again" || !strings.HasPrefix(made[3], "looper/fix-7-again") || !strings.Contains(made[3], says) {
+		t.Errorf("%q", made)
+	}
+}
+
 // A cause is written down before others are looked at, compared with those of the past day only, and kept
 // even if that fails.
 func TestFixesWithTheSameCause(t *testing.T) {

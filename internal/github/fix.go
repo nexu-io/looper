@@ -81,8 +81,11 @@ type Fixer struct {
 	into  map[string]string // lowercase owner/repo -> branch
 }
 
-// The branch is named after the issue, so there is never a second one while it exists.
-const fixBranch = "looper/fix-"
+// The branch is named after the issue, so two of them never start at the same time.
+const (
+	fixBranch = "looper/fix-" // and the number of the issue
+	fixAgain  = "-again"      // follows it on the second try, which is the last
+)
 
 // NewFixer signs in as app, which can do nothing here but add branches looper/… and commits on them, open
 // pull requests, and Push.
@@ -131,24 +134,23 @@ func fixGuard(into map[string]string, next http.RoundTripper) http.RoundTripper 
 
 // Open offers a change of commit as a pull request that closes the issue, and returns its address.
 // The branch keeps the title and body too, so that Offer can go on from there.
-func (f *Fixer) Open(ctx context.Context, slug string, issue int, commit, title, body string, ch Change) (string, error) {
+func (f *Fixer) Open(ctx context.Context, slug, branch string, issue int, commit, title, body string, ch Change) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
 	message := fmt.Sprintf("%s\n\nFixes #%d\n\n%s", title, issue, body)
 	made, err := f.commit(ctx, owner, repo, commit, message, ch)
 	if err != nil {
 		return "", err
 	}
-	branch := fixBranch + strconv.Itoa(issue)
 	if _, _, err = f.gh.Git.CreateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: made}); err != nil {
 		return "", fmt.Errorf("make the branch %s: %w", branch, err)
 	}
-	return f.Offer(ctx, slug, issue, message)
+	return f.Offer(ctx, slug, branch, message)
 }
 
 // Offer opens the pull request for the branch of an issue, given the message of its commit.
-func (f *Fixer) Offer(ctx context.Context, slug string, issue int, message string) (string, error) {
+func (f *Fixer) Offer(ctx context.Context, slug, branch, message string) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
-	branch, base := fixBranch+strconv.Itoa(issue), f.into[strings.ToLower(slug)]
+	base := f.into[strings.ToLower(slug)]
 	title, body, _ := strings.Cut(message, "\n\n")
 	pr, _, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
 	if err != nil {
@@ -157,29 +159,39 @@ func (f *Fixer) Offer(ctx context.Context, slug string, issue int, message strin
 	return pr.GetHTMLURL(), nil
 }
 
-// Earlier finds what became of an earlier fix of the issue: the address of its pull request, also a
-// closed one, or the message of the commit that still waits for one. Both are empty if there was none.
-func (c *Client) Earlier(ctx context.Context, f *Fixer, slug string, issue int) (link, message string, err error) {
+// Earlier finds what became of earlier fixes of the issue: the address of the latest pull request, or
+// the message of the commit that still waits for one. The branch is where the fix goes, and empty if
+// there can be none any more: one is open or merged, or two were closed without being merged.
+func (c *Client) Earlier(ctx context.Context, f *Fixer, slug string, issue int) (branch, link, message string, err error) {
 	owner, repo, _ := strings.Cut(slug, "/")
-	branch := fixBranch + strconv.Itoa(issue)
-	prs, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "all", Head: owner + ":" + branch})
-	if err != nil {
-		return "", "", fmt.Errorf("look for the pull request of %s: %w", branch, err)
+	first := fixBranch + strconv.Itoa(issue)
+	for _, branch := range []string{first, first + fixAgain} {
+		prs, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "all", Head: owner + ":" + branch})
+		if err != nil {
+			return "", "", "", fmt.Errorf("look for the pull request of %s: %w", branch, err)
+		}
+		for _, pr := range prs {
+			if pr.GetState() == "open" || pr.MergedAt != nil {
+				return "", pr.GetHTMLURL(), "", nil
+			}
+		}
+		if len(prs) > 0 {
+			link = prs[0].GetHTMLURL()
+			continue
+		}
+		commit, resp, err := c.gh.Repositories.GetCommit(ctx, owner, repo, "heads/"+branch, nil)
+		if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity) {
+			return branch, link, "", nil // no such branch
+		}
+		if err != nil {
+			return "", "", "", fmt.Errorf("look for the branch %s: %w", branch, err)
+		}
+		if commit.GetAuthor().GetLogin() != f.login {
+			return "", "", "", fmt.Errorf("%w: somebody else made the branch %s", ErrRefused, branch)
+		}
+		return branch, link, commit.GetCommit().GetMessage(), nil
 	}
-	if len(prs) > 0 {
-		return prs[0].GetHTMLURL(), "", nil
-	}
-	commit, resp, err := c.gh.Repositories.GetCommit(ctx, owner, repo, "heads/"+branch, nil)
-	if resp != nil && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity) {
-		return "", "", nil // no such branch
-	}
-	if err != nil {
-		return "", "", fmt.Errorf("look for the branch %s: %w", branch, err)
-	}
-	if commit.GetAuthor().GetLogin() != f.login {
-		return "", "", fmt.Errorf("%w: somebody else made the branch %s", ErrRefused, branch)
-	}
-	return "", commit.GetCommit().GetMessage(), nil
+	return "", link, "", nil
 }
 
 // Issue is the issue that a pull request of this Fixer's fixes, or 0 if the pull request is not its own.
@@ -192,7 +204,7 @@ func (f *Fixer) Issue(slug string, now Status) int {
 	if !ours || !strings.EqualFold(from, slug) || now.Base != f.into[strings.ToLower(slug)] {
 		return 0
 	}
-	issue, _ := strconv.Atoi(number)
+	issue, _ := strconv.Atoi(strings.TrimSuffix(number, fixAgain))
 	return issue
 }
 
@@ -215,15 +227,15 @@ func (c *Client) AskedFor(ctx context.Context, f *Fixer, slug string, pr *PR) (s
 	return fmt.Sprintf("Issue #%d: %s\n\n%s\n\nWhat its writer reported with the latest commit:\n%s", number, issue.GetTitle(), issue.GetBody(), commit.GetCommit().GetMessage()), nil
 }
 
-// Add puts a change of head, the latest commit of the fix of an issue, on top of it. GitHub refuses
-// if something else was added meanwhile.
-func (f *Fixer) Add(ctx context.Context, slug string, issue int, head, title, body string, ch Change) (string, error) {
+// Add puts a change of head, the latest commit of a fix, on top of it in the branch it comes from
+// (owner/repo:branch). GitHub refuses if something else was added meanwhile.
+func (f *Fixer) Add(ctx context.Context, slug, from, head, title, body string, ch Change) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
 	made, err := f.commit(ctx, owner, repo, head, title+"\n\n"+body, ch)
 	if err != nil {
 		return "", err
 	}
-	branch := fixBranch + strconv.Itoa(issue)
+	_, branch, _ := strings.Cut(from, ":")
 	if _, _, err = f.gh.Git.UpdateRef(ctx, owner, repo, &gh.Reference{Ref: gh.Ptr("refs/heads/" + branch), Object: made}, false); err != nil {
 		return "", fmt.Errorf("add to the branch %s: %w", branch, err)
 	}

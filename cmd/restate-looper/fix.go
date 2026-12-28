@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, write func(context.Context, co
 	return func(ctx context.Context, m ledger.Matter, now loop.State, brief, review string) (bool, string, error) {
 		req := codexrpc.FixRequest{Repo: m.Repo, Number: m.Number, Brief: brief, Review: review}
 		commit, base := now.Head, now.Base
+		var branch string // for a fix of an issue
 		var remove func()
 		var err error
 		var merge *ghclient.Merge
@@ -65,14 +67,19 @@ func (w world) fix(checkouts *ghclient.Checkouts, write func(context.Context, co
 			}
 		} else {
 			if w.fixer != nil {
-				switch link, message, err := w.Earlier(ctx, w.fixer, m.Repo, m.Number); {
-				case err != nil:
+				var link, message string
+				if branch, link, message, err = w.Earlier(ctx, w.fixer, m.Repo, m.Number); err != nil {
 					return false, "", err
-				case link != "":
-					return false, "no change: there was a fix before, " + link, nil
+				}
+				differs := "Different from #" + path.Base(link) + ":"
+				switch {
 				case message != "": // written earlier, but GitHub failed then
-					link, err := w.fixer.Offer(ctx, m.Repo, m.Number, message)
+					link, err := w.fixer.Offer(ctx, m.Repo, branch, message)
 					return err == nil, "opened " + link, err
+				case branch == "":
+					return false, "no change: there is a fix already, and no other can be made now: " + link, nil
+				case link != "" && !strings.Contains(brief, differs):
+					return false, fmt.Sprintf("no change: the fix before was closed without being merged, %s. One more try is possible, the last: ask again with a line in `text` that begins with %q and says what this one does differently, and why that will work", link, differs), nil
 				}
 			}
 			base = w.fixIn[strings.ToLower(m.Repo)]
@@ -131,12 +138,12 @@ func (w world) fix(checkouts *ghclient.Checkouts, write func(context.Context, co
 			return true, "settled the conflict in commit " + sha, nil
 		}
 		if now.Pull {
-			sha, err := w.fixer.Add(ctx, m.Repo, req.Number, commit, fix.Title, fix.Body, ch)
+			sha, err := w.fixer.Add(ctx, m.Repo, now.From, commit, fix.Title, fix.Body, ch)
 			return err == nil, "added commit " + sha, err
 		}
 		// Whoever reviews it sees what was asked for, not only what the writer says was done.
 		body := fmt.Sprintf("%s\n\n## What was asked for\n\n%s", fix.Body, brief)
-		link, err := w.fixer.Open(ctx, m.Repo, m.Number, commit, fix.Title, body, ch)
+		link, err := w.fixer.Open(ctx, m.Repo, branch, m.Number, commit, fix.Title, body, ch)
 		return err == nil, "opened " + link, err
 	}
 }
