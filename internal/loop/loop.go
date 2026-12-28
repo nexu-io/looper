@@ -76,6 +76,7 @@ type Loop struct {
 	Bases  map[string]string // the one branch it looks after there; empty means all
 	World  World
 	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
+	Tell   func(ctx context.Context, key, text string) error
 	Review Reviewer
 	// Fix has a change written for an issue and offers it as a pull request, or goes on with such a
 	// pull request, given its review. done is false if there is no change; result says what came of it.

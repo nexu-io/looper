@@ -793,6 +793,7 @@ func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
 		"left out":                {theirs: true, perDay: 5, before: Step{Action: "note", To: "repo"}},
 		"only something else":     {theirs: true, perDay: 5, before: ask("labels")},
 		"no answer":               {theirs: true, perDay: 5, before: tell, silent: true},
+		"conflict after tell":     {theirs: true, conflict: true, perDay: 5, before: Step{Action: "tell", Text: "private"}, runs: 1},
 		"a conflict, untold":      {theirs: true, conflict: true, perDay: 5, before: Step{Action: "note", To: "repo"}, runs: 1},
 		"Looper's own, untold":    {perDay: 5, before: ask("impossible"), runs: 1},
 		"Looper's own, no answer": {perDay: 5, before: tell, silent: true, runs: 1},
@@ -1442,4 +1443,49 @@ func TestARefusalIsReadOnce(t *testing.T) {
 			t.Fatal(f.kinds(pr))
 		}
 	})
+}
+
+func TestTell(t *testing.T) {
+	l := newFake(t).loop()
+	l.ctx = t.Context()
+	step := Step{Action: "tell", Text: "private"}
+	if f, err := l.do(home, nil, "id", step); err != nil || f.Kind != kindNotDone || f.Text != "only recorded as a proposal" {
+		t.Fatal(f, err)
+	}
+	l.Tell = func(_ context.Context, key, text string) error {
+		switch key {
+		case "j.0":
+			if text != "o/r#7\nprivate" {
+				t.Fatal(text)
+			}
+			return errors.New(text)
+		case "j.1":
+			if text != "o/r#7\nnext" {
+				t.Fatal(text)
+			}
+		case "id":
+			if text != "o/r\nprivate" {
+				t.Fatal(text)
+			}
+		default:
+			t.Fatal(key)
+		}
+		return nil
+	}
+	if f, err := l.do(home, nil, "id", step); err != nil || f.Kind != "did-tell" {
+		t.Fatal(f, err)
+	}
+	if f, err := l.do(home, nil, "empty", Step{Action: "tell"}); err != nil || f.Kind != kindRefused {
+		t.Fatal(f, err)
+	}
+	if err := l.record(pr, ledger.Fact{Kind: kindJudgment, ID: "j", Text: `{"steps":[{"action":"tell","text":"private"},{"action":"tell","text":"next"}]}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.finish(pr); err != nil {
+		t.Fatal(err)
+	}
+	got, err := l.facts(pr, kindRefused, "did-tell")
+	if err != nil || len(got) != 2 || got[0].Kind != kindRefused || strings.Contains(got[0].Text, "o/r#7") || got[1].Kind != "did-tell" {
+		t.Fatal(got, err)
+	}
 }

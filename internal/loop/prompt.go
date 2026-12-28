@@ -72,6 +72,9 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 		folder = fmt.Sprint(m.Number)
 	}
 	acts := []string{"note"}
+	if l.Tell != nil {
+		acts = append(acts, "tell")
+	}
 	if m.Number != 0 {
 		acts = append(acts, "review")
 	}

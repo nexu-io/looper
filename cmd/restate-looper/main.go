@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -78,6 +79,9 @@ func runServe(args []string) (err error) {
 	fixInto := fs.String("fix-into", "", "Comma-separated owner/repo:branch where Looper may have fixes for issues written; needs --run-in")
 	fixAs := fs.String("fix-as", "", "Credentials of a second GitHub App that opens the pull requests with fixes; without it none are opened, but drafts still go to --run-in, whose logs may be public")
 	reservedLabels := fs.String("reserved-labels", "", "Comma-separated label prefixes Looper must not touch, e.g. ones that start other automation")
+	tell := fs.String("tell-lark", "", "Feishu open_id of the person who runs Looper")
+	sentry := fs.String("sentry", "", "Read production errors for owner/repo=org/projectID/environment/releasePrefix")
+	token := fs.String("sentry-token", "", "File with a read-only Sentry token")
 	model := fs.String("model", "", "Optional Codex model override")
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
 	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review or a fix counts three times")
@@ -123,6 +127,14 @@ func runServe(args []string) (err error) {
 	}()
 	if err := ch.watchForCrash(filepath.Join(*workDir, "crash")); err != nil {
 		return err
+	}
+
+	var production *sentryProject
+	if *sentry != "" {
+		production, err = parseSentry(*sentry, *token, *tell, ch.repos)
+		if err != nil {
+			return err
+		}
 	}
 
 	var people []string
@@ -200,6 +212,9 @@ func runServe(args []string) (err error) {
 	}
 	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer, people)
 	l.Report = ch.report
+	if *tell != "" {
+		l.Tell = tellLark(*tell)
+	}
 	l.CallsPerHour, l.AtOnce = *callsPerHour, *atOnce
 	repoIDs := map[int64]bool{}
 	for slug := range ch.repos {
@@ -251,6 +266,9 @@ func runServe(args []string) (err error) {
 			}
 		}
 	}()
+	if production != nil {
+		go production.watch(ctx, ch)
+	}
 	go puller.Run(ctx, *pollEvery)
 	select {
 	case <-codex.Gone():
@@ -261,6 +279,14 @@ func runServe(args []string) (err error) {
 	}
 	fmt.Println("\n[serve] shutting down cleanly...")
 	return nil
+}
+
+func tellLark(owner string) func(context.Context, string, string) error {
+	return func(ctx context.Context, key, text string) error {
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return exec.CommandContext(ctx, "lark-cli", "im", "+messages-send", "--as", "bot", "--user-id", owner, "--text", text, "--idempotency-key", key).Run()
+	}
 }
 
 func computePolicyHash(policiesDir string) string {
