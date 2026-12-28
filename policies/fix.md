@@ -25,4 +25,4 @@ The pull request can be somebody else's. Then do what you were asked and no more
 
 You can change files only in this folder, without the internet. `run` starts a machine that has your change as it is at that moment, and you may use it six times. Put installing and everything you want to see into one script. Leave nothing behind in this folder that is not part of the change.
 
-**Hand it in.** `title` is one line in the imperative, in the style of the latest changes here. `body` is for a maintainer who has not seen the issue: what went wrong for whom, why, what you changed, and what you ran with what result, including what you could not check. Plain, short and in English. Do not claim what you did not see.
+**Hand it in.** Before you do, run the repository's own checks once and put right everything that your change caused. `title` is one line in the imperative, in the style of the latest changes here. `body` is for a maintainer who has not seen the issue: what went wrong for whom, why, what you changed, and what you ran with what result, including what you could not check. Plain, short and in English. Do not claim what you did not see.
