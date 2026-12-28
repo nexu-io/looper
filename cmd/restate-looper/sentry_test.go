@@ -130,6 +130,17 @@ func TestSentryNeedsOwnerTokenAndRepository(t *testing.T) {
 	}
 }
 
+func TestOnlyCodeLocationsPass(t *testing.T) {
+	for culprit, ok := range map[string]bool{
+		"?(index-CMfSqNE6)": true, "<anonymous>(src/routes/[id]/Page)": true, "render(@scope/ui/dist/index.js)": true,
+		"start(/Users/someone/app/main)": false, "start(../../Users/someone/main)": false, "send(someone@example.org)": false, "GET /api/users": false,
+	} {
+		if (allowed(location, culprit) == culprit) != ok {
+			t.Error(culprit)
+		}
+	}
+}
+
 func TestProductionErrorsFitPrompt(t *testing.T) {
 	n := 10
 	rows := make([]eventCounts, 25)

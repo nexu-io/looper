@@ -150,7 +150,7 @@ func (s *sentryProject) read(ctx context.Context, c *channel, now time.Time) err
 var (
 	errorType = regexp.MustCompile(`^[A-Z][A-Za-z]*$`)
 	reason    = regexp.MustCompile(`^[a-z][a-z_]{0,39}$`)
-	location  = regexp.MustCompile(`^[\w$.<>?-]+\([\w@./\[\]-]+\)$`)
+	location  = regexp.MustCompile(`^[\w$.<>?-]+\((@?[\w\[][\w.\[\]-]*/)*[\w\[][\w.\[\]-]*\)$`) // no absolute paths
 	process   = regexp.MustCompile(`^[a-z]+$`)
 	version   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
 	system    = regexp.MustCompile(`^(macOS|Windows|Linux)$`)
