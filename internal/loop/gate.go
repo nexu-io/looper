@@ -161,7 +161,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		}) {
 			return notDone("this is somebody else's work, and a step before did not happen, which may have told them"), nil
 		}
-		if now.Shared && !now.Conflict && !st.told() {
+		if now.Shared && !now.Conflict && !st.told(m) {
 			return ledger.Fact{Kind: kindRefused, Text: "this is somebody else's work, and no comment posted in a step before told them"}, nil
 		}
 		return l.fix(m, id, now, step)
@@ -190,10 +190,11 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 }
 
 // told says whether a step of the last judgment surely put a comment on it.
-func (st *state) told() bool {
+func (st *state) told(m ledger.Matter) bool {
+	comments := fmt.Sprintf("issues/%d/comments", m.Number)
 	return slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
 		for i, s := range st.last.Steps {
-			if e.ID == stepID(st.lastAt.ID, i) && e.Kind == "did-github" && strings.HasSuffix(s.Request.Path, "comments") {
+			if e.ID == stepID(st.lastAt.ID, i) && e.Kind == "did-github" && s.Request.Method == "POST" && strings.Trim(s.Request.Path, "/") == comments {
 				return true
 			}
 		}

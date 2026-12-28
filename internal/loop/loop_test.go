@@ -773,6 +773,10 @@ func TestAFixThatKeepsFailing(t *testing.T) {
 
 // Nobody finds a commit in their branch that they were not told about.
 func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
+	comment := func(method, path string) Step {
+		return Step{Action: "github", Text: "I finish this", Request: &ghclient.Request{Method: method, Path: path}}
+	}
+	tell := comment("POST", "issues/7/comments")
 	for name, tc := range map[string]struct {
 		theirs, conflict bool
 		perDay           int
@@ -780,15 +784,17 @@ func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
 		silent           bool // GitHub gives no answer
 		runs             int
 	}{
-		"told":                    {theirs: true, perDay: 5, before: say("I finish this"), runs: 1},
+		"told":                    {theirs: true, perDay: 5, before: tell, runs: 1},
+		"told, with slashes":      {theirs: true, perDay: 5, before: comment("POST", "/issues/7/comments/"), runs: 1},
+		"a label taken off":       {theirs: true, perDay: 5, before: comment("DELETE", "issues/7/labels/needs-comments")},
 		"refused":                 {theirs: true, perDay: 5, before: ask("impossible")},
-		"no more steps today":     {theirs: true, before: say("I finish this")},
+		"no more steps today":     {theirs: true, before: tell},
 		"left out":                {theirs: true, perDay: 5, before: Step{Action: "note", To: "repo"}},
 		"only something else":     {theirs: true, perDay: 5, before: ask("labels")},
-		"no answer":               {theirs: true, perDay: 5, before: say("I finish this"), silent: true},
+		"no answer":               {theirs: true, perDay: 5, before: tell, silent: true},
 		"a conflict, untold":      {theirs: true, conflict: true, perDay: 5, before: Step{Action: "note", To: "repo"}, runs: 1},
 		"Looper's own, untold":    {perDay: 5, before: ask("impossible"), runs: 1},
-		"Looper's own, no answer": {perDay: 5, before: say("I go on"), silent: true, runs: 1},
+		"Looper's own, no answer": {perDay: 5, before: tell, silent: true, runs: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

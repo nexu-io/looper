@@ -311,7 +311,7 @@ func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) 
 		}
 		_, before, _ := strings.Cut(last.Text, "\n")
 		if _, now, _ := strings.Cut(ledger.HideSecrets(f.Text), "\n"); last.ID != "" && now == before { // whether it still counts is no new word
-			return false, nil
+			return false, c.rouse(m, false)
 		}
 		f.ID += fmt.Sprintf("-%x", sha256.Sum256([]byte(last.ID+"\n"+f.Text)))[:9]
 	}
@@ -319,16 +319,25 @@ func (c *channel) add(m ledger.Matter, f ledger.Fact, quiet bool) (bool, error) 
 	// how a merge it started went.
 	f.Quiet = quiet || c.self != "" && f.By == c.self && !slices.Contains([]string{"opened", "merged", "pull-request.dequeued"}, f.Kind)
 	isNew, err := c.ledger.Add(m, f)
-	if err != nil || f.Quiet || c.wake == nil {
+	if err != nil || f.Quiet {
 		return isNew, err
 	}
-	if _, asleep := c.asleep.LoadAndDelete(m); !isNew && !asleep {
-		return false, nil
+	return isNew, c.rouse(m, isNew)
+}
+
+// rouse wakes a matter that has something new, or that could not be woken before.
+func (c *channel) rouse(m ledger.Matter, isNew bool) error {
+	if c.wake == nil {
+		return nil
 	}
-	if err = c.wake(m); err != nil {
+	if _, asleep := c.asleep.LoadAndDelete(m); !isNew && !asleep {
+		return nil
+	}
+	err := c.wake(m)
+	if err != nil {
 		c.asleep.Store(m, true)
 	}
-	return isNew, err
+	return err
 }
 
 const (

@@ -240,6 +240,33 @@ func TestAMissedWakeIsMadeUpFor(t *testing.T) {
 	}
 }
 
+func TestAMissedWakeForAnEditedReview(t *testing.T) {
+	t.Parallel()
+	c, woken := newTestChannel(t)
+	send := func(action, body string) error {
+		_, err := c.Receive("pull_request_review", "guid "+action, []byte(fmt.Sprintf(`{"action":%q,"review":{"id":2,"state":"commented","body":%q,"submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}},"pull_request":{"number":7},"repository":{"full_name":"nexu-io/looper"}}`, action, body)), time.Now())
+		return err
+	}
+	if err := send("submitted", "fine"); err != nil {
+		t.Fatal(err)
+	}
+	*woken = nil
+	wake := c.wake
+	c.wake = func(ledger.Matter) error { return errors.New("the disk is full") }
+	if err := send("edited", "not fine"); err == nil {
+		t.Fatal("not tried again")
+	}
+	c.wake = wake
+	for range 2 {
+		if err := send("edited", "not fine"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(*woken) != 1 || len(factsOf(t, c, 7)) != 2 {
+		t.Fatal(*woken, factsOf(t, c, 7))
+	}
+}
+
 // Ten issues hear of a pull request, whatever else it names.
 func TestOnlyIssuesFromHereCount(t *testing.T) {
 	t.Parallel()

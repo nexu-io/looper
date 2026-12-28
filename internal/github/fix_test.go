@@ -323,6 +323,15 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 			t.Fatal(left, err)
 		}
 	}
+	// Nor may a heading that stays where it is lend its line to a new file.
+	write(dir, "a.txt", "License\n=======\nboth\n")
+	write(dir, "moved.txt", "License\n=======\ntwo\n")
+	if _, err := Changed(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+		t.Fatal(err)
+	}
 	_ = os.Remove(filepath.Join(dir, "moved.txt"))
 	write(dir, "a.txt", "License\n=======\nboth\n>>>>>>>>reply\n")
 	write(dir, "renamed.md", "Notes\r\n=======\r\n")
