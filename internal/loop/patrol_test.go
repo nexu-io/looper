@@ -11,7 +11,7 @@ import (
 	"restate-looper/internal/ledger"
 )
 
-// A patrol rides on a look at the repository. It leaves notes that wake nobody, says nothing twice
+// A patrol rides on a look at the repository. It leaves notes that are read at once, says nothing twice
 // within four hours, and does not run if nothing was concluded since.
 func TestPatrol(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -48,13 +48,14 @@ func TestPatrol(t *testing.T) {
 		if f.count(pr, kindNote) != 1 || f.count(other, kindNote) != 1 || f.count(ledger.Matter{Repo: "o/r", Number: 99}, kindNote) != 0 || f.count(home, kindPatrol) != 1 {
 			t.Fatal(f.kinds(pr), f.kinds(other), f.kinds(home))
 		}
-		if n := f.judgments() - before; n != 1 {
-			t.Fatalf("%d judgments, but a patrol wakes nobody", n)
-		}
-		f.add(l, pr, "c3", "comment", "more")
 		pass(time.Minute)
-		if p := f.prompts(pr); !strings.Contains(p[len(p)-1], "both wait for the same person") {
-			t.Fatal("whoever looks next does not read the note")
+		if n := f.judgments() - before; n != 3 {
+			t.Fatalf("%d judgments, not one of the repository and one for each note", n)
+		}
+		for _, m := range []ledger.Matter{pr, other} {
+			if p := f.prompts(m); !strings.Contains(p[len(p)-1], "both wait for the same person") {
+				t.Fatal("whoever the note is for does not read it")
+			}
 		}
 		look("p3")
 		if len(lists) != 1 {
@@ -69,20 +70,23 @@ func TestPatrol(t *testing.T) {
 			t.Fatalf("%d lists, or it does not know what it said: %q", len(lists), lists[len(lists)-1])
 		}
 		pass(patrolEvery)
-		look("p6")
-		if len(lists) != 3 {
-			t.Fatal("nothing was concluded since")
+		notes = nil
+		look("p6") // reads what became of its notes, and has nothing to add
+		pass(patrolEvery)
+		look("p7")
+		if len(lists) != 4 {
+			t.Fatalf("%d lists: nothing was concluded since", len(lists))
 		}
 
 		f.add(l, pr, "c4", "comment", "more")
 		pass(time.Minute)
 		during = func() { f.add(l, other, "c5", "comment", "more"); time.Sleep(time.Minute) }
-		look("p7")
+		look("p8")
 		pass(time.Minute)
 		during = nil
 		pass(patrolEvery)
-		look("p8")
-		if len(lists) != 5 {
+		look("p9")
+		if len(lists) != 6 {
 			t.Fatalf("%d lists: what was concluded during a patrol is news for the next", len(lists))
 		}
 	})

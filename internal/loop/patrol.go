@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	kindPatrol = "patrol" // what a look at all matters together found; quiet, like the notes it leaves
+	kindPatrol = "patrol" // what a look at all matters together found; quiet, unlike the notes it leaves
 
 	patrolEvery  = 4 * time.Hour
 	patrolWindow = 24 * time.Hour // how far back it looks
@@ -25,7 +25,7 @@ type PatrolNote struct {
 
 // patrol has a model read what all matters of a repository concluded lately, side by side: whoever looks
 // after one does not see what many share. It follows a look at the repository, at most every four
-// hours and only if there is something new. All it can do is leave notes. They wake nobody and stop no merge.
+// hours and only if there is something new. All it can do is leave notes, which are read at once.
 func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 	now, last, saw := time.Now(), time.Time{}, time.Time{} // last ended then, and knows what came before saw
 	var said strings.Builder
@@ -86,12 +86,12 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 				continue
 			}
 			m := ledger.Matter{Repo: repo.Repo, Number: number}
-			if failed := l.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: kindNote, Quiet: true,
+			if failed := l.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: kindNote,
 				Text: "From a look at what all matters concluded, which knows no more than that:\n" + n.Text}); failed != nil {
 				err = errors.Join(err, failed)
 				continue
 			}
-			at = append(at, fmt.Sprintf("#%d", number))
+			at, err = append(at, fmt.Sprintf("#%d", number)), errors.Join(err, l.Wake(m))
 		}
 		if len(at) > 0 {
 			left++
