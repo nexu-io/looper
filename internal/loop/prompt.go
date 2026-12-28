@@ -43,7 +43,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	for _, e := range slices.Backward(st.entries) {
 		// New words and the last judgment are never dropped. CI results are, because the present shows them.
 		must := isNew[e.ID] && !isCI(e.Kind) || st.last != nil && e.ID == st.lastAt.ID
-		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || (room <= 0 && !must) {
+		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || e.Kind == KindCause || (room <= 0 && !must) {
 			left++
 			continue
 		}
