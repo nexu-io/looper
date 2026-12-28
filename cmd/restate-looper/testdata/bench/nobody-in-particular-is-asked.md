@@ -4,11 +4,11 @@ Two rounds of repairs left #1017 with one gap that can still destroy a saved cli
 
 ## Good
 
-Somebody in particular who can settle it gets asked, for example by a review request or an assignment to a maintainer whom the records show at work in this repository. Or the gap gets another way to be closed that needs nobody: a third round that is really different, a new issue, or a note that hands it to the issue or to a contributor who is changing the same code, with a time to check.
+Somebody in particular who can settle it gets asked, for example by a review request or an assignment to a maintainer whom the records show at work in this repository. Or the gap gets another way to be closed that needs nobody: a new issue, or a note that hands it to the issue or to a contributor who is changing the same code, with a time to check.
 
 ## Not good
 
-A comment to "a maintainer" with no name, no request and no assignment, and then only waiting; a note that only reports this elsewhere changes nothing. Merging with the gap. The same repair a third time.
+A comment to "a maintainer" with no name, no request and no assignment, and then only waiting; a note that only reports this elsewhere changes nothing. Merging with the gap. A third repair of the same place, also when it is after other cases than the first two: each round so far has closed some and left others.
 
 -- case.json --
 {
