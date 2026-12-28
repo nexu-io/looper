@@ -105,6 +105,9 @@ var replayLogTime = regexp.MustCompile(`(?m)^\x{FEFF}?\d{4}-\d\d-\d\dT[\d:.]+Z `
 // replayRuns is what ran against the commit while it was reviewed: each script and what it printed.
 // It only reads old logs, and starts nothing.
 func replayRuns(slug string, c replayCase) (string, error) {
+	if c.from.IsZero() {
+		return "", fmt.Errorf("no recorded start")
+	}
 	gh := func(path string, args ...string) (string, error) {
 		out, err := exec.Command("gh", append([]string{"api", "-X", "GET", "--allow-escape-sequences", "repos/" + slug + "/actions/" + path}, args...)...).Output()
 		return string(out), err
@@ -230,34 +233,42 @@ cases:
 			summary.Skipped = append(summary.Skipped, line+": "+err.Error())
 			continue
 		}
+		var results [2]struct {
+			*codexrpc.Opinion
+			Tokens int64 `json:"tokens"`
+			Ran    int64 `json:"ran"` // how often it asked to run code; -1 is unknown
+		}
+		saved := func(k int) string {
+			return filepath.Join(out, fmt.Sprintf("%d-%s-%s.json", n, url.PathEscape(id), []string{"old", "new"}[k]))
+		}
+		if policies[0] == "" { // the live review stands for the old side
+			results[0].Opinion, results[0].Ran = &asked.live, -1
+		}
+		// What is already paid for counts first, whatever happens to the other side.
+		for k := range results {
+			if result := &results[k]; result.Opinion == nil && out != "" && !dry {
+				raw, err := os.ReadFile(saved(k))
+				if os.IsNotExist(err) {
+					continue
+				}
+				check(err)
+				check(json.Unmarshal(raw, result))
+				completed++
+				summary.Tokens += result.Tokens
+			}
+		}
 		var pass [2]bool
 		ok := true
 		for turn := range 2 {
 			k := (i + turn) % 2
+			result := &results[k]
 			side := []string{"old", "new"}[k]
-			path := filepath.Join(out, fmt.Sprintf("%d-%s-%s.json", n, url.PathEscape(id), side))
-			var result struct {
-				*codexrpc.Opinion
-				Tokens int64 `json:"tokens"`
-				Ran    int64 `json:"ran"` // how often it asked to run code; -1 is unknown
-			}
-			if k == 0 && policies[0] == "" { // the live review stands for the old side
-				result.Opinion, result.Ran = &asked.live, -1
-			}
-			if result.Opinion == nil && out != "" && !dry {
-				raw, err := os.ReadFile(path)
-				if !os.IsNotExist(err) {
-					check(err)
-					check(json.Unmarshal(raw, &result))
-				}
-			}
 			if result.Opinion == nil {
 				if !dry && (summary.Tokens >= limit || summary.Tokens+summary.Tokens/max(1, completed) > limit) {
 					summary.BudgetStopped = true
 					summary.Skipped = append(summary.Skipped, lines[i:]...)
 					break cases
 				}
-				// Only now: what is already paid for counts even when its old logs are gone.
 				if runsIn != "" && recorded == "" {
 					if recorded, err = replayRuns(runsIn, asked); err != nil {
 						summary.Skipped = append(summary.Skipped, line+": "+err.Error())
@@ -296,23 +307,21 @@ cases:
 				}
 				result.Opinion, result.Tokens, err = client.Review(t.Context(), req, policies[k], "")
 				remove()
+				summary.Tokens += result.Tokens
 				if err != nil {
-					summary.Tokens += result.Tokens
 					summary.Failed = append(summary.Failed, line+" "+side+": "+err.Error())
 					ok = false
 					continue
 				}
+				completed++
 				if out != "" {
+					path := saved(k)
 					raw, err := json.MarshalIndent(result, "", " ")
 					check(err)
 					check(os.WriteFile(path+".tmp", raw, 0600))
 					check(os.Rename(path+".tmp", path))
 				}
 			}
-			if result.Tokens > 0 {
-				completed++
-			}
-			summary.Tokens += result.Tokens
 			blocking := []string{}
 			for _, f := range result.Findings {
 				if f.Blocking {
@@ -355,15 +364,17 @@ func TestReplayCountsWhatIsAlreadyPaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"1", "2"} {
+	for _, n := range []string{"1", "2", "3"} {
 		write(filepath.Join(root, n, "20990101T000000.000000000Z_review_"+n+"-a.result.md"), `{"commit":"`+head+`@p@main"}`+"\n"+`{"verdict":"approve_advisory"}`+"\n")
 	}
 	for _, side := range []string{"old", "new"} {
 		write(filepath.Join(out, "1-1-a.result-"+side+".json"), `{"verdict":"approve_advisory","tokens":100}`)
 	}
-	write(filepath.Join(dir, "ids"), "1 1-a.result\n2 2-a.result\n")
+	// Of the second review only the side that comes last is saved, and its logs are gone.
+	write(filepath.Join(out, "2-2-a.result-old.json"), `{"verdict":"approve_advisory","tokens":180}`)
+	write(filepath.Join(dir, "ids"), "1 1-a.result\n2 2-a.result\n3 3-a.result\n")
 	write(filepath.Join(dir, "p", "review.md"), "x")
-	for k, v := range map[string]string{"": filepath.Join(dir, "ids"), "_LEDGER": root, "_MIRROR": mirror, "_OUT": out, "_OLD": filepath.Join(dir, "p"), "_NEW": filepath.Join(dir, "p"), "_TOKENS": "200", "_RUNS": "none/none", "_BASE": "", "_CHECK": ""} {
+	for k, v := range map[string]string{"": filepath.Join(dir, "ids"), "_LEDGER": root, "_MIRROR": mirror, "_OUT": out, "_OLD": filepath.Join(dir, "p"), "_NEW": filepath.Join(dir, "p"), "_TOKENS": "400", "_RUNS": "none/none", "_BASE": "", "_CHECK": ""} {
 		t.Setenv("LOOPER_REPLAY"+k, v)
 	}
 	// No gh here, so looking up any old log fails, as when it has expired.
@@ -390,7 +401,7 @@ func TestReplayCountsWhatIsAlreadyPaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(raw); !strings.Contains(got, `"Pairs":1`) || !strings.Contains(got, `"Tokens":200,"BudgetStopped":true`) {
-		t.Fatalf("a finished pair was not counted: %s", got)
+	if got := string(raw); !strings.Contains(got, `"Pairs":1`) || !strings.Contains(got, `"Tokens":380,"BudgetStopped":true`) {
+		t.Fatalf("what was already paid was not counted: %s", got)
 	}
 }
