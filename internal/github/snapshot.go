@@ -175,35 +175,7 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		Description: r.GetDescription(), DefaultBranch: r.GetDefaultBranch(), TakenAt: time.Now().UTC(),
 		OpenPRs: []PRState{}, OpenIssues: []IssueSummary{},
 	}
-	base := c.bases[strings.ToLower(owner+"/"+repo)]
-	if base != "" {
-		pulls, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{
-			State: "open", Base: base, Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list open pull requests: %w", err)
-		}
-		for _, pr := range pulls {
-			if pr.GetBase().GetRef() != base {
-				continue
-			}
-			if len(s.OpenPRs) == snapshotPRs {
-				s.Truncated = true
-				break
-			}
-			m, err := c.observe(ctx, owner, repo, pr.GetNumber())
-			if err != nil {
-				return nil, err
-			}
-			if m.Base == base { // it can move between the two reads
-				s.OpenPRs = append(s.OpenPRs, m.PRState)
-			}
-		}
-		return s, nil
-	}
-	items, _, err := c.gh.Issues.ListByRepo(ctx, owner, repo, &gh.IssueListByRepoOptions{
-		State: "open", Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotItems},
-	})
+	items, err := c.open(ctx, owner, repo)
 	if err != nil {
 		return nil, fmt.Errorf("list open issues: %w", err)
 	}
@@ -235,6 +207,21 @@ func (c *Client) SnapshotRepo(ctx context.Context, owner, repo string) (*RepoSna
 		s.OpenPRs = append(s.OpenPRs, m.PRState)
 	}
 	return s, nil
+}
+
+// open lists the open issues and pull requests, or only the pull requests into the one branch we look after.
+func (c *Client) open(ctx context.Context, owner, repo string) (items []*gh.Issue, err error) {
+	at := gh.ListOptions{PerPage: snapshotItems}
+	base := c.bases[strings.ToLower(owner+"/"+repo)]
+	if base == "" {
+		items, _, err = c.gh.Issues.ListByRepo(ctx, owner, repo, &gh.IssueListByRepoOptions{State: "open", Sort: "updated", Direction: "desc", ListOptions: at})
+		return items, err
+	}
+	pulls, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Base: base, Sort: "updated", Direction: "desc", ListOptions: at})
+	for _, pr := range pulls {
+		items = append(items, &gh.Issue{Number: pr.Number, PullRequestLinks: &gh.PullRequestLinks{}})
+	}
+	return items, err
 }
 
 // Goals reads LOOPER.md on the default branch, or returns "" if there is none.
@@ -271,30 +258,11 @@ func names(labels []*gh.Label) (out []string) {
 	return out
 }
 
-// PullBase asks GitHub directly. A comment on a pull request has no target branch.
+// PullBase is the branch a pull request goes into now, without the cache.
 func (c *Client) PullBase(ctx context.Context, slug string, number int) (string, error) {
 	owner, repo, _ := strings.Cut(slug, "/")
 	pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
-	if err != nil {
-		return "", err
-	}
-	return pr.GetBase().GetRef(), nil
-}
-
-// CheckBase checks again after preparations that can take time.
-func (c *Client) CheckBase(ctx context.Context, slug string, number int) error {
-	target := c.bases[strings.ToLower(slug)]
-	if target == "" {
-		return nil
-	}
-	current, err := c.PullBase(ctx, slug, number)
-	if err != nil {
-		return err
-	}
-	if current != target {
-		return fmt.Errorf("%w: #%d now targets %q, watching %q", ErrRefused, number, current, target)
-	}
-	return nil
+	return pr.GetBase().GetRef(), err
 }
 
 // FetchPR reads a pull request and which files it changes.
@@ -417,13 +385,12 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 			v.Comments[i].Resolved = threads[cm.ID].IsResolved || threads[cm.ReplyTo].IsResolved
 		}
 	}
-	base := c.bases[strings.ToLower(owner+"/"+repo)]
-	others, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Base: base, Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1}})
+	others, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Base: c.bases[strings.ToLower(owner+"/"+repo)], Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1}})
 	if err != nil {
 		return nil, fmt.Errorf("list open pull requests: %w", err)
 	}
 	for _, o := range others {
-		if o.GetNumber() == number || base != "" && o.GetBase().GetRef() != base {
+		if o.GetNumber() == number {
 			continue
 		}
 		n := PRNeighbour{Number: o.GetNumber(), Title: o.GetTitle(), Base: o.GetBase().GetRef()}

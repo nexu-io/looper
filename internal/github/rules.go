@@ -134,22 +134,15 @@ closedBy:closedByPullRequestsReferences(last:20,includeClosedPrs:true){nodes{num
 const queryThreads = `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){
 reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved comments(first:1){nodes{fullDatabaseId}}}}}}}`
 
+// beyondBranch says whether it changes more than pull requests into one branch.
+func (r rule) beyondBranch() bool {
+	return r.on == "repo" || r.method == "PATCH" && r.path == aPull // moves it to another branch
+}
+
 // Requests lists for the model what it may do about one issue, pull request (pull) or, for
-// number 0, the repository. merge says whether that includes merging.
-func Requests(number int, pull, merge bool) []string {
-	return requests(number, pull, merge, "")
-}
-
-func (c *Client) Requests(slug string, number int, pull, merge bool) []string {
-	return requests(number, pull, merge, c.bases[strings.ToLower(slug)])
-}
-
-// A branch cannot speak for the repository or send work to another branch.
-func (r rule) allowedOn(base string) bool {
-	return base == "" || r.on != "repo" && !(r.method == "PATCH" && r.path == aPull)
-}
-
-func requests(number int, pull, merge bool, base string) (out []string) {
+// number 0, the repository. merge says whether that includes merging, and oneBranch that it looks
+// after no more than that of the repository.
+func Requests(number int, pull, merge, oneBranch bool) (out []string) {
 	kind := "issue"
 	if number == 0 {
 		kind = "repo"
@@ -157,7 +150,7 @@ func requests(number int, pull, merge bool, base string) (out []string) {
 		kind = "pull"
 	}
 	for _, r := range rules {
-		if !r.allowedOn(base) || r.on != kind && (r.on != "both" || number == 0) || r.needs >= Branch && !merge {
+		if oneBranch && r.beyondBranch() || r.on != kind && (r.on != "both" || number == 0) || r.needs >= Branch && !merge {
 			continue
 		}
 		s := r.method + " " + strings.ReplaceAll(r.path, "{n}", fmt.Sprint(number))
@@ -210,7 +203,7 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	p.owner, p.repo, _ = strings.Cut(slug, "/")
 	path := strings.Trim(r.Path, "/")
 	i := slices.IndexFunc(rules, func(x rule) bool {
-		return x.allowedOn(c.bases[strings.ToLower(slug)]) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
+		return (c.bases[strings.ToLower(slug)] == "" || !x.beyondBranch()) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
 	})
 	if i < 0 {
 		return nil, fmt.Errorf("%w: %s %s is not among the requests you can make here", ErrRefused, r.Method, r.Path)
@@ -298,14 +291,17 @@ func (c *Client) CanAct(slug string) bool {
 
 // MayMerge reports whether Looper may approve and merge pull requests into this branch.
 func (c *Client) MayMerge(slug, branch string) bool {
-	return c.CanAct(slug) && slices.Contains(c.mergeInto, strings.ToLower(slug)+":"+branch)
+	slug = strings.ToLower(slug)
+	if base := c.bases[slug]; base != "" && base != branch {
+		return false
+	}
+	return c.CanAct(slug) && slices.Contains(c.mergeInto, slug+":"+branch)
 }
 
 // actGuardTransport is the last line: whatever calls it, only what a rule sends gets through, and
 // only for the listed repositories.
 type actGuardTransport struct {
 	repos []string // lowercase owner/repo
-	bases map[string]string
 	merge []string // lowercase owner/repo:branch
 	runIn string   // lowercase owner/repo
 	next  http.RoundTripper
@@ -347,7 +343,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		if r.path == "pulls/{n}/reviews" && !mayMerge && in.Event != "REQUEST_CHANGES" && in.Event != "COMMENT" {
 			return false
 		}
-		return r.allowedOn(t.bases[slug]) && r.mutation == "" && r.instead == nil && r.method == req.Method && r.regexp.MatchString(path)
+		return r.mutation == "" && r.instead == nil && r.method == req.Method && r.regexp.MatchString(path)
 	})
 }
 

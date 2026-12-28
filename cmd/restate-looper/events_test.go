@@ -292,7 +292,6 @@ func TestOnlyIssuesFromHereCount(t *testing.T) {
 }
 
 type fakeChanges struct {
-	changeSource
 	since   []time.Time
 	items   [][2]string
 	reviews []string

@@ -3,81 +3,12 @@ package loop
 import (
 	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"restate-looper/internal/ledger"
 )
-
-type branchWorld struct {
-	*fake
-	reads atomic.Int32
-}
-
-func (w *branchWorld) State(ctx context.Context, m ledger.Matter) (State, error) {
-	w.reads.Add(1)
-	return w.fake.State(ctx, m)
-}
-
-func watchBranch(t *testing.T, f *fake) (*Loop, *branchWorld, func()) {
-	t.Helper()
-	quietRepo(f)
-	w := &branchWorld{fake: f}
-	l := f.loop()
-	l.Bases = map[string]string{pr.Repo: "next"}
-	l.World = w
-	ctx, cancel := context.WithCancel(t.Context())
-	if err := l.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return l, w, func() { cancel(); l.Wait() }
-}
-
-func TestBranchSleepsUntilItReturns(t *testing.T) {
-	for _, kind := range []string{kindOpened, "comment"} {
-		t.Run(kind, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newFake(t)
-				f.base = "main"
-				f.add(nil, pr, "before", kind, "")
-				l, w, stop := watchBranch(t, f)
-				defer stop()
-				pass(time.Minute)
-				reads := w.reads.Load()
-				pass(4 * l.Retry)
-				if reads == 0 || w.reads.Load() != reads || len(f.prompts(pr))+f.reviews()+len(f.did()) != 0 || len(f.kinds(pr)) != 1 {
-					t.Fatal(reads, w.reads.Load(), f.kinds(pr))
-				}
-				f.base = "next"
-				f.add(l, pr, "back", "edited", "")
-				pass(time.Minute)
-				if len(f.prompts(pr)) == 0 || (kind == kindOpened && f.reviews() != 1) {
-					t.Fatal(f.kinds(pr))
-				}
-			})
-		})
-	}
-}
-
-func TestBranchPendingReview(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFake(t)
-		f.base = "main"
-		if _, err := f.l.Add(pr, ledger.Fact{ID: "old", Kind: kindReviewAsked, Commit: "A@p@main", Quiet: true}); err != nil {
-			t.Fatal(err)
-		}
-		l, w, stop := watchBranch(t, f)
-		defer stop()
-		pass(time.Minute)
-		reads := w.reads.Load()
-		pass(3 * l.Retry)
-		if reads == 0 || w.reads.Load() != reads || f.reviews() != 0 || f.count(pr, kindReviewFailed) != 1 || len(f.prompts(pr)) != 0 {
-			t.Fatal(reads, w.reads.Load(), f.kinds(pr))
-		}
-	})
-}
 
 func TestBranchGate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -92,8 +23,14 @@ func TestBranchGate(t *testing.T) {
 			f.mu.Unlock()
 			return Judgment{Steps: []Step{say("no"), {Action: "review"}, {Action: "fix"}}}, nil
 		}
-		l, _, stop := watchBranch(t, f)
-		defer stop()
+		quietRepo(f)
+		l := f.loop()
+		l.Bases = map[string]string{pr.Repo: "next"}
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { cancel(); l.Wait() }()
 		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 			t.Error("started a fix")
 			return true, "", nil
@@ -110,4 +47,100 @@ func TestBranchGate(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBranchAsleepWhileOutside(t *testing.T) {
+	for _, kind := range []string{kindOpened, kindPushed, "comment"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = "next"
+				f.judge = func(ledger.Matter, int, string) (Judgment, error) { return Judgment{NextCheckMinutes: 30}, nil }
+				l := f.loop()
+				l.Bases = map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				move := func(base string) { f.mu.Lock(); f.base = base; f.mu.Unlock() }
+				f.add(l, pr, "first", "comment", "")
+				pass(time.Minute)
+				if len(f.prompts(pr)) != 1 { // and it asked to come back in half an hour
+					t.Fatal(f.kinds(pr))
+				}
+				f.add(l, pr, "second", kind, "")
+				move("main")
+				pass(48 * time.Hour)
+				if len(f.prompts(pr)) != 1 || f.reviews() != 0 {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+				move("next")
+				f.add(l, pr, "back", "edited", "")
+				pass(time.Minute)
+				if len(f.prompts(pr)) < 2 || (f.reviews() == 1) != (kind != "comment") {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+// It moves while another matter has the only slot.
+func TestBranchMovesWhileWaitingForASlot(t *testing.T) {
+	for _, kind := range []string{kindOpened, kindPushed, "comment"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = "next"
+				l := f.loop()
+				l.AtOnce, l.Bases = 1, map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				l.slots.take(ctx)
+				f.add(l, pr, "first", kind, "")
+				pass(time.Minute)
+				f.mu.Lock()
+				f.base = "main"
+				f.mu.Unlock()
+				l.slots.free()
+				pass(time.Hour)
+				if len(f.prompts(pr))+f.reviews() != 0 {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+// A review asked for before a restart runs only if it is still about the watched branch.
+func TestBranchPendingReview(t *testing.T) {
+	for _, base := range []string{"main", "next"} {
+		t.Run(base, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = base
+				if _, err := f.l.Add(pr, ledger.Fact{ID: "old", Kind: kindReviewAsked, Commit: "A@p@" + base, Quiet: true}); err != nil {
+					t.Fatal(err)
+				}
+				l := f.loop()
+				l.Bases = map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				pass(time.Hour)
+				if (f.reviews() == 1) != (base == "next") || (f.count(pr, kindReviewRun) == 1) != (base == "next") || (f.count(pr, kindReviewFailed) == 1) != (base == "main") {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
 }

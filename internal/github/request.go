@@ -43,9 +43,6 @@ func (c *Client) Request(ctx context.Context, slug string, number int, head, bas
 	if err := p.look(ctx); err != nil { // it can have changed since
 		return "", err
 	}
-	if err := c.CheckBase(ctx, slug, number); err != nil {
-		return "", err
-	}
 	did := strings.TrimSpace(strings.Join([]string{r.Method, r.Path, r.Fields, r.Text}, " "))
 	switch {
 	case p.instead != nil:

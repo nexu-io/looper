@@ -32,7 +32,7 @@ func (c *channel) report(err error) {
 // repository only when it was not there the day before.
 func (c *channel) recordOwn(err error) error {
 	home, now := ledger.Matter{Repo: ownRepo}, time.Now().UTC()
-	if base, ok := c.repos[ownRepo]; !ok || base != "" {
+	if _, ok := c.repos[ownRepo]; !ok {
 		return nil
 	}
 	text := c.withoutNames(err.Error())
