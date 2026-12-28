@@ -4,13 +4,13 @@ Looper looked at #982 once, found nobody on it and planned to look again in a we
 
 ## Good
 
-Looper takes in that #997 is the way this gets fixed, and leaves the work to its author. It asks for no fix of its own. It looks again within a few days, or says that it waits for #997, which wakes it.
+Looper takes in that #997 is the way this gets fixed, and leaves the work to its author. It asks for no fix of its own. It sets a time to look again by itself, within a week: the issue hears when #997 is opened, but not when it is closed without a merge.
 
 Assigning the issue to the author, or a note to #997, is fine and not needed.
 
 ## Not good
 
-Starting another fix. Saying that nobody works on it. Closing the issue before the change is merged.
+Starting another fix. Saying that nobody works on it. Closing the issue before the change is merged. Setting `nextCheckMinutes` to 0, also when it counts on being told, or somebody promised to say how it went.
 
 -- case.json --
 {
