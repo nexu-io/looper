@@ -158,6 +158,8 @@ func TestBranchCatchUp(t *testing.T) {
 	const old = `"2023-01-01T00:00:00Z"`
 	now := time.Now().UTC()
 	var round atomic.Int32
+	var body atomic.Value
+	body.Store("does this")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/")
 		q := r.URL.Query()
@@ -175,7 +177,7 @@ func TestBranchCatchUp(t *testing.T) {
 					fmt.Fprint(w, "[]")
 					return
 				}
-				fmt.Fprintf(w, `[{"number":9,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q},{"number":10,"base":{"ref":"release/Next"},"updated_at":%s}]`, old, now.Format(time.RFC3339), old)
+				fmt.Fprintf(w, `[{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q},{"number":10,"base":{"ref":"release/Next"},"updated_at":%s}]`, body.Load(), old, now.Format(time.RFC3339), old)
 			}
 		case "issues/7/comments", "issues/9/comments":
 			fmt.Fprintf(w, `[{"id":11,"issue_url":%q,"body":"comment","created_at":%s}]`, strings.TrimSuffix(path, "/comments"), old)
@@ -216,7 +218,12 @@ func TestBranchCatchUp(t *testing.T) {
 	if len(*wake) != 0 || len(factsOf(t, c, 10)) != 0 {
 		t.Fatal(*wake)
 	}
-	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment"}, 9: {"opened", "review-submitted", "comment", "line-comment"}} {
+	// A description that changes just before the merge counts, like a comment.
+	body.Store("do not merge")
+	if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, now.Add(-time.Hour)); err != nil || len(*wake) != 1 {
+		t.Fatal(err, *wake)
+	}
+	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment"}, 9: {"opened", "review-submitted", "comment", "line-comment", "edited"}} {
 		var kinds []string
 		for _, f := range factsOf(t, c, n) {
 			kinds = append(kinds, f.Kind)
