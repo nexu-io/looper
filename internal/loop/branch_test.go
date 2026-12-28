@@ -86,3 +86,61 @@ func TestBranchAsleepWhileOutside(t *testing.T) {
 		})
 	}
 }
+
+// It moves while another matter has the only slot.
+func TestBranchMovesWhileWaitingForASlot(t *testing.T) {
+	for _, kind := range []string{kindOpened, kindPushed, "comment"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = "next"
+				l := f.loop()
+				l.AtOnce, l.Bases = 1, map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				l.slots.take(ctx)
+				f.add(l, pr, "first", kind, "")
+				pass(time.Minute)
+				f.mu.Lock()
+				f.base = "main"
+				f.mu.Unlock()
+				l.slots.free()
+				pass(time.Hour)
+				if len(f.prompts(pr))+f.reviews() != 0 {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+// A review asked for before a restart runs only if it is still about the watched branch.
+func TestBranchPendingReview(t *testing.T) {
+	for _, base := range []string{"main", "next"} {
+		t.Run(base, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = base
+				if _, err := f.l.Add(pr, ledger.Fact{ID: "old", Kind: kindReviewAsked, Commit: "A@p@" + base, Quiet: true}); err != nil {
+					t.Fatal(err)
+				}
+				l := f.loop()
+				l.Bases = map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				pass(time.Hour)
+				if (f.reviews() == 1) != (base == "next") || (f.count(pr, kindReviewRun) == 1) != (base == "next") || (f.count(pr, kindReviewFailed) == 1) != (base == "main") {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}

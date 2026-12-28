@@ -297,7 +297,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err
 	}
-	if l.Review.covers(head, req.BaseRef) != asked.Commit {
+	if l.outside(m, req.BaseRef) || l.Review.covers(head, req.BaseRef) != asked.Commit {
 		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
 	}
 	if ctx.Err() != nil {
