@@ -323,15 +323,19 @@ func TestAConflictIsSettledInTheAuthorsBranch(t *testing.T) {
 			t.Fatal(left, err)
 		}
 	}
-	// Nor may a heading that stays where it is lend its line to a new file.
-	write(dir, "a.txt", "License\n=======\nboth\n")
-	write(dir, "moved.txt", "License\n=======\ntwo\n")
-	if _, err := Changed(t.Context(), dir); err != nil {
-		t.Fatal(err)
+	// Nor may a heading lend its line to a second place, whether it stays or moves. The one of notes.md stays here.
+	write(dir, "notes.md", "Notes\n=======\n")
+	for _, left := range []string{"License\n=======\nboth\n", "one\n=======\ntwo\n"} {
+		write(dir, "a.txt", left)
+		write(dir, "moved.txt", "License\n=======\ntwo\n")
+		if _, err := Changed(t.Context(), dir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
+			t.Fatal(left, err)
+		}
 	}
-	if _, err := push(); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "moved.txt") || at("rev-parse", "feature") != head {
-		t.Fatal(err)
-	}
+	_ = os.Remove(filepath.Join(dir, "notes.md"))
 	_ = os.Remove(filepath.Join(dir, "moved.txt"))
 	write(dir, "a.txt", "License\n=======\nboth\n>>>>>>>>reply\n")
 	write(dir, "renamed.md", "Notes\r\n=======\r\n")

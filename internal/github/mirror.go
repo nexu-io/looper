@@ -202,7 +202,8 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 		files, added[status[1]] = append(files, status[1]), status[0] == "A"
 	}
 	type marker struct{ file, above, line string }
-	var seen [3]map[marker]int // in each file, and with the line above in all of them: a heading can move to a new file
+	const anything = "\n"      // above
+	var seen [3]map[marker]int // in each file, and in all of them: a heading can move to a new file, with the line above
 	moved := map[marker]bool{}
 	for i, from := range []string{tree, m.Head, m.Target} {
 		seen[i] = map[marker]int{}
@@ -216,6 +217,7 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 			if text := strings.TrimSpace(line); markers.MatchString(line) {
 				heading := marker{"", above, text}
 				seen[i][heading]++
+				seen[i][marker{"", anything, text}]++
 				if added[file] {
 					moved[heading] = true
 				} else {
@@ -226,7 +228,7 @@ func (m *Merge) settled(ctx context.Context, tree string) error {
 		}
 	}
 	for at, n := range seen[0] {
-		if (at.file != "" || moved[at]) && n > max(seen[1][at], seen[2][at]) {
+		if (at.file != "" || at.above == anything || moved[at]) && n > max(seen[1][at], seen[2][at]) {
 			return fmt.Errorf("%w: a conflict is not settled in %s: %s", ErrRefused, cmp.Or(at.file, strings.Join(files, ", ")), at.line)
 		}
 	}
