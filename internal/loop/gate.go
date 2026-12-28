@@ -111,6 +111,18 @@ func refused(err error) ledger.Fact {
 func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact, error) {
 	needs := ghclient.Nothing
 	switch step.Action {
+	case "tell":
+		if l.Tell == nil {
+			return notDone("only recorded as a proposal"), nil
+		}
+		if strings.TrimSpace(step.Text) == "" || step.To != "" || step.Request != nil {
+			return refused(errors.New("tell needs text only")), nil
+		}
+		if err := l.Tell(l.ctx, fingerprint(m.Repo)+"-"+id, m.String()+"\n"+step.Text); err != nil {
+			// The command's error may contain the private message.
+			return refused(errors.New("message not sent: lark-cli failed")), nil
+		}
+		return ledger.Fact{Kind: "did-tell", Text: "sent privately"}, nil
 	case "note":
 		return l.leaveNote(m, id, step)
 	case "review":
@@ -159,7 +171,14 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return l.askReview(m, now)
 	case step.Action == "fix":
 		if now.Shared && slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
-			return strings.HasPrefix(e.ID, st.lastAt.ID+".") && (e.Kind == kindNotDone || e.Kind == kindRefused)
+			if e.Kind == kindNotDone || e.Kind == kindRefused {
+				for i, earlier := range st.last.Steps {
+					if e.ID == stepID(st.lastAt.ID, i) {
+						return earlier.Action != "tell"
+					}
+				}
+			}
+			return false
 		}) {
 			return notDone("this is somebody else's work, and a step before did not happen, which may have told them"), nil
 		}

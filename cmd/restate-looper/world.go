@@ -144,8 +144,10 @@ func (w world) Agreed(ctx context.Context, m ledger.Matter, head string, since t
 	return ok, final(err)
 }
 
-// judgmentSchema is the shape of an answer, the same for every matter.
-var judgmentSchema = func() json.RawMessage {
+// The shape of an answer, the same for every matter.
+var judgmentSchema, schemaWithTell = answers("note", "review", "fix", "github"), answers("note", "review", "fix", "github", "tell")
+
+func answers(actions ...string) json.RawMessage {
 	object := func(props map[string]any) map[string]any {
 		return map[string]any{"type": "object", "additionalProperties": false, "properties": props, "required": slices.Sorted(maps.Keys(props))}
 	}
@@ -155,7 +157,7 @@ var judgmentSchema = func() json.RawMessage {
 	raw, err := json.Marshal(object(map[string]any{
 		"assessment": text, "nextCheckMinutes": map[string]any{"type": "integer"}, "waitingFor": list(enum("ci-passed", "ci-failed")),
 		"steps": list(object(map[string]any{
-			"action": enum("note", "review", "fix", "github"), "to": text, "why": text, "text": text,
+			"action": enum(actions...), "to": text, "why": text, "text": text,
 			"request": map[string]any{"anyOf": []any{map[string]any{"type": "null"}, object(map[string]any{
 				"method": enum("POST", "PUT", "PATCH", "DELETE"), "path": text, "fields": text,
 			})}},
@@ -165,7 +167,7 @@ var judgmentSchema = func() json.RawMessage {
 		panic(err) // built from literals
 	}
 	return raw
-}()
+}
 
 var patrolSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["notes"],"properties":{"notes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["to","text"],"properties":{"to":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}}}}}}`)
 
@@ -184,10 +186,21 @@ func patrol(ctx context.Context, codex *codexrpc.Client, policiesDir, model, dir
 	return out.Notes, tokens, err
 }
 
+// instructed is what the model is told and may answer. Without private messages it reads nothing about them.
+func instructed(policiesDir string, tell bool) (string, json.RawMessage, error) {
+	policy, err := os.ReadFile(filepath.Join(policiesDir, "looper.md"))
+	if err != nil || !tell {
+		return string(policy), judgmentSchema, err
+	}
+	more, err := os.ReadFile(filepath.Join(policiesDir, "tell.md"))
+	return string(policy) + string(more), schemaWithTell, err
+}
+
 func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer, people []string) *loop.Loop {
 	w := world{client, workDir, ch, fixIn, fixer}
 	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
-	l := &loop.Loop{
+	var l *loop.Loop
+	l = &loop.Loop{
 		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
@@ -208,7 +221,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {
 			// Read each time, so editing the policy takes effect without a restart.
-			policy, err := os.ReadFile(filepath.Join(policiesDir, "looper.md"))
+			instructions, schema, err := instructed(policiesDir, l.Tell != nil)
 			if err != nil {
 				return j, 0, err
 			}
@@ -218,9 +231,8 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			}
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
-			instructions := string(policy)
 			tokens, err = codex.Ask(ctx, codexrpc.Question{
-				Instructions: instructions, Prompt: prompt, Dir: dir, Model: model, Schema: judgmentSchema,
+				Instructions: instructions, Prompt: prompt, Dir: dir, Model: model, Schema: schema,
 			}, &j)
 			if err != nil {
 				return j, tokens, fmt.Errorf("after %d tokens: %w", tokens, err)
