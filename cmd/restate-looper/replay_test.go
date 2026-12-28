@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,13 +23,21 @@ import (
 	"restate-looper/internal/loop"
 )
 
+// replayCase is a review as it was asked for, what came out, and when.
+type replayCase struct {
+	req      codexrpc.ReviewRequest
+	live     codexrpc.Opinion
+	from, to time.Time
+}
+
 // Read only as far as this review. Opening a live ledger would remove pending writes.
-func replayRequest(root string, n int, id string) (codexrpc.ReviewRequest, time.Time, error) {
-	req := codexrpc.ReviewRequest{Repo: strings.Replace(filepath.Base(root), "__", "/", 1), PRNumber: n}
+func replayRequest(root string, n int, id string) (c replayCase, err error) {
+	c.req = codexrpc.ReviewRequest{Repo: strings.Replace(filepath.Base(root), "__", "/", 1), PRNumber: n}
+	req := &c.req
 	dir := filepath.Join(root, strconv.Itoa(n))
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return req, time.Time{}, err
+		return c, err
 	}
 	judgment, step, _ := strings.Cut(strings.TrimSuffix(id, ".result"), ".")
 	for _, file := range files {
@@ -35,17 +46,21 @@ func replayRequest(root string, n int, id string) (codexrpc.ReviewRequest, time.
 			continue
 		}
 		key, _ := url.PathUnescape(p[2])
+		at, _ := time.Parse("20060102T150405.000000000Z", p[0])
+		if p[1] == "review-run" && c.from.IsZero() && strings.HasPrefix(key, strings.TrimSuffix(id, "result")) {
+			c.from = at
+		}
 		if p[1] != "opened" && p[1] != "review" && !(p[1] == "judgment" && key == judgment) {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(dir, file.Name()))
 		if err != nil {
-			return req, time.Time{}, err
+			return c, err
 		}
 		header, body, _ := strings.Cut(strings.TrimSuffix(string(raw), "\n"), "\n")
 		var f ledger.Fact
 		if err := json.Unmarshal([]byte(header), &f); err != nil {
-			return req, time.Time{}, err
+			return c, err
 		}
 		switch p[1] {
 		case "opened":
@@ -55,7 +70,7 @@ func replayRequest(root string, n int, id string) (codexrpc.ReviewRequest, time.
 		case "judgment":
 			var j loop.Judgment
 			if err := json.Unmarshal([]byte(body), &j); err != nil {
-				return req, time.Time{}, err
+				return c, err
 			}
 			if i, err := strconv.Atoi(step); err == nil && i >= 0 && i < len(j.Steps) {
 				req.Instructions = j.Steps[i].Text
@@ -65,13 +80,13 @@ func replayRequest(root string, n int, id string) (codexrpc.ReviewRequest, time.
 			if key == id {
 				req.HeadSHA = head
 				_, req.BaseRef, _ = strings.Cut(rest, "@")
-				seen, err := time.Parse("20060102T150405.000000000Z", p[0])
-				return req, seen, err
+				c.to = at
+				return c, json.Unmarshal([]byte(body), &c.live)
 			}
 			req.Previous, req.PreviousSHA = body, head
 		}
 	}
-	return req, time.Time{}, fmt.Errorf("review %s not found", id)
+	return c, fmt.Errorf("review %s not found", id)
 }
 
 func replayGit(args ...string) (string, error) {
@@ -82,6 +97,50 @@ func replayGit(args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w: %s", args[0], err, exit.Stderr)
 	}
 	return strings.TrimSpace(string(out)), err
+}
+
+var replayLogTime = regexp.MustCompile(`(?m)^\x{FEFF}?\d{4}-\d\d-\d\dT[\d:.]+Z `)
+
+// replayRuns is what ran against the commit while it was reviewed: each script and what it printed.
+// It only reads old logs, and starts nothing.
+func replayRuns(slug string, c replayCase) (string, error) {
+	gh := func(path string, args ...string) (string, error) {
+		out, err := exec.Command("gh", append([]string{"api", "-X", "GET", "--allow-escape-sequences", "repos/" + slug + "/actions/" + path}, args...)...).Output()
+		return string(out), err
+	}
+	ids, err := gh("workflows/run-code.yml/runs", "--paginate", "-f", "per_page=100", "-f", "created="+c.from.Format(time.RFC3339)+".."+c.to.Format(time.RFC3339), "--jq", ".workflow_runs[].id")
+	if err != nil {
+		return "", err
+	}
+	var found strings.Builder
+	runs := strings.Fields(ids)
+	slices.Reverse(runs) // oldest first
+	for _, run := range runs {
+		job, err := gh("runs/"+run+"/jobs", "--jq", ".jobs[0].id")
+		if err != nil {
+			return "", err
+		}
+		log, err := gh("jobs/" + strings.TrimSpace(job) + "/logs")
+		if err != nil {
+			return "", fmt.Errorf("log of run %s: %w", run, err)
+		}
+		log = replayLogTime.ReplaceAllString(strings.ReplaceAll(log, "\r\n", "\n"), "")
+		_, log, _ = strings.Cut(log, "##[group]Run git init")
+		env, printed, _ := strings.Cut(log, "\n##[endgroup]\n")
+		env, script, _ := strings.Cut(env, "\n  SCRIPT: ")
+		if !strings.Contains(env, "COMMIT: "+c.req.HeadSHA) {
+			continue
+		}
+		printed, _, _ = strings.Cut(printed, "\nCleaning up orphan processes")
+		if len(printed) > 24000 { // as much as the live review saw
+			printed = printed[:6000] + "\n... [middle left out] ...\n" + printed[len(printed)-18000:]
+		}
+		fmt.Fprintf(&found, "=== script ===\n%s\n=== its output ===\n%s\n\n", script, strings.ToValidUTF8(printed, ""))
+	}
+	if found.Len() == 0 {
+		return "", fmt.Errorf("no recorded run")
+	}
+	return found.String(), nil
 }
 
 // Keep the same prefix as Reviewer.prepare. The whole patch stays in the worktree.
@@ -114,10 +173,17 @@ func TestReplayReviews(t *testing.T) {
 	limit, err := strconv.ParseInt(cmp.Or(os.Getenv("LOOPER_REPLAY_TOKENS"), "3400000"), 10, 64)
 	check(err)
 	root, mirror := os.Getenv("LOOPER_REPLAY_LEDGER"), os.Getenv("LOOPER_REPLAY_MIRROR")
+	runsIn := os.Getenv("LOOPER_REPLAY_RUNS")
 	out, dry := os.Getenv("LOOPER_REPLAY_OUT"), os.Getenv("LOOPER_REPLAY_CHECK") == "1"
 	policies := []string{os.Getenv("LOOPER_REPLAY_OLD"), os.Getenv("LOOPER_REPLAY_NEW")}
-	if root == "" || mirror == "" || !dry && (policies[0] == "" || policies[1] == "") {
-		t.Fatal("set LOOPER_REPLAY_LEDGER, MIRROR and both policy directories (OLD, NEW)")
+	if root == "" || mirror == "" || !dry && policies[1] == "" {
+		t.Fatal("set LOOPER_REPLAY_LEDGER, MIRROR and NEW")
+	}
+	for _, dir := range policies {
+		if dir != "" {
+			_, err := os.Stat(filepath.Join(dir, "review.md"))
+			check(err)
+		}
 	}
 	if out != "" && !dry {
 		check(os.MkdirAll(out, 0700))
@@ -125,7 +191,7 @@ func TestReplayReviews(t *testing.T) {
 	c := ghclient.Checkouts{Dir: t.TempDir(), Remote: filepath.Join(t.TempDir(), "remote.git")}
 	_, err = replayGit("clone", "--bare", "--shared", "--", mirror, c.Remote)
 	check(err)
-	t.Log("Approximate: opening title/body, base at review time, empty AuthorRole and AskedFor. No code runs. Pass means approve_advisory without blocking findings.")
+	t.Log("Approximate: opening title/body, base at review time, empty AuthorRole and AskedFor. No code runs; recorded runs already hold the answer. Pass means approve_advisory without blocking findings.")
 	var client *codexrpc.Client
 	var completed int64
 	var summary struct {
@@ -142,20 +208,25 @@ cases:
 		if count, _ := fmt.Sscan(line, &n, &id, &extra); count != 2 || n <= 0 {
 			t.Fatalf("invalid case %q", line)
 		}
-		req, seen, err := replayRequest(root, n, id)
+		asked, err := replayRequest(root, n, id)
+		req := asked.req
 		branch := fmt.Sprintf("replay-%d", i)
 		ref := cmp.Or(os.Getenv("LOOPER_REPLAY_BASE"), "refs/heads/"+req.BaseRef)
 		var base string
 		if err == nil {
-			base, err = replayGit("-C", mirror, "rev-list", "-1", "--before="+seen.Format(time.RFC3339), "--end-of-options", ref, "--")
+			base, err = replayGit("-C", mirror, "rev-list", "-1", "--first-parent", "--before="+asked.to.Format(time.RFC3339), "--end-of-options", ref, "--")
 		}
 		if err == nil && (base == "" || req.BaseRef == "" || req.HeadSHA == "") {
-			err = fmt.Errorf("missing head or base %s at %s", ref, seen)
+			err = fmt.Errorf("missing head or base %s at %s", ref, asked.to)
 		}
 		for name, sha := range map[string]string{fmt.Sprintf("refs/pull/%d/head", n): req.HeadSHA, "refs/heads/" + branch: base} {
 			if err == nil {
 				_, err = replayGit("-C", c.Remote, "update-ref", name, sha)
 			}
+		}
+		var recorded string
+		if err == nil && runsIn != "" {
+			recorded, err = replayRuns(runsIn, asked)
 		}
 		if err != nil {
 			summary.Skipped = append(summary.Skipped, line+": "+err.Error())
@@ -170,8 +241,12 @@ cases:
 			var result struct {
 				*codexrpc.Opinion
 				Tokens int64 `json:"tokens"`
+				Ran    int   `json:"ran"` // how often it asked to run code
 			}
-			if out != "" && !dry {
+			if k == 0 && policies[0] == "" { // the live review stands for the old side
+				result.Opinion = &asked.live
+			}
+			if result.Opinion == nil && out != "" && !dry {
 				raw, err := os.ReadFile(path)
 				if !os.IsNotExist(err) {
 					check(err)
@@ -198,13 +273,21 @@ cases:
 				}
 				if dry {
 					stat, _, _ := strings.Cut(req.Diff, "\n\n")
-					t.Logf("%s %s...%s %s previous=%s instructions=%d\n%s", line, base, req.HeadSHA, req.Title, req.PreviousSHA, len(req.Instructions), stat)
+					t.Logf("%s %s...%s %s previous=%s instructions=%d recorded=%d\n%s", line, base, req.HeadSHA, req.Title, req.PreviousSHA, len(req.Instructions), len(recorded), stat)
 					continue cases
 				}
 				if client == nil {
 					client, err = codexrpc.Start(t.Context(), codexrpc.DefaultCodexBinary())
 					check(err)
 					t.Cleanup(func() { _ = client.Close() })
+				}
+				if recorded != "" {
+					req.Run = func(context.Context, string) (string, error) {
+						if result.Ran++; result.Ran > 1 {
+							return "Nothing more was recorded.", nil
+						}
+						return "Your script was not run. No machine is available for this review. These are scripts that did run against this commit and its base, with their real output:\n\n" + recorded, nil
+					}
 				}
 				result.Opinion, result.Tokens, err = client.Review(t.Context(), req, policies[k], "")
 				remove()
@@ -221,7 +304,9 @@ cases:
 					check(os.Rename(path+".tmp", path))
 				}
 			}
-			completed++
+			if result.Tokens > 0 {
+				completed++
+			}
 			summary.Tokens += result.Tokens
 			blocking := []string{}
 			for _, f := range result.Findings {
@@ -230,7 +315,7 @@ cases:
 				}
 			}
 			pass[k] = result.Verdict == "approve_advisory" && len(blocking) == 0
-			check(json.NewEncoder(os.Stdout).Encode(map[string]any{"case": line, "side": side, "verdict": result.Verdict, "decider": result.Decider, "blocking": blocking, "tokens": result.Tokens}))
+			check(json.NewEncoder(os.Stdout).Encode(map[string]any{"case": line, "side": side, "verdict": result.Verdict, "decider": result.Decider, "blocking": blocking, "tokens": result.Tokens, "ran": result.Ran}))
 		}
 		if ok {
 			summary.Pairs++
