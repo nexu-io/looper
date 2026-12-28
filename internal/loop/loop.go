@@ -378,6 +378,11 @@ func (l *Loop) settled(st *state) (at time.Time) {
 	return at
 }
 
+// outside says whether it goes into another branch than the one Looper looks after there.
+func (l *Loop) outside(m ledger.Matter, now State) bool {
+	return l.Bases[m.Repo] != "" && now.Base != l.Bases[m.Repo]
+}
+
 // look finishes what was left over and then, if it is time, takes one judgment. A time means
 // come back then whatever the ledger says.
 func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
@@ -390,6 +395,13 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	}
 	if len(st.unfinished()) > 0 {
 		return again, l.finish(m)
+	}
+	if l.Bases[m.Repo] != "" && m.Number != 0 {
+		if now, err := l.World.State(l.ctx, m); err != nil {
+			return again, err
+		} else if l.outside(m, now) { // no model until it comes back, which an event says at once
+			return time.Now().Add(24 * time.Hour), nil
+		}
 	}
 	if !l.slots.take(l.ctx) {
 		return again, l.ctx.Err()

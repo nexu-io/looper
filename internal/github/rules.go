@@ -291,7 +291,11 @@ func (c *Client) CanAct(slug string) bool {
 
 // MayMerge reports whether Looper may approve and merge pull requests into this branch.
 func (c *Client) MayMerge(slug, branch string) bool {
-	return c.CanAct(slug) && slices.Contains(c.mergeInto, strings.ToLower(slug)+":"+branch)
+	slug = strings.ToLower(slug)
+	if base := c.bases[slug]; base != "" && base != branch {
+		return false
+	}
+	return c.CanAct(slug) && slices.Contains(c.mergeInto, slug+":"+branch)
 }
 
 // actGuardTransport is the last line: whatever calls it, only what a rule sends gets through, and

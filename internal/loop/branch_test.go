@@ -48,3 +48,41 @@ func TestBranchGate(t *testing.T) {
 		}
 	})
 }
+
+func TestBranchAsleepWhileOutside(t *testing.T) {
+	for _, kind := range []string{kindOpened, kindPushed, "comment"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.base = "next"
+				f.judge = func(ledger.Matter, int, string) (Judgment, error) { return Judgment{NextCheckMinutes: 30}, nil }
+				l := f.loop()
+				l.Bases = map[string]string{pr.Repo: "next"}
+				ctx, cancel := context.WithCancel(t.Context())
+				if err := l.Start(ctx); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { cancel(); l.Wait() }()
+				move := func(base string) { f.mu.Lock(); f.base = base; f.mu.Unlock() }
+				f.add(l, pr, "first", "comment", "")
+				pass(time.Minute)
+				if len(f.prompts(pr)) != 1 { // and it asked to come back in half an hour
+					t.Fatal(f.kinds(pr))
+				}
+				f.add(l, pr, "second", kind, "")
+				move("main")
+				pass(48 * time.Hour)
+				if len(f.prompts(pr)) != 1 || f.reviews() != 0 {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+				move("next")
+				f.add(l, pr, "back", "edited", "")
+				pass(time.Minute)
+				if len(f.prompts(pr)) < 2 || (f.reviews() == 1) != (kind != "comment") {
+					t.Fatal(f.reviews(), f.kinds(pr))
+				}
+			})
+		})
+	}
+}

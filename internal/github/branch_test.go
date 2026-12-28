@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -95,5 +96,27 @@ func TestBranchRules(t *testing.T) {
 	comment := &Request{Method: "POST", Path: "issues/7/comments", Text: "hi"}
 	if _, err := c.Request(t.Context(), "o/r", 7, "abc", "next", comment); err != nil || len(h.writes) != 1 {
 		t.Fatal(err, h.writes)
+	}
+}
+
+// The queue of another branch gets no check, even if --merge-into names that branch.
+func TestBranchQueueCheck(t *testing.T) {
+	s := &mergeServer{}
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{
+		App: &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}, BaseURL: srv.URL,
+		Bases: map[string]string{"o/r": "next"}, ActIn: []string{"o/r"}, MergeInto: []string{"o/r:main", "o/r:next"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range []string{"main", "next"} {
+		if err := c.Queued(t.Context(), "o/r", "refs/heads/gh-readonly-queue/"+branch+"/pr-5-abc123", "G", "github-merge-queue[bot]"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(s.calls, []string{"Looper: into next G success"}) {
+		t.Fatalf("%q", s.calls)
 	}
 }
