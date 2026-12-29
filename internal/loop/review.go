@@ -147,21 +147,27 @@ type reviewed struct {
 	*codexrpc.Opinion
 }
 
-// lastReviews is the last review of every other pull request in the repository.
+// lastReviews is the last review of every other pull request in the repository. One that cannot be
+// read is reported and left out: it must not stop the others.
 func (l *Loop) lastReviews(m ledger.Matter) (map[ledger.Matter]reviewed, error) {
 	out := map[ledger.Matter]reviewed{}
 	matters, err := l.Ledger.Matters(m.Repo)
 	for _, other := range matters {
-		reviews, err := l.facts(other, kindReview)
-		if err != nil {
-			return nil, err
-		}
-		if other == m || len(reviews) == 0 {
+		if other == m {
 			continue
 		}
-		last := reviewed{Fact: reviews[len(reviews)-1]}
-		if err := json.Unmarshal([]byte(last.Text), &last.Opinion); err != nil {
-			return nil, err
+		reviews, err := l.facts(other, kindReview)
+		if err == nil && len(reviews) == 0 {
+			continue
+		}
+		last := reviewed{Opinion: &codexrpc.Opinion{}}
+		if err == nil {
+			last.Fact = reviews[len(reviews)-1]
+			err = json.Unmarshal([]byte(last.Text), last.Opinion)
+		}
+		if err != nil {
+			l.Report(fmt.Errorf("the last review of %s: %w", other, err))
+			continue
 		}
 		out[other] = last
 	}
@@ -199,20 +205,28 @@ func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
 	return out, err
 }
 
-// again starts the ID of a request to look once more at a commit that was approved.
-const again = "again-"
+const again = "-again-" // in the ID of a request to look once more at a commit that was approved
+
+// askAgain asks for one more look. One at a time is enough: when it ends in approval, lookAgain finds
+// what came up meanwhile. So a late approval never follows a hold, and no two spend the same attempt.
+func (l *Loop) askAgain(m ledger.Matter, commit string) error {
+	l.asking.Lock()
+	defer l.asking.Unlock()
+	st, err := l.load(m)
+	if err != nil || len(st.openReviews()) > 0 {
+		return err
+	}
+	return l.record(m, ledger.Fact{ID: fmt.Sprintf("%d%s%d", m.Number, again, len(st.entries)), Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
+}
 
 // lookAgain follows every review. If this one holds the pull request, approved ones with some of the
 // same commits are checked for that. If it approves, and another was held meanwhile, it is checked itself.
-func (l *Loop) lookAgain(m ledger.Matter, review ledger.Fact, o *codexrpc.Opinion, knew map[string]string) error {
-	ask := func(at ledger.Matter, commit, because string) error {
-		return l.record(at, ledger.Fact{ID: again + because, Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
-	}
+func (l *Loop) lookAgain(m ledger.Matter, commit string, o *codexrpc.Opinion, knew map[string]string) error {
 	if approves(o) {
-		held, err := l.held(m, review.Commit)
+		held, err := l.held(m, commit)
 		for id := range held {
 			if knew[id] == "" {
-				return ask(m, review.Commit, id) // one look is enough for all of them
+				return l.askAgain(m, commit) // one look is enough for all of them
 			}
 		}
 		return err
@@ -225,12 +239,12 @@ func (l *Loop) lookAgain(m ledger.Matter, review ledger.Fact, o *codexrpc.Opinio
 		return err
 	}
 	for other, its := range others {
-		if !approves(its.Opinion) || !l.shares(other, its.Commit, review.Commit) {
+		if !approves(its.Opinion) || !l.shares(other, its.Commit, commit) {
 			continue
 		}
 		now, err := try(l, func() (State, error) { return l.World.State(l.ctx, other) })
 		if err == nil && now.Open && its.Commit == l.Review.covers(now.Head, now.Base) {
-			if err = ask(other, its.Commit, review.ID); err == nil {
+			if err = l.askAgain(other, its.Commit); err == nil {
 				err = l.Wake(other)
 			}
 		}
@@ -417,7 +431,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err
 	}
-	req.Again = strings.HasPrefix(asked.ID, again)
+	req.Again = strings.Contains(asked.ID, again)
 	req.Elsewhere = strings.Join(slices.Sorted(maps.Values(held)), "\n\n")
 	if req.Again && req.Elsewhere == "" {
 		return result(kindReviewFailed, "what the other pull request was held for is settled there")
@@ -448,7 +462,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err := result(kindReview, string(raw)); err != nil {
 		return err
 	}
-	if err := l.lookAgain(m, ledger.Fact{ID: asked.ID + ".result", Commit: asked.Commit}, opinion, held); err != nil {
+	if err := l.lookAgain(m, asked.Commit, opinion, held); err != nil {
 		l.Report(fmt.Errorf("look again after the review of %s: %w", m, err)) // the review itself is done
 	}
 	return nil

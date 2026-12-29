@@ -2,6 +2,8 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -79,6 +81,81 @@ func TestSharedCommitsAreHeldTogether(t *testing.T) {
 					t.Fatal(f.did(), f.kinds(pr))
 				}
 			})
+		})
+	}
+}
+
+// Two are held one after the other while an approved one is looked at again. Those looks do not
+// overlap, so the hold stays, whatever the second one would say, and the attempts are counted.
+func TestSecondLooksComeOneByOne(t *testing.T) {
+	for name, findsIt := range map[string]string{"the first": "eight", "the second": "nine"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.shares = true
+				l, stop := f.run()
+				defer stop()
+				running, most, looks := 0, 0, 0
+				l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+					if !req.Again {
+						return clean(), 0, nil
+					}
+					f.mu.Lock()
+					running, looks = running+1, looks+1
+					most = max(most, running)
+					f.mu.Unlock()
+					time.Sleep(time.Minute)
+					f.mu.Lock()
+					running--
+					f.mu.Unlock()
+					if strings.Contains(req.Elsewhere, findsIt) {
+						return &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: "here too", Blocking: true}}}, 0, nil
+					}
+					return clean(), 0, nil
+				}
+				f.add(l, pr, "opened", kindOpened, "a change")
+				pass(time.Minute)
+				now, _ := f.State(t.Context(), pr)
+				commit := l.Review.covers(now.Head, now.Base)
+				for i, title := range []string{"eight", "nine"} {
+					m := ledger.Matter{Repo: "o/r", Number: 8 + i}
+					o := &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: title, Blocking: true}}}
+					raw, _ := json.Marshal(o)
+					if err := l.record(m, ledger.Fact{ID: fmt.Sprintf("%d-r", m.Number), Kind: kindReview, Quiet: true, Commit: commit, Text: string(raw)}); err != nil {
+						t.Fatal(err)
+					}
+					if err := l.lookAgain(m, commit, o, nil); err != nil {
+						t.Fatal(err)
+					}
+					pass(10 * time.Second)
+				}
+				pass(10 * time.Minute)
+				want := map[string]int{"eight": 1, "nine": 2}[findsIt]
+				if _, o, err := l.reviewOf(pr, now); err != nil || approves(o) || most != 1 || looks != want {
+					t.Fatal(o, err, most, looks, f.kinds(pr))
+				}
+			})
+		})
+	}
+}
+
+// A review that cannot be read stops no other pull request.
+func TestADamagedReviewStopsNobodyElse(t *testing.T) {
+	for _, text := range []string{"", "{", "null"} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFake(t)
+			quietRepo(f)
+			f.shares = true
+			f.review = func() (*codexrpc.Opinion, error) { return clean(), nil }
+			f.add(nil, ledger.Matter{Repo: "o/r", Number: 8}, "r", kindReview, text)
+			l, stop := f.run()
+			defer stop()
+			f.add(l, pr, "opened", kindOpened, "a change")
+			pass(5 * time.Minute)
+			if f.count(pr, kindReview) != 1 {
+				t.Fatalf("%q: %v", text, f.kinds(pr))
+			}
 		})
 	}
 }
