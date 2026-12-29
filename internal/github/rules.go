@@ -184,6 +184,9 @@ func (c *Client) Proposals(slug string, number int, pull bool) []string {
 		return nil
 	}
 	out := requests(number, pull, true, func(r rule) bool { return c.concerns(slug, r) && !c.here(slug, r) })
+	for i := range out { // there may be no queue here
+		out[i] = strings.Replace(out[i], "and puts it into the merge queue, which refuses it until the checks have passed", "and merges it", 1)
+	}
 	if pull {
 		out = append(out, fmt.Sprintf("POST pulls/%d/reviews (event, body, comments): event is REQUEST_CHANGES", number))
 	}

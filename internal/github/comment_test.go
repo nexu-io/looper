@@ -77,7 +77,7 @@ func TestTheRestIsOnlyProposed(t *testing.T) {
 	h, c := commentsOnly(t)
 	c.bases = map[string]string{"o/r": "main"}
 	offered := strings.Join(c.Proposals("o/r", 7, true), "\n")
-	for _, s := range []string{"event is REQUEST_CHANGES", "PUT pulls/7/merge", "PATCH issues/7 "} {
+	for _, s := range []string{"event is REQUEST_CHANGES", "PUT pulls/7/merge (body): approves this commit with body as its words and merges it", "PATCH issues/7 "} {
 		if !strings.Contains(offered, s) {
 			t.Error(s, offered)
 		}
