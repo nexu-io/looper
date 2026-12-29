@@ -91,6 +91,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
+	s.Shared = s.Shared && w.fixer.Issue(m.Repo, s.Status) == 0 // nobody has to be told about its own
 	s.MayMerge, s.MayFix = s.Pull && w.MayApprove(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
 	return s, final(err)
 }
