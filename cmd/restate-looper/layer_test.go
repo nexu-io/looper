@@ -81,13 +81,17 @@ func TestLayers(t *testing.T) {
 						dir, remove, err := c.Checkout(t.Context(), "nexu-io/open-design", 900000+i, o.Head, "base-"+o.ID)
 						check(t, err)
 						defer remove()
-						ok, err := c.Own(t.Context(), "nexu-io/open-design", dir, 900000+i, o.Head, layer.Commit)
-						check(t, err)
-						if !ok {
-							t.Fatal("no layer")
+						below, own := "", []byte(nil)
+						if layer.Commit != "" { // else the review as it is without this change
+							ok, err := c.Own(t.Context(), "nexu-io/open-design", dir, 900000+i, o.Head, layer.Commit)
+							check(t, err)
+							if !ok {
+								t.Fatal("no layer")
+							}
+							own, err = os.ReadFile(filepath.Join(dir, ghclient.OwnDiffFile))
+							check(t, err)
+							below = layer.Below + " at " + layer.Commit
 						}
-						own, err := os.ReadFile(filepath.Join(dir, ghclient.OwnDiffFile))
-						check(t, err)
 						diff, err := os.ReadFile(filepath.Join(dir, ghclient.DiffFile))
 						check(t, err)
 						t.Logf("%s: adds %d of %d bytes", name, len(own), len(diff))
@@ -103,7 +107,7 @@ func TestLayers(t *testing.T) {
 						check(t, err)
 						defer client.Close()
 						req := codexrpc.ReviewRequest{Repo: "nexu-io/open-design", PRNumber: o.N, Title: o.Title, Body: o.Body, Author: o.Author, AuthorRole: o.Role,
-							HeadSHA: o.Head, BaseRef: "next", WorktreePath: dir, Below: layer.Below + " at " + layer.Commit, Diff: string(diff)}
+							HeadSHA: o.Head, BaseRef: "next", WorktreePath: dir, Below: below, Diff: string(diff)}
 						start := time.Now()
 						opinion, tokens, err := client.Review(t.Context(), req, "../../policies", "")
 						failure := ""
