@@ -69,9 +69,12 @@ func TestHeld(t *testing.T) {
 		}
 	}
 	dry := os.Getenv("HELD_CHECK") == "1"
-	work, err := filepath.Abs(filepath.Join(out, "work"))
+	out, err := filepath.Abs(out)
 	check(t, err)
-	check(t, os.MkdirAll(work, 0o700))
+	check(t, os.MkdirAll(out, 0o700))
+	work, err := os.MkdirTemp(out, "work-") // new each time: its mirror points to a remote that ends with this run
+	check(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(work) })
 	raw, err := os.ReadFile(cases)
 	check(t, err)
 	var list []heldCase
@@ -171,9 +174,9 @@ func TestHeld(t *testing.T) {
 							t.Logf("%s: diff %d, leads %d, previous %d bytes, by %s: %s", name, len(diff), len(req.Elsewhere), len(req.Previous), o.Author, o.Title)
 							return
 						}
-						// Everything codex says is kept beside the result, the first draft too.
+						// Everything codex says is kept beside the result, the first draft and failed tries too.
 						bin := filepath.Join(t.TempDir(), "codex")
-						check(t, os.WriteFile(bin, []byte(fmt.Sprintf("#!/bin/sh\n'%s' \"$@\" | tee '%s'\n", codex, filepath.Join(out, name+".jsonl"))), 0o700))
+						check(t, os.WriteFile(bin, []byte(fmt.Sprintf("#!/bin/sh\n'%s' \"$@\" | tee -a '%s'\n", codex, filepath.Join(out, name+".jsonl"))), 0o700))
 						client, err := codexrpc.Start(t.Context(), bin)
 						check(t, err)
 						defer client.Close()
