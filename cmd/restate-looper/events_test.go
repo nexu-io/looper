@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -88,17 +89,26 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 		ghclient.Delivery{ID: 10, GUID: "a", Event: "pull_request", RepoID: 7, DeliveredAt: at(5)},
 		ghclient.Delivery{ID: 20, GUID: "other-repo", Event: "pull_request", RepoID: 8, DeliveredAt: at(6)},
 		ghclient.Delivery{ID: 40, GUID: "no-payload", Event: "pull_request", RepoID: 7, DeliveredAt: at(7)},
+		ghclient.Delivery{ID: 41, GUID: "job", Event: "workflow_job", Action: "completed", RepoID: 7, DeliveredAt: at(7)},
+		ghclient.Delivery{ID: 42, GUID: "begun", Event: "check_run", Action: "created", RepoID: 7, DeliveredAt: at(7)},
+		ghclient.Delivery{ID: 43, GUID: "done", Event: "check_run", Action: "completed", RepoID: 7, DeliveredAt: at(7)},
 		ghclient.Delivery{ID: 50, GUID: "b", Event: "pull_request", RepoID: 7, DeliveredAt: at(8)},
 	)
 	write := c.ledger.Write
 	c.ledger.Write = func(path string, raw []byte) error {
 		if strings.Contains(path, "_b.md") {
+			if at7, err := os.ReadFile(cursor); err != nil || strings.TrimSpace(string(at7)) != at(7).Format(time.RFC3339Nano) {
+				t.Errorf("stopped here, a restart would begin again at %s (%v)", at7, err)
+			}
 			return errors.New("disk full")
 		}
 		return write(path, raw)
 	}
-	if n, err := p.Poll(ctx, at(9)); err == nil || n != 1 {
+	if n, err := p.Poll(ctx, at(9)); err == nil || n != 2 {
 		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if len(factsOf(t, c, 41)) != 0 || len(factsOf(t, c, 42)) != 0 || len(factsOf(t, c, 43)) != 1 {
+		t.Error("of checks, runs and jobs only a finished check is read")
 	}
 	c.ledger.Write = write
 	if n, err := open().Poll(ctx, at(10)); err != nil || len(factsOf(t, c, 50)) != 1 || len(factsOf(t, c, 10)) != 1 || len(factsOf(t, c, 20)) != 0 {
@@ -480,8 +490,6 @@ func TestEventsThatRepeatOthers(t *testing.T) {
 		return nil
 	}
 	for i, e := range []struct{ event, body string }{
-		{"workflow_run", `{"action":"completed","sender":{"login":"ann"}`},
-		{"workflow_job", `{"action":"queued","sender":{"login":"ann"}`},
 		{"push", `{"ref":"refs/heads/feat/x","after":"a","sender":{"login":"ann"}`},
 		{"push", `{"ref":"refs/heads/gh-readonly-queue/main/pr-7-abc","after":"b","sender":{"login":"github-merge-queue[bot]"}`},
 		{"check_run", `{"action":"completed","sender":{"login":"ann"},"check_run":{"name":"Looper","status":"completed","conclusion":"success","app":{"slug":"looper"},"pull_requests":[]}`},
