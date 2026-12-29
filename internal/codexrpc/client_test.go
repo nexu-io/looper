@@ -215,13 +215,17 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 		}
 		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}]}`)
 		x.note("thread/tokenUsage/updated", thread, map[string]any{"tokenUsage": map[string]any{"total": map[string]any{"totalTokens": 1500, "cachedInputTokens": 500}}})
+		// A sub-agent has a thread of its own, which nobody asked for an answer.
+		x.note("item/completed", thread, map[string]any{"item": map[string]any{"type": "subAgentActivity", "agentThreadId": "agent-of-" + thread}})
+		x.note("thread/tokenUsage/updated", "agent-of-"+thread, map[string]any{"tokenUsage": map[string]any{"total": map[string]any{"totalTokens": 300, "cachedInputTokens": 100}}})
+		x.ends("agent-of-"+thread, "completed", "")
 		x.ends(thread, "completed", "")
 	})
 	var wg sync.WaitGroup
 	for n := range 10 {
 		wg.Go(func() {
 			o, tokens, err := c.Review(t.Context(), ReviewRequest{Repo: "o/r", PRNumber: n, WorktreePath: "/w"}, "../../policies", "")
-			if err != nil || o.Summary != "settled" || len(o.Findings) != 1 || o.Findings[0].Blocking || tokens != 1000 {
+			if err != nil || o.Summary != "settled" || len(o.Findings) != 1 || o.Findings[0].Blocking || tokens != 1200 {
 				t.Errorf("%d: %+v %d %v", n, o, tokens, err)
 			}
 			var got struct{ Summary string }
@@ -234,7 +238,7 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 	if err := c.Close(); err != nil {
 		t.Error(err)
 	}
-	if x.seen["initialized"] != 1 || x.seen["turn/start"] != 30 || x.seen["thread/unsubscribe"] != 20 {
+	if x.seen["initialized"] != 1 || x.seen["turn/start"] != 30 || x.seen["thread/unsubscribe"] != 20 || x.seen["turn/interrupt"] != 20 {
 		t.Error(x.seen)
 	}
 }
@@ -299,6 +303,17 @@ func TestAReviewSeesWhatWasAskedFor(t *testing.T) {
 	for _, want := range []string{"the brief", "the last results"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%s is missing", want)
+		}
+	}
+}
+
+// The beginning of a large diff says little about the rest.
+func TestALargeChangeIsDivided(t *testing.T) {
+	small := "1\t0\ta\n\ndiff --git a/a b/a\n+x"
+	for diff, divided := range map[string]bool{small: false, small + strings.Repeat("y", 120*1024): true} {
+		got := reviewPrompt(ReviewRequest{Diff: diff})
+		if !strings.Contains(got, "1\t0\ta") || strings.Contains(got, "sub-agents") != divided || strings.Contains(got, "+x") == divided {
+			t.Errorf("%d bytes: %.400s", len(diff), got)
 		}
 	}
 }
