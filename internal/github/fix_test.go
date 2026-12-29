@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func fixFolder(t *testing.T) (c *Checkouts, dir, sha string) {
@@ -65,6 +66,10 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 			if path == "pulls" && sent[path] == "" { // the branch is there already
 				w.WriteHeader(http.StatusServiceUnavailable)
 			}
+			var pr struct{ Body string }
+			if _ = json.Unmarshal(raw, &pr); utf8.RuneCountInString(pr.Body) > 65_536 {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+			}
 			sent[path] = string(raw)
 			_, _ = io.WriteString(w, `{"sha":"made","html_url":"https://github.com/O/r/pull/9"}`)
 		}
@@ -102,6 +107,19 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 	}
 	if len(got) != 3 || got["a.txt"] != "ä\n" || got["new file.txt"] != "new\n" {
 		t.Errorf("%v", got)
+	}
+
+	// GitHub refuses a longer description, on every try. The commit keeps all of it.
+	delete(sent, "pulls") // so it fails once more
+	if link, err := f.Open(t.Context(), "O/r", "looper/fix-7", 7, sha, "Fix it", strings.Repeat("ä", 70_000), ch); err == nil {
+		t.Fatal("GitHub failed, but not this: ", link)
+	}
+	var saved struct{ Message string }
+	if err := json.Unmarshal([]byte(sent["git/commits"]), &saved); err != nil || utf8.RuneCountInString(saved.Message) < 70_000 {
+		t.Fatal("the commit lost a part", err)
+	}
+	if _, err := f.Offer(t.Context(), "O/r", "looper/fix-7", saved.Message); err != nil {
+		t.Fatal(err)
 	}
 
 	// The next round goes on top of the first.

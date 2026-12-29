@@ -376,24 +376,29 @@ type changeSource interface {
 	Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error
 }
 
-// CatchUp reads what changed since the last time, in case an event was missed. The first time it
-// reads the whole history; what happened before the boundary then wakes nobody.
+// CatchUp reads what changed since the last time, in case an event was missed. The first time, and when
+// it was last done for another branch, it reads the whole history; what happened before the boundary then
+// wakes nobody.
 func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string, boundary time.Time) error {
 	home, start := ledger.Matter{Repo: repo}, time.Now().UTC()
 	last, err := c.latest(home, caughtUp)
 	if err != nil {
 		return err
 	}
-	since := time.Time{}
-	if last.ID != "" {
+	scope := " facts were missing"
+	if base := c.repos[repo]; base != "" {
+		scope += " into " + base
+	}
+	since, whole := time.Time{}, !strings.HasSuffix(last.Text, scope)
+	if !whole {
 		since = last.At.Add(-time.Hour)
 	}
-	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return last.ID == "" && f.At.Before(boundary) })
+	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) })
 	if err != nil {
 		return err
 	}
 	fmt.Printf("[events] %s: caught up, %d facts were missing\n", repo, added)
-	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.Unix()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprintf("%d facts were missing", added)})
+	_, err = c.ledger.Add(home, ledger.Fact{ID: fmt.Sprintf("%s-%d", caughtUp, start.UnixNano()), Kind: caughtUp, Source: "github", By: "looper", At: start, Quiet: true, Text: fmt.Sprint(added, scope)})
 	return err
 }
 
