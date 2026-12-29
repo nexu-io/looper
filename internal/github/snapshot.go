@@ -49,6 +49,7 @@ type PR struct {
 	State    string // open, closed or merged
 	HeadRepo string // full name; empty if it was deleted
 	AllFiles []string
+	Setup    Setup
 	AskedFor string // of a fix by Looper: the issue, and what its writer reported last
 }
 
@@ -292,6 +293,16 @@ func (c *Client) FetchPR(ctx context.Context, owner, repo string, number int) (*
 		Base: pr.GetBase().GetRef(), HeadBranch: pr.GetHead().GetRef(), HeadSHA: pr.GetHead().GetSHA(), MergeableState: pr.GetMergeableState(),
 		Files: p.AllFiles[:min(len(p.AllFiles), snapshotFiles)], Labels: names(pr.Labels), Milestone: pr.GetMilestone().GetTitle(),
 	}
+	p.Setup.Locked = pr.GetLocked()
+	for _, u := range pr.Assignees {
+		p.Setup.Assignees = append(p.Setup.Assignees, u.GetLogin())
+	}
+	for _, u := range pr.RequestedReviewers {
+		p.Setup.RequestedReviewers = append(p.Setup.RequestedReviewers, u.GetLogin())
+	}
+	for _, t := range pr.RequestedTeams {
+		p.Setup.RequestedReviewers = append(p.Setup.RequestedReviewers, owner+"/"+t.GetSlug())
+	}
 	return p, nil
 }
 
@@ -306,6 +317,27 @@ func (c *Client) files(ctx context.Context, owner, repo string, number int) (out
 		out = append(out, f.GetFilename())
 	}
 	return out, nil
+}
+
+type filesAt struct {
+	head, base string
+	files      []string
+}
+
+// filesOf is files of a listed pull request, asked for once per commit and target branch. There are
+// many of these, and the cache starts anew with each token.
+func (c *Client) filesOf(ctx context.Context, owner, repo string, pr *gh.PullRequest) ([]string, error) {
+	key, now := fmt.Sprintf("%s/%s#%d", owner, repo, pr.GetNumber()), filesAt{head: pr.GetHead().GetSHA(), base: pr.GetBase().GetRef()}
+	if known, ok := c.known.Load(key); ok {
+		if known := known.(filesAt); known.head == now.head && known.base == now.base {
+			return known.files, nil
+		}
+	}
+	var err error
+	if now.files, err = c.files(ctx, owner, repo, pr.GetNumber()); err == nil {
+		c.known.Store(key, now)
+	}
+	return now.files, err
 }
 
 // observe also reads the checks and the latest comments on the current code.
@@ -375,7 +407,7 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	if err != nil {
 		return nil, err
 	}
-	v := &PRView{PRState: m.PRState, State: m.State, Neighbours: []PRNeighbour{}}
+	v := &PRView{PRState: m.PRState, State: m.State, Setup: m.Setup, Neighbours: []PRNeighbour{}}
 	commits, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
 		return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
 	})
@@ -393,9 +425,6 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		return nil, err
 	}
 	if v.Milestones, err = c.milestones(ctx, c.gh, owner, repo); err != nil {
-		return nil, err
-	}
-	if v.Setup, err = c.setup(ctx, owner, repo, number, true); err != nil {
 		return nil, err
 	}
 	if c.CanAct(owner+"/"+repo) && len(v.Comments) > 0 {
@@ -420,7 +449,7 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		here := m.HeadRepo == o.GetBase().GetRepo().GetFullName()
 		n.OnTopOfThis = here && n.Base == m.HeadBranch
 		n.BelowThis = o.GetHead().GetRepo().GetFullName() == o.GetBase().GetRepo().GetFullName() && m.Base == o.GetHead().GetRef()
-		files, err := c.files(ctx, owner, repo, n.Number)
+		files, err := c.filesOf(ctx, owner, repo, o)
 		if err != nil {
 			return nil, err
 		}
@@ -461,7 +490,7 @@ func (c *Client) ViewIssue(ctx context.Context, owner, repo string, number int) 
 			return nil, err
 		}
 	}
-	v.Setup, err = c.setup(ctx, owner, repo, number, false)
+	v.Setup, err = c.setup(ctx, owner, repo, number)
 	return v, err
 }
 
@@ -478,7 +507,7 @@ func (c *Client) closers(ctx context.Context, owner, repo string, number int) ([
 	return got.Repository.Issue.ClosedBy.Nodes, nil
 }
 
-func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull bool) (s Setup, err error) {
+func (c *Client) setup(ctx context.Context, owner, repo string, number int) (s Setup, err error) {
 	get := func(path string, out any) error {
 		req, err := c.gh.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%s/%s", owner, repo, path), nil)
 		if err != nil {
@@ -489,31 +518,20 @@ func (c *Client) setup(ctx context.Context, owner, repo string, number int, pull
 		}
 		return nil
 	}
-	type user struct{ Login string }
 	var it struct {
-		Assignees []user
+		Assignees []struct{ Login string }
 		Locked    bool
 		Type      struct{ Name string }
-		Reviewers []user                  `json:"requested_reviewers"`
-		Teams     []struct{ Slug string } `json:"requested_teams"`
 	}
 	if err := get(fmt.Sprintf("issues/%d", number), &it); err != nil {
 		return s, err
 	}
-	if pull {
-		err = get(fmt.Sprintf("pulls/%d", number), &it)
-	} else if err = get(fmt.Sprintf("issues/%d/sub_issues", number), &s.SubIssues); err == nil {
+	if err = get(fmt.Sprintf("issues/%d/sub_issues", number), &s.SubIssues); err == nil {
 		err = get(fmt.Sprintf("issues/%d/dependencies/blocked_by", number), &s.BlockedBy)
 	}
 	s.Locked, s.Type = it.Locked, it.Type.Name
 	for _, u := range it.Assignees {
 		s.Assignees = append(s.Assignees, u.Login)
-	}
-	for _, u := range it.Reviewers {
-		s.RequestedReviewers = append(s.RequestedReviewers, u.Login)
-	}
-	for _, t := range it.Teams {
-		s.RequestedReviewers = append(s.RequestedReviewers, owner+"/"+t.Slug)
 	}
 	return s, err
 }
