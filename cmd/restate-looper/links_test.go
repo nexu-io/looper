@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -61,8 +62,10 @@ func TestHowLinksReachAnIssue(t *testing.T) {
 		{name: "the event came after catching up", steps: []step{catchUp("Fixes #2"), pull(7, "opened", "bob", "Fixes #2")}, hears: []string{linked}},
 		{name: "the issue is reopened", steps: []step{pull(7, "opened", "bob", "Fixes #2"), pull(7, "closed", "queue", "Fixes #2"), issue("closed"), issue("reopened")}, hears: []string{linked, "closed", "reopened"}},
 
-		{name: "in a comment of the template", steps: []step{pull(7, "opened", "bob", "<!-- for example: Fixes #2 -->")}, gap: "GitHub does not read it, Looper does"},
-		{name: "in an example", steps: []step{pull(7, "opened", "bob", "It says `Fixes #2` there.")}, gap: "GitHub does not read it, Looper does"},
+		{name: "in a comment of the template", steps: []step{pull(7, "opened", "bob", "<!-- for example:\n`Fixes #2 -->")}},
+		{name: "in an example", steps: []step{pull(7, "opened", "bob", "It says `Fixes #2` there, not Fixes `x` #2.")}},
+		{name: "in a block of code", steps: []step{pull(7, "opened", "bob", "So:\n```md\n`\nFixes #2\n```\n~~~\nFixes #2\n~~~\n> ```\n> Fixes #2")}},
+		{name: "after all of these", steps: []step{pull(7, "opened", "bob", "<!-- a -->\n```go\nx\n```\n~~~\ny\n~~~\nThe `<!--` and a ` alone. Fixes #2")}, hears: []string{linked}},
 		{name: "Looper adds the link itself", steps: []step{pull(7, "opened", "bob", "soon"), pull(7, "edited", own, "Fixes #2")}, hears: []string{linked}, gap: "what Looper does is quiet, but another matter did it"},
 		{name: "the link is taken away", steps: []step{pull(7, "opened", "bob", "Fixes #2"), pull(7, "edited", "bob", "Part of #2")}, hears: []string{linked, "?"}, gap: "nothing says that a link is gone"},
 		{name: "closed without a merge", steps: []step{pull(7, "opened", "bob", "Fixes #2"), pull(7, "closed", "bob", "Fixes #2")}, hears: []string{linked, "?"}, gap: "it depends on a note from the pull request"},
@@ -90,5 +93,27 @@ func TestHowLinksReachAnIssue(t *testing.T) {
 				t.Fatalf("heard %q, want %q, gap %q", got, tc.hears, tc.gap)
 			}
 		})
+	}
+}
+
+// Of the description of #850, only what it closes hears of it, and no pull request is closed by another.
+func TestOnlyIssuesHearThatTheyAreClosed(t *testing.T) {
+	c, woken := newTestChannel(t)
+	for _, thing := range []string{"issues/848", "issues/849", "pull/12", "pull/13"} {
+		event, item, n := "issues", "issue", thing[strings.Index(thing, "/")+1:]
+		if strings.HasPrefix(thing, "pull/") {
+			event, item = "pull_request", "pull_request"
+		}
+		if _, err := c.Receive(event, thing, fmt.Appendf(nil, `{"action":"opened",%q:{"number":%s,"html_url":"https://github.com/%s/%s"},"repository":{"full_name":%q}}`, item, n, slug, thing, slug), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	*woken = nil
+	text := "Fixes #848. The cut could fall inside `#1234` and leave `Fixes #12`, which GitHub links.\n\nFixes #849. Fixes #13."
+	if _, err := c.Receive("pull_request", "850", fmt.Appendf(nil, `{"action":"opened","pull_request":{"number":850,"title":"T","body":%q,"html_url":"https://github.com/%s/pull/850"},"repository":{"full_name":%q}}`, text, slug, slug), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{slug + "#848", slug + "#849", slug + "#850"}; !slices.Equal(*woken, want) {
+		t.Fatal(*woken)
 	}
 }

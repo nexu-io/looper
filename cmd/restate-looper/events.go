@@ -295,6 +295,9 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 // owner/repo#2 or the address of the issue.
 var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/issues/)|#)(\d+)\b`)
 
+// unread is what GitHub does not read that in: comments, blocks of code, and code in a line.
+var unread = regexp.MustCompile("(?ms)<!--.*?(?:-->|\\z)|^[ >]*`{3,}[^`\n]*\n.*?(?:^[ >]*`{3,}|\\z)|^[ >]*~{3,}.*?(?:^[ >]*~{3,}|\\z)|`+[^`\n]+`+")
+
 // tell lets the issues that a pull request closes know of it, once. Otherwise whoever looks after
 // one learns only by chance that somebody is on it.
 func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
@@ -303,7 +306,7 @@ func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
 	}
 	title, body, _ := strings.Cut(f.Text, "\n")
 	issues := map[int]bool{}
-	for _, found := range closes.FindAllStringSubmatch(body, -1) {
+	for _, found := range closes.FindAllStringSubmatch(unread.ReplaceAllString(body, "."), -1) {
 		n, _ := strconv.Atoi(found[2])
 		if found[1] != "" && !strings.EqualFold(found[1], m.Repo) || n == m.Number || issues[n] {
 			continue
@@ -314,7 +317,7 @@ func (c *channel) tell(m ledger.Matter, f ledger.Fact, quiet bool) error {
 		issue := ledger.Matter{Repo: m.Repo, Number: n}
 		if known, err := c.latest(issue, "opened"); err != nil {
 			return err
-		} else if known.ID == "" {
+		} else if known.ID == "" || strings.HasSuffix(known.Link, fmt.Sprintf("/pull/%d", n)) {
 			continue
 		}
 		if _, err := c.add(issue, ledger.Fact{ID: fmt.Sprintf("closed-by-%d", m.Number), Kind: "pull-request-linked", By: f.By, At: f.At, Link: f.Link, Text: fmt.Sprintf("#%d says that it closes this: %s", m.Number, title)}, quiet); err != nil {
