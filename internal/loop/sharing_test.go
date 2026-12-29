@@ -205,6 +205,39 @@ func TestASecondLookLeavesThePersonsDecision(t *testing.T) {
 	})
 }
 
+// Either look can keep a fork's CI from running, and each can have a question for a person.
+func TestASecondLookOnlyAddsDoubts(t *testing.T) {
+	for _, c := range []struct{ first, second bool }{{false, true}, {true, false}, {true, true}} {
+		synctest.Test(t, func(t *testing.T) {
+			f := newFake(t)
+			quietRepo(f)
+			f.shares = true
+			l, stop := f.run()
+			defer stop()
+			l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+				o := clean()
+				o.Decider, o.DeciderWhy, o.SafeToRun, o.SafeWhy = "human", "First?", c.first, "first why"
+				if req.Again {
+					o.DeciderWhy, o.SafeToRun, o.SafeWhy = "Second?", c.second, "second why"
+				} else {
+					f.add(nil, ledger.Matter{Repo: "o/r", Number: 8}, "8-r", kindReview, `{"findings":[{"title":"x","blocking":true}]}`)
+				}
+				return o, 0, nil
+			}
+			f.add(l, pr, "opened", kindOpened, "a change")
+			pass(5 * time.Minute)
+			now, _ := f.State(t.Context(), pr)
+			_, o, err := l.reviewOf(pr, now)
+			if err != nil || f.count(pr, kindReview) != 2 || o.SafeToRun != (c.first && c.second) || o.DeciderWhy != "First?\nSecond?" {
+				t.Fatal(c, o, err, f.kinds(pr))
+			}
+			if !c.first && o.SafeWhy != "first why" {
+				t.Fatal(o.SafeWhy)
+			}
+		})
+	}
+}
+
 // A review that cannot be read stops no other pull request.
 func TestADamagedReviewStopsNobodyElse(t *testing.T) {
 	for _, text := range []string{"", "{", "null"} {

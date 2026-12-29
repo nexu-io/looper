@@ -459,9 +459,17 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}
-	if before := (codexrpc.Opinion{}); req.Again && json.Unmarshal([]byte(req.Previous), &before) == nil && before.Decider == "human" {
-		// It was asked about something else, so what was left to a person still is.
-		opinion.Decider, opinion.DeciderWhy = "human", before.DeciderWhy
+	if before := (codexrpc.Opinion{}); req.Again && json.Unmarshal([]byte(req.Previous), &before) == nil {
+		// It was asked about something else, so what the review before it left to a person or would not run still stands.
+		if before.Decider == "human" {
+			if opinion.Decider == "human" && !strings.Contains(before.DeciderWhy, opinion.DeciderWhy) {
+				before.DeciderWhy += "\n" + opinion.DeciderWhy
+			}
+			opinion.Decider, opinion.DeciderWhy = "human", before.DeciderWhy
+		}
+		if !before.SafeToRun {
+			opinion.SafeToRun, opinion.SafeWhy = false, before.SafeWhy
+		}
 	}
 	if len(forPeople) > 0 { // whatever the reviewer thinks
 		why := "The operator keeps changes to these files for a person to agree to, however good they are: " + strings.Join(forPeople, ", ")
