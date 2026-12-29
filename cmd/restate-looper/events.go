@@ -265,7 +265,7 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 			return false, err
 		}
 	}
-	if event == "workflow_run" || event == "workflow_job" || event == "push" && ghclient.IsQueueRef(p.Ref) {
+	if event == "push" && ghclient.IsQueueRef(p.Ref) {
 		return false, nil // checks and pull requests say the same
 	}
 	if r, s := p.CheckRun, p.CheckSuite; repo == c.runIn && (r != nil && r.Suite.HeadBranch == ghclient.RunCode || s != nil && s.HeadBranch == ghclient.RunCode) {
@@ -593,6 +593,18 @@ func (p *deliveryPuller) saveCursor(t time.Time) error {
 	return os.Rename(tmp, p.cursorPath)
 }
 
+// news says whether an event is worth reading, which costs a call each. Checks say what runs and jobs
+// do, and nobody waits for a check to begin.
+func news(d ghclient.Delivery) bool {
+	switch d.Event {
+	case "workflow_run", "workflow_job":
+		return false
+	case "check_run", "check_suite":
+		return d.Action == "completed"
+	}
+	return true
+}
+
 // Poll records new deliveries oldest first. On a retryable error it stops without moving
 // the cursor past the failed delivery, so the next poll picks it up again.
 func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int, err error) {
@@ -605,10 +617,9 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 		return 0, err
 	}
 
-	next := p.cursor
 	for _, d := range deliveries {
 		if _, dup := p.seen[d.ID]; !dup {
-			if p.repoIDs[d.RepoID] {
+			if p.repoIDs[d.RepoID] && news(d) {
 				var outcome bool
 				body, ferr := p.source.DeliveryPayload(ctx, d.ID)
 				if ferr == nil {
@@ -628,20 +639,17 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 			}
 			p.seen[d.ID] = d.DeliveredAt
 		}
-		if d.DeliveredAt.After(next) {
-			next = d.DeliveredAt
+		if d.DeliveredAt.After(p.cursor) { // at once, or a restart would read a long backlog from its beginning
+			if serr := p.saveCursor(d.DeliveredAt); serr != nil {
+				return accepted, serr
+			}
+			p.cursor = d.DeliveredAt
 		}
 	}
 	for id, at := range p.seen {
-		if at.Before(next.Add(-2 * deliveryOverlap)) {
+		if at.Before(p.cursor.Add(-2 * deliveryOverlap)) {
 			delete(p.seen, id)
 		}
-	}
-	if next.After(p.cursor) {
-		if serr := p.saveCursor(next); serr != nil {
-			return accepted, errors.Join(err, serr)
-		}
-		p.cursor = next
 	}
 	return accepted, err
 }
