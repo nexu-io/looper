@@ -376,6 +376,7 @@ const (
 
 type changeSource interface {
 	Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error
+	Said(ctx context.Context, slug string, number int, each func(what string, raw json.RawMessage) error) error
 	Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error
 }
 
@@ -397,7 +398,9 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	if !whole {
 		since = last.At.Add(-time.Hour)
 	}
-	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) })
+	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
+		return source.Changed(ctx, repo, since, each)
+	})
 	if err != nil {
 		return err
 	}
@@ -406,12 +409,13 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	return err
 }
 
-// Hear reads what was said lately, before a step that rests on nobody objecting. Events can be late.
+// Hear reads what was said lately about one pull request, before a step that rests on nobody objecting.
+// Events can be late. The reviews come last, as most objections are there and the lists can be long.
 func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter, since time.Time) error {
-	if _, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }); err != nil {
-		return err
-	}
-	return c.reviews(ctx, source, m, since, func(ledger.Fact) bool { return false })
+	_, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }, func(each func(string, json.RawMessage) error) error {
+		return source.Said(ctx, m.Repo, m.Number, each)
+	})
+	return err
 }
 
 // reviews records what the reviews of a pull request say, which GitHub does not list for a whole repository.
@@ -434,10 +438,10 @@ func (c *channel) reviews(ctx context.Context, source changeSource, m ledger.Mat
 	})
 }
 
-// changes records what changed in a repository since then, with the reviews of open pull requests,
-// and says how much of the rest was new.
-func (c *channel) changes(ctx context.Context, source changeSource, repo string, since time.Time, quiet func(ledger.Fact) bool) (added int, err error) {
-	err = source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
+// changes records what read passes on of a repository, with the reviews of open pull requests since
+// then, and says how much of the rest was new.
+func (c *channel) changes(ctx context.Context, source changeSource, repo string, since time.Time, quiet func(ledger.Fact) bool, read func(each func(string, json.RawMessage) error) error) (added int, err error) {
+	err = read(func(what string, raw json.RawMessage) error {
 		var it eventItem
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err

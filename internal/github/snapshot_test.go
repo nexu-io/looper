@@ -16,7 +16,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	pr := func(number, head, headRepo, base string) string {
 		return `{"number":` + number + `,"title":"T` + number + `","state":"open","head":{"ref":"` + head + `","sha":"s` + number + `","repo":{"full_name":"` + headRepo + `"}},"base":{"ref":"` + base + `","repo":{"full_name":"o/r"}}}`
 	}
-	merged := strings.Replace(pr("7", "feat", "o/r", "base-work"), `"state":"open"`, `"state":"closed","merged":true,"labels":[{"name":"bug"}]`, 1)
+	merged := strings.Replace(pr("7", "feat", "o/r", "base-work"), `"state":"open"`, `"state":"closed","merged":true,"labels":[{"name":"bug"}],"locked":true,"assignees":[{"login":"ann"}],"requested_reviewers":[{"login":"bob"}],"requested_teams":[{"slug":"team"}]`, 1)
 	replies := map[string]string{
 		"/repos/o/r/pulls/7":               merged,
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
@@ -26,7 +26,6 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/actions/jobs/61":       `{"id":61,"status":"queued","created_at":"2026-01-02T03:04:05Z","labels":["old-machine"]}`,
 		"/repos/o/r/actions/jobs/64":       `{"id":64,"status":"in_progress","created_at":"2026-01-02T03:04:05Z","labels":["new-machine"]}`,
 		"/repos/o/r/actions/runs":          `{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"action_required","html_url":"https://github.com/o/r/actions/runs/5"}]}`,
-		"/repos/o/r/issues/7":              `{"assignees":[{"login":"ann"}],"locked":true}`,
 		"/repos/o/r/labels":                `[{"name":"bug"}]`,
 		"/repos/o/r/milestones":            `[{"title":"v2","number":3,"state":"open"}]`,
 		"/repos/o/r/pulls":                 "[" + strings.Join([]string{merged, pr("8", "next", "o/r", "feat"), pr("9", "base-work", "o/r", "main"), pr("10", "base-work", "fork/r", "main")}, ",") + "]",
@@ -34,7 +33,9 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/9/files":         `[]`,
 		"/repos/o/r/pulls/10/files":        `[]`,
 	}
+	asked := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked[r.URL.Path]++
 		body, ok := replies[r.URL.Path]
 		if q := r.URL.Query(); strings.HasSuffix(r.URL.Path, "/runs") && q.Get("status")+q.Get("head_sha") != "action_requireds7" {
 			ok = false
@@ -89,6 +90,19 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	}
 	if fork.BelowThis || fork.OnTopOfThis {
 		t.Errorf("a fork's branch with the same name is not a stack: %+v", fork)
+	}
+	if !v.Locked || !slices.Equal(v.Assignees, []string{"ann"}) || !slices.Equal(v.RequestedReviewers, []string{"bob", "o/team"}) {
+		t.Errorf("setup: %+v", v.Setup)
+	}
+	// The files of the others are read again only when their code or their target changed.
+	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"sha":"s8"`, `"sha":"new"`, 1)
+	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"base":{"ref":"main"`, `"base":{"ref":"next"`, 1)
+	replies["/repos/o/r/pulls/8/files"] = `[]`
+	if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || len(v.Neighbours[0].SharedFiles) != 0 {
+		t.Errorf("new code: %v %+v", err, v)
+	}
+	if got := []int{asked["/repos/o/r/pulls/8/files"], asked["/repos/o/r/pulls/9/files"], asked["/repos/o/r/pulls/10/files"]}; !slices.Equal(got, []int{2, 2, 1}) {
+		t.Errorf("read the files of the others %v times", got)
 	}
 }
 

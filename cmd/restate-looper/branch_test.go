@@ -160,6 +160,7 @@ func TestBranchCatchUp(t *testing.T) {
 	const old = `"2023-01-01T00:00:00Z"`
 	now := time.Now().UTC()
 	var round atomic.Int32
+	var hearing atomic.Bool
 	var body atomic.Value
 	body.Store("does this")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -175,12 +176,23 @@ func TestBranchCatchUp(t *testing.T) {
 				w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
 				fmt.Fprintf(w, `[{"number":7,"state":"closed","base":{"ref":"release/Next"},"created_at":%s,"closed_at":%s,"merged_at":%s,"updated_at":%q}]`, old, old, old, now.Format(time.RFC3339))
 			case "2":
+				w.Header().Set("Link", `<https://x/?page=3>; rel="next"`)
 				if round.Load() == 0 {
 					fmt.Fprint(w, "[]")
 					return
 				}
+				if hearing.Load() {
+					t.Error("one pull request is no reason to list all")
+				}
 				fmt.Fprintf(w, `[{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q},{"number":10,"base":{"ref":"release/Next"},"updated_at":%s}]`, body.Load(), old, now.Format(time.RFC3339), old)
+			case "3":
+				if round.Load() > 0 {
+					t.Error("read on after the first old one")
+				}
+				fmt.Fprint(w, "[]")
 			}
+		case "pulls/9":
+			fmt.Fprintf(w, `{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q}`, body.Load(), old, now.Format(time.RFC3339))
 		case "issues/7/comments", "issues/9/comments":
 			fmt.Fprintf(w, `[{"id":11,"issue_url":%q,"body":"comment","created_at":%s}]`, strings.TrimSuffix(path, "/comments"), old)
 		case "pulls/7/comments", "pulls/9/comments":
@@ -214,6 +226,7 @@ func TestBranchCatchUp(t *testing.T) {
 	}
 	*wake = nil
 	catchUp()
+	hearing.Store(true)
 	if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -232,6 +245,49 @@ func TestBranchCatchUp(t *testing.T) {
 		}
 		if !slices.Equal(kinds, want) {
 			t.Fatal(n, kinds)
+		}
+	}
+}
+
+// Somebody objects in a review while GitHub still lists the comments.
+func TestHearReadsReviewsLast(t *testing.T) {
+	for _, base := range []string{"", "next"} {
+		for _, slow := range []string{"issues/9/comments", "pulls/9/comments"} {
+			t.Run(base+" "+slow, func(t *testing.T) {
+				c, wake := newTestChannel(t)
+				c.repos[slug] = base
+				now := time.Now().UTC().Format(time.RFC3339)
+				var waits atomic.Bool
+				var reads atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reads.Add(1)
+					switch path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/"); {
+					case path == "pulls/9":
+						fmt.Fprintf(w, `{"number":9,"title":"T","state":"open","base":{"ref":"next"},"pull_request":{},"created_at":%q,"updated_at":%[1]q}`, now)
+					case path == "pulls/9/reviews" && waits.Load():
+						fmt.Fprintf(w, `[{"id":13,"state":"COMMENTED","body":"wait","submitted_at":%q,"user":{"login":"ann"}}]`, now)
+					case path == slow && r.URL.Query().Get("page") == "1":
+						w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
+						fmt.Fprint(w, "[]")
+					case path == slow:
+						waits.Store(true)
+						fmt.Fprint(w, "[]")
+					default:
+						fmt.Fprint(w, "[]")
+					}
+				}))
+				defer srv.Close()
+				client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL, Bases: c.repos})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, time.Now().Add(-time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				if got := factsOf(t, c, 9); len(*wake) == 0 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return strings.HasSuffix(f.Text, "wait") }) || reads.Load() != 5 {
+					t.Fatal(got, reads.Load())
+				}
+			})
 		}
 	}
 }
@@ -261,6 +317,10 @@ func (h *history) Changed(_ context.Context, slug string, since time.Time, each 
 			}
 		}
 	}
+	return nil
+}
+
+func (*history) Said(context.Context, string, int, func(string, json.RawMessage) error) error {
 	return nil
 }
 
