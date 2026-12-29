@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	gh "github.com/google/go-github/v68/github"
@@ -154,8 +153,7 @@ func (f *Fixer) Offer(ctx context.Context, slug, branch, message string) (string
 	base := f.into[strings.ToLower(slug)]
 	title, body, _ := strings.Cut(message, "\n\n")
 	if r := []rune(body); len(r) > 65_536 { // GitHub takes no more; the commit keeps them all
-		body = string(r[:65_000])
-		body = body[:strings.LastIndexFunc(body, unicode.IsSpace)+1] + "…[truncated]" // never half the number of an issue
+		body = strings.TrimRight(string(r[:65_000]), "0123456789") + " …[truncated]" // never half the number of an issue
 	}
 	pr, _, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
 	if err != nil {

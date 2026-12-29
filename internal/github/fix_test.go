@@ -111,12 +111,17 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 
 	// GitHub refuses a longer description, on every try. The commit keeps all of it.
 	const most = 65_536
-	fill := func(n int, end string) string { return strings.Repeat("ä", n-len("Fixes #7\n\n")-len(end)) + end }
+	fill := func(n int, end string) string {
+		return strings.Repeat("ä", n-len("Fixes #7\n\n")-utf8.RuneCountInString(end)) + end
+	}
 	for _, tc := range []struct {
 		body, end string // and how the description ends
 	}{
 		{fill(most, " Fixes #1234"), " Fixes #1234"},
-		{fill(65_002, " Fixes #1234") + strings.Repeat("ä", most), " Fixes …[truncated]"},
+		{fill(65_002, " Fixes #1234") + strings.Repeat("ä", most), "ä Fixes # …[truncated]"},
+		{fill(65_002, " https://github.com/o/r/issues/1234") + strings.Repeat("ä", most), "ä https://github.com/o/r/issues/ …[truncated]"},
+		{fill(64_990, "\u3000") + strings.Repeat("字", most), "字 …[truncated]"},
+		{fill(65_000, "\u00a0") + strings.Repeat("字", most), "\u00a0 …[truncated]"},
 	} {
 		delete(sent, "pulls") // so it fails once more
 		if link, err := f.Open(t.Context(), "O/r", "looper/fix-7", 7, sha, "Fix it", tc.body, ch); err == nil {
@@ -130,7 +135,7 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 			t.Fatal(err)
 		}
 		var pr struct{ Body string }
-		if err := json.Unmarshal([]byte(sent["pulls"]), &pr); err != nil || !strings.HasPrefix(pr.Body, "Fixes #7\n\nä") || !strings.HasSuffix(pr.Body, tc.end) {
+		if err := json.Unmarshal([]byte(sent["pulls"]), &pr); err != nil || !strings.HasPrefix(pr.Body, "Fixes #7\n\nä") || !strings.HasSuffix(pr.Body, tc.end) || utf8.RuneCountInString(pr.Body) < 64_990 {
 			t.Fatal(pr.Body[max(0, len(pr.Body)-60):], err)
 		}
 	}
