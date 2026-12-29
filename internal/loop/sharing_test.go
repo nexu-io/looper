@@ -126,7 +126,7 @@ func TestSecondLooksComeOneByOne(t *testing.T) {
 					if err := l.record(m, ledger.Fact{ID: fmt.Sprintf("%d-r", m.Number), Kind: kindReview, Quiet: true, Commit: commit, Text: string(raw)}); err != nil {
 						t.Fatal(err)
 					}
-					if err := l.lookAgain(m, fmt.Sprintf("%d-r", m.Number), commit, o, nil); err != nil {
+					if err := l.lookAgain(m, fmt.Sprintf("%d-r", m.Number), commit, o); err != nil {
 						t.Fatal(err)
 					}
 					pass(10 * time.Second)
@@ -165,7 +165,7 @@ func TestAHoldIsNotLookedAtAgain(t *testing.T) {
 		}
 		f.add(nil, ledger.Matter{Repo: "o/r", Number: 8}, "8-r", kindReview, `{"verdict":"request_changes_advisory","findings":[{"title":"x","blocking":true}]}`)
 		for range 2 { // both decided on the first review
-			if err := errors.Join(l.askAgain(pr, first.ID, first.Commit), l.Wake(pr)); err != nil {
+			if err := errors.Join(l.askAgain(pr, first.ID, first.Commit, "#8/8-r"), l.Wake(pr)); err != nil {
 				t.Fatal(err)
 			}
 			pass(time.Minute)
@@ -173,6 +173,64 @@ func TestAHoldIsNotLookedAtAgain(t *testing.T) {
 		if _, o, err := l.reviewOf(pr, now); err != nil || approves(o) || looks != 2 {
 			t.Fatal(o, err, looks, f.kinds(pr))
 		}
+	})
+}
+
+// The review that holds #8 looks for others only after #1 has found that hold by itself and cleared it.
+// The hold is not paid for twice, a new one is, and none after the last request a commit may have.
+func TestAHoldIsPaidForOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.shares = true
+		f.review = func() (*codexrpc.Opinion, error) { return clean(), nil }
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "opened", kindOpened, "a change")
+		pass(time.Minute)
+		now, _ := f.State(t.Context(), pr)
+		commit := l.Review.covers(now.Head, now.Base)
+		held := ledger.Matter{Repo: "o/r", Number: 8}
+		text := `{"verdict":"request_changes_advisory","findings":[{"title":"x","blocking":true}]}`
+		o := &codexrpc.Opinion{}
+		if err := json.Unmarshal([]byte(text), o); err != nil {
+			t.Fatal(err)
+		}
+		scan := func(id string, want int) {
+			t.Helper()
+			for range 2 {
+				if err := l.lookAgain(held, id, commit, o); err != nil {
+					t.Fatal(err)
+				}
+				pass(time.Minute)
+			}
+			if n := f.count(pr, kindReview); n != want {
+				t.Fatal(id, n, f.kinds(pr))
+			}
+		}
+		f.add(nil, held, "first", kindReview, text)
+		last, approval, err := l.reviewOf(pr, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(l.lookAgain(pr, last.ID, commit, approval), l.Wake(pr)); err != nil {
+			t.Fatal(err)
+		}
+		pass(time.Minute)
+		scan("first", 2)
+		f.add(nil, held, "second", kindReview, text)
+		scan("second", 3)
+		for i := range maxAttempts - 3 {
+			id := fmt.Sprintf("failed-%d", i)
+			for _, r := range []ledger.Fact{{ID: id, Kind: kindReviewAsked}, {ID: id + ".result", Kind: kindReviewFailed}} {
+				r.Quiet, r.Commit = true, commit
+				if _, err := f.l.Add(pr, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		f.add(nil, held, "third", kindReview, text)
+		scan("third", 3)
 	})
 }
 

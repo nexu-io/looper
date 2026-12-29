@@ -190,8 +190,8 @@ func (l *Loop) shares(m ledger.Matter, commit, other string) bool {
 	return ok
 }
 
-// held finds what other pull requests with some of the same commits are held for: the problems by the
-// ID of the review.
+// held finds what other pull requests with some of the same commits are held for: the problems by
+// the hold, which is that review.
 func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
 	others, err := l.lastReviews(m)
 	out := map[string]string{}
@@ -204,44 +204,67 @@ func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[o.ID] = fmt.Sprintf("#%d:\n%s", other.Number, raw)
+		out[hold(other, o.ID)] = fmt.Sprintf("#%d:\n%s", other.Number, raw)
 	}
 	return out, err
 }
 
+func hold(m ledger.Matter, review string) string { return fmt.Sprintf("#%d/%s", m.Number, review) }
+
 const again = "-again-" // in the ID of a request to look once more at a commit that was approved
 
-// askAgain asks for one more look after a review that approved, if that is still the last one. One at a time is enough: when it ends in approval, lookAgain finds
-// what came up meanwhile. So a late approval never follows a hold, and no two spend the same attempt.
-func (l *Loop) askAgain(m ledger.Matter, approval, commit string) error {
+// askAgain asks for one more look after a review that approved, if that is still the last one and no
+// finished review of this commit knew of one of the holds. One at a time is enough: when it ends in
+// approval, lookAgain finds what came up meanwhile. So a late approval never follows a hold, no two
+// spend the same attempt, and no hold is paid for twice.
+func (l *Loop) askAgain(m ledger.Matter, approval, commit string, holds ...string) error {
 	l.asking.Lock()
 	defer l.asking.Unlock()
 	st, err := l.load(m)
 	if err != nil || len(st.openReviews()) > 0 {
 		return err
 	}
-	for _, e := range slices.Backward(st.entries) {
+	finished := map[string]bool{}
+	last := ""
+	for _, e := range st.entries {
 		if e.Kind == kindReview {
-			if e.ID != approval {
-				return nil
-			}
-			break
+			finished[e.ID], last = true, e.ID
 		}
+	}
+	if last != approval {
+		return nil
+	}
+	earlier, err := l.facts(m, kindReviewAsked, kindReviewRun)
+	if err != nil {
+		return err
+	}
+	asked := 0
+	for _, f := range earlier {
+		if f.Commit != commit {
+			continue
+		}
+		if f.Kind == kindReviewAsked {
+			asked++
+		} else if finished[f.ID[:strings.LastIndex(f.ID, ".run")]+".result"] {
+			knew := strings.Fields(f.Text)
+			holds = slices.DeleteFunc(holds, func(h string) bool { return slices.Contains(knew, h) })
+		}
+	}
+	if len(holds) == 0 || asked >= maxAttempts {
+		return nil
 	}
 	return l.record(m, ledger.Fact{ID: fmt.Sprintf("%d%s%d", m.Number, again, len(st.entries)), Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
 }
 
 // lookAgain follows every review. If this one holds the pull request, approved ones with some of the
 // same commits are checked for that. If it approves, and another was held meanwhile, it is checked itself.
-func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opinion, knew map[string]string) error {
+func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opinion) error {
 	if approves(o) {
 		held, err := l.held(m, commit)
-		for id := range held {
-			if knew[id] == "" {
-				return l.askAgain(m, review, commit) // one look is enough for all of them
-			}
+		if err != nil {
+			return err
 		}
-		return err
+		return l.askAgain(m, review, commit, slices.Collect(maps.Keys(held))...) // one look is enough for all of them
 	}
 	if !slices.ContainsFunc(o.Findings, isBlocking) {
 		return nil
@@ -256,7 +279,7 @@ func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opi
 		}
 		now, err := try(l, func() (State, error) { return l.World.State(l.ctx, other) })
 		if err == nil && now.Open && its.Commit == l.Review.covers(now.Head, now.Base) {
-			if err = l.askAgain(other, its.ID, its.Commit); err == nil {
+			if err = l.askAgain(other, its.ID, its.Commit, hold(m, review)); err == nil {
 				err = l.Wake(other)
 			}
 		}
@@ -448,7 +471,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if req.Again && req.Elsewhere == "" {
 		return result(kindReviewFailed, "what the other pull request was held for is settled there")
 	}
-	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
+	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit, Text: strings.Join(append([]string{"holds elsewhere that it knows of:"}, slices.Sorted(maps.Keys(held))...), " ")}) // read by askAgain
 	if err != nil {
 		return err
 	}
@@ -486,7 +509,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err := result(kindReview, string(raw)); err != nil {
 		return err
 	}
-	if err := l.lookAgain(m, asked.ID+".result", asked.Commit, opinion, held); err != nil {
+	if err := l.lookAgain(m, asked.ID+".result", asked.Commit, opinion); err != nil {
 		l.Report(fmt.Errorf("look again after the review of %s: %w", m, err)) // the review itself is done
 	}
 	return nil
