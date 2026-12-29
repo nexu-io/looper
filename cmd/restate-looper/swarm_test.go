@@ -30,7 +30,9 @@ func TestSwarm(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check(t, os.MkdirAll(filepath.Join(out, "work"), 0o700))
+	out, err := filepath.Abs(out)
+	check(t, err)
+	check(t, os.MkdirAll(out, 0o700))
 	raw, err := os.ReadFile(cases)
 	check(t, err)
 	var list []struct {
@@ -41,8 +43,9 @@ func TestSwarm(t *testing.T) {
 	check(t, json.Unmarshal(raw, &list))
 	codex, err := exec.LookPath(codexrpc.DefaultCodexBinary())
 	check(t, err)
-	work, err := filepath.Abs(filepath.Join(out, "work")) // not in the temporary folder, which sessions may not read
+	work, err := os.MkdirTemp(out, "work-") // not in the temporary folder, which sessions may not read; its mirror is for this run only
 	check(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(work) })
 	c := ghclient.Checkouts{Dir: work, Remote: filepath.Join(t.TempDir(), "remote.git")}
 	_, err = replayGit("clone", "--bare", "--shared", "--", mirror, c.Remote)
 	check(t, err)
@@ -58,6 +61,7 @@ func TestSwarm(t *testing.T) {
 		s := os.Getenv(name)
 		return s == "" || slices.Contains(strings.Split(s, ","), v)
 	}
+	chosen := 0
 	t.Run("all", func(t *testing.T) {
 		for _, times := range strings.Split(cmp.Or(os.Getenv("SWARM_TIMES"), "1,2"), ",") {
 			for i, o := range list {
@@ -66,6 +70,7 @@ func TestSwarm(t *testing.T) {
 					if !only("SWARM_ONLY", o.ID) || !only("SWARM_ARMS", arm) {
 						continue
 					}
+					chosen++
 					t.Run(name, func(t *testing.T) {
 						t.Parallel()
 						file := filepath.Join(out, name+".json")
@@ -83,8 +88,10 @@ func TestSwarm(t *testing.T) {
 						diff, err := io.ReadAll(io.LimitReader(f, 1<<20))
 						check(t, err)
 						// Everything codex says is kept beside the result: first draft, commands, sub-agents, tokens of each.
+						// Every attempt keeps its own, also one that fails.
+						attempt := filepath.Join(out, fmt.Sprintf("%s.%d", name, time.Now().UnixNano()))
 						bin := filepath.Join(t.TempDir(), "codex")
-						check(t, os.WriteFile(bin, []byte(fmt.Sprintf("#!/bin/sh\n'%s' \"$@\" | tee '%s'\n", codex, filepath.Join(out, name+".jsonl"))), 0o700))
+						check(t, os.WriteFile(bin, []byte(fmt.Sprintf("#!/bin/sh\n'%s' \"$@\" | tee '%s'\n", codex, attempt+".jsonl")), 0o700))
 						client, err := codexrpc.Start(t.Context(), bin)
 						check(t, err)
 						defer client.Close()
@@ -95,15 +102,24 @@ func TestSwarm(t *testing.T) {
 							req.Arm, policies = "", "../../policies"
 						}
 						start := time.Now()
-						opinion, _, err := client.Review(t.Context(), req, policies, "")
+						opinion, tokens, err := client.Review(t.Context(), req, policies, "")
+						failure := ""
+						if err != nil {
+							failure = err.Error()
+						}
+						raw, jsonErr := json.MarshalIndent(map[string]any{"id": o.ID, "pr": o.N, "arm": arm, "run": times, "head": o.Head, "diffBytes": info.Size(), "seconds": int(time.Since(start).Seconds()), "tokens": tokens, "error": failure, "review": opinion}, "", " ")
+						check(t, jsonErr)
+						check(t, os.WriteFile(attempt+".attempt", raw, 0o600))
 						check(t, err)
-						raw, err := json.MarshalIndent(map[string]any{"id": o.ID, "pr": o.N, "arm": arm, "run": times, "head": o.Head, "diffBytes": info.Size(), "seconds": int(time.Since(start).Seconds()), "review": opinion}, "", " ")
-						check(t, err)
-						check(t, os.WriteFile(file, raw, 0o600))
+						check(t, os.Rename(attempt+".attempt", file))
+						check(t, os.Rename(attempt+".jsonl", file+"l"))
 						t.Logf("%s: %s, %d findings, %s", name, opinion.Verdict, len(opinion.Findings), time.Since(start).Round(time.Second))
 					})
 				}
 			}
 		}
 	})
+	if chosen == 0 {
+		t.Fatal("nothing to review")
+	}
 }
