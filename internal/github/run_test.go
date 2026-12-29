@@ -83,6 +83,10 @@ func TestRunCodeWait(t *testing.T) {
 		{"no jobs", 2, 1, "fresh"},
 		{"queued then running", 1, 0, "fresh"},
 		{"both queued", 2, 2, "no evidence"},
+		{"cancel conflicts", 2, 2, "did not observe"},
+		{"slow poll", 2, 2, "no evidence"},
+		{"streaming log", 1, 0, "fresh"},
+		{"stalled log", 1, 0, "fresh"},
 		{"long job", 1, 0, "fresh"},
 		{"read errors", 1, 0, "fresh"},
 		{"persistent error", 1, 0, "look at run"},
@@ -114,7 +118,10 @@ func TestRunCodeWait(t *testing.T) {
 							t.Fatalf("unexpected cancel after %v", time.Since(sent))
 						}
 						canceled++
-						if tc.name == "no jobs" {
+						if tc.name == "slow poll" && time.Since(sent) != 2*time.Minute {
+							t.Errorf("cancel after %v", time.Since(sent))
+						}
+						if tc.name == "no jobs" || tc.name == "cancel conflicts" {
 							w.WriteHeader(409)
 						} else {
 							w.WriteHeader(202)
@@ -123,7 +130,10 @@ func TestRunCodeWait(t *testing.T) {
 						switch {
 						case tc.name == "no jobs" && dispatched == 1:
 							fmt.Fprint(w, `{"jobs":[]}`)
-						case tc.name == "both queued" || tc.name == "queued then running" && reads[path] < 3:
+						case tc.name == "slow poll" && time.Since(sent) >= 110*time.Second:
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						case tc.name == "slow poll" || tc.name == "cancel conflicts" || tc.name == "both queued" || tc.name == "queued then running" && reads[path] < 3:
 							fmt.Fprint(w, `{"jobs":[{"id":7,"status":"queued","started_at":"2026-12-28T00:00:00Z"}]}`)
 						case tc.name == "long job" && time.Since(sent) < 6*time.Minute:
 							fmt.Fprint(w, `{"jobs":[{"id":7,"status":"in_progress"}]}`)
@@ -142,6 +152,11 @@ func TestRunCodeWait(t *testing.T) {
 						if tc.name == "read errors" && reads[path] == 1 {
 							return nil, io.ErrUnexpectedEOF
 						}
+						if tc.name == "streaming log" || tc.name == "stalled log" && reads[path] == 1 {
+							resp := w.Result()
+							resp.Body = &slowLog{ctx: r.Context(), stalled: tc.name == "stalled log"}
+							return resp, nil
+						}
 						fmt.Fprint(w, "fresh")
 					default:
 						t.Fatalf("unexpected request %s", path)
@@ -153,6 +168,9 @@ func TestRunCodeWait(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, err := c.RunCode(ctx, "x/y", 42, "abc", "main", "echo hi")
+				if tc.name == "streaming log" && reads["/output"] != 1 || tc.name == "stalled log" && reads["/output"] != 2 {
+					t.Errorf("log downloads: %d", reads["/output"])
+				}
 				// go-github replaces the 409 body. Let the HTTP client timer expire in fake time.
 				time.Sleep(31 * time.Second)
 				if dispatched != tc.dispatches || canceled != tc.cancels || !strings.Contains(fmt.Sprint(got, err), tc.want) {
@@ -189,4 +207,37 @@ func TestCancelRunGuard(t *testing.T) {
 			t.Errorf("%s %s: want allowed=%v", tc.method, req.URL, tc.allow)
 		}
 	}
+}
+
+type slowLog struct {
+	ctx       context.Context
+	stalled   bool
+	chunks    int
+	remaining int
+}
+
+func (l *slowLog) Close() error { return nil }
+
+func (l *slowLog) Read(p []byte) (int, error) {
+	if l.stalled {
+		<-l.ctx.Done()
+		return 0, l.ctx.Err()
+	}
+	// Deliver 18 MiB over 63 seconds, with no gap longer than 21 seconds.
+	if l.remaining == 0 {
+		if l.chunks == 3 {
+			return copy(p, "fresh"), io.EOF
+		}
+		select {
+		case <-l.ctx.Done():
+			return 0, l.ctx.Err()
+		case <-time.After(21 * time.Second):
+			l.chunks++
+			l.remaining = 6 << 20
+		}
+	}
+	n := min(len(p), l.remaining)
+	clear(p[:n])
+	l.remaining -= n
+	return n, nil
 }
