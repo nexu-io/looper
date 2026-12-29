@@ -387,7 +387,8 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	}
 	scope := " facts were missing"
 	if base := c.repos[repo]; base != "" {
-		scope += " into " + base
+		// Its name could look like a secret, which the ledger would not keep.
+		scope += fmt.Sprintf(" into branch %x", sha256.Sum256([]byte(base)))[:21]
 	}
 	since, whole := time.Time{}, !strings.HasSuffix(last.Text, scope)
 	if !whole {

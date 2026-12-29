@@ -110,16 +110,29 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 	}
 
 	// GitHub refuses a longer description, on every try. The commit keeps all of it.
-	delete(sent, "pulls") // so it fails once more
-	if link, err := f.Open(t.Context(), "O/r", "looper/fix-7", 7, sha, "Fix it", strings.Repeat("ä", 70_000), ch); err == nil {
-		t.Fatal("GitHub failed, but not this: ", link)
-	}
-	var saved struct{ Message string }
-	if err := json.Unmarshal([]byte(sent["git/commits"]), &saved); err != nil || utf8.RuneCountInString(saved.Message) < 70_000 {
-		t.Fatal("the commit lost a part", err)
-	}
-	if _, err := f.Offer(t.Context(), "O/r", "looper/fix-7", saved.Message); err != nil {
-		t.Fatal(err)
+	const most = 65_536
+	fill := func(n int, end string) string { return strings.Repeat("ä", n-len("Fixes #7\n\n")-len(end)) + end }
+	for _, tc := range []struct {
+		body, end string // and how the description ends
+	}{
+		{fill(most, " Fixes #1234"), " Fixes #1234"},
+		{fill(65_002, " Fixes #1234") + strings.Repeat("ä", most), " Fixes …[truncated]"},
+	} {
+		delete(sent, "pulls") // so it fails once more
+		if link, err := f.Open(t.Context(), "O/r", "looper/fix-7", 7, sha, "Fix it", tc.body, ch); err == nil {
+			t.Fatal("GitHub failed, but not this: ", link)
+		}
+		var saved struct{ Message string }
+		if err := json.Unmarshal([]byte(sent["git/commits"]), &saved); err != nil || !strings.HasSuffix(saved.Message, tc.body) {
+			t.Fatal("the commit lost a part", err)
+		}
+		if _, err := f.Offer(t.Context(), "O/r", "looper/fix-7", saved.Message); err != nil {
+			t.Fatal(err)
+		}
+		var pr struct{ Body string }
+		if err := json.Unmarshal([]byte(sent["pulls"]), &pr); err != nil || !strings.HasPrefix(pr.Body, "Fixes #7\n\nä") || !strings.HasSuffix(pr.Body, tc.end) {
+			t.Fatal(pr.Body[max(0, len(pr.Body)-60):], err)
+		}
 	}
 
 	// The next round goes on top of the first.
