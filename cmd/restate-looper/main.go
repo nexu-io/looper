@@ -74,6 +74,7 @@ func runServe(args []string) (err error) {
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	commentIn := fs.String("comment-in", "", "Comma-separated owner/repo where Looper may only comment, also as a review that neither approves nor requests changes")
+	approveInto := fs.String("approve-into", "", "Comma-separated owner/repo:branch of repositories in --comment-in where Looper may also approve pull requests; people merge them")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue only")
 	peopleDecide := fs.String("people-decide", "", "Comma-separated owner/repo:path of files or folders; a pull request that changes one is merged only after a person agrees")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
@@ -152,7 +153,7 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	client, err := ghclient.NewClient(ghclient.ClientConfig{
-		App: app, Bases: ch.repos, ActIn: strings.Split(*actIn, ","), CommentIn: strings.Split(*commentIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
+		App: app, Bases: ch.repos, ActIn: strings.Split(*actIn, ","), CommentIn: strings.Split(*commentIn, ","), ApproveInto: strings.Split(*approveInto, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
 	})
 	if err != nil {
 		return err
@@ -201,6 +202,13 @@ func runServe(args []string) (err error) {
 		err := final(client.Queued(ctx, repo, ref, sha, by))
 		if errors.Is(err, loop.ErrFinal) {
 			return fmt.Errorf("%w: %w", errBadEvent, err)
+		}
+		return err
+	}
+	ch.moved = func(repo string, number int) error {
+		err := client.Outdated(ctx, repo, number)
+		if ghclient.Final(err) { // asking again would hold up every other event
+			err = fmt.Errorf("%w: %w", errBadEvent, err)
 		}
 		return err
 	}

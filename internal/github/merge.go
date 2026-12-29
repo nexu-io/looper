@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
@@ -138,8 +139,8 @@ func (p *call) mergeable(ctx context.Context) (*mergePR, error) {
 	switch {
 	case err != nil:
 		return nil, err
-	case !p.MayMerge(p.owner+"/"+p.repo, pr.BaseRefName):
-		return nil, fmt.Errorf("%w: merging into %s", ErrWriteBlocked, pr.BaseRefName)
+	case !p.MayApprove(p.owner+"/"+p.repo, pr.BaseRefName):
+		return nil, fmt.Errorf("%w: approving or merging into %s", ErrWriteBlocked, pr.BaseRefName)
 	case pr.HeadRefOid != p.head || pr.BaseRefName != p.base:
 		return nil, fmt.Errorf("%w: it is now %s into %s", ErrRefused, pr.HeadRefOid, pr.BaseRefName)
 	}
@@ -155,13 +156,18 @@ func (p *call) isOpen(ctx context.Context) (*mergePR, error) {
 }
 
 // merge approves one commit, sets the check that a protected branch wants to see, and puts it into
-// the merge queue, which refuses it until everything else the branch requires is there.
+// the merge queue, which refuses it until everything else the branch requires is there. Where Looper may
+// only approve, it leaves the rest to people, and does not approve what GitHub would then merge by itself.
 func (p *call) merge(ctx context.Context) (string, error) {
 	pr, err := p.isOpen(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !pr.IsMergeQueueEnabled {
+	approveOnly := !p.MayMerge(p.owner+"/"+p.repo, p.base)
+	if approveOnly && (pr.AutoMergeRequest != nil || pr.MergeQueueEntry != nil) {
+		return "", fmt.Errorf("%w: somebody asked GitHub to merge it once it is approved, so a person has to approve it", ErrRefused)
+	}
+	if !approveOnly && !pr.IsMergeQueueEnabled {
 		return "", fmt.Errorf("%w: %s has no merge queue", ErrRefused, p.base)
 	}
 	approval := map[string]any{"event": "APPROVE", "commit_id": p.head}
@@ -170,6 +176,9 @@ func (p *call) merge(ctx context.Context) (string, error) {
 	}
 	if _, err := p.write(ctx, http.MethodPost, p.expand("pulls/{n}/reviews"), approval); err != nil {
 		return "", err
+	}
+	if approveOnly {
+		return "approved; a person has to merge it", nil
 	}
 	if err := p.setCheck(ctx, p.owner, p.repo, p.base, p.head, true); err != nil {
 		return "", err
@@ -223,4 +232,28 @@ func Final(err error) bool {
 	return errors.Is(err, ErrWriteBlocked) || errors.Is(err, ErrRefused) || errors.As(err, &refused) && slices.Contains([]int{
 		http.StatusForbidden, http.StatusNotFound, http.StatusNotAcceptable, http.StatusGone, http.StatusUnprocessableEntity,
 	}, refused.Response.StatusCode)
+}
+
+// Outdated takes back what Looper approved before the current commit, where it only approves: GitHub
+// may count that for the new commit too, and nothing else holds the merge.
+func (c *Client) Outdated(ctx context.Context, slug string, number int) error {
+	if !anyIn(c.approveInto, strings.ToLower(slug)) {
+		return nil
+	}
+	owner, repo, _ := strings.Cut(slug, "/")
+	pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
+	if err != nil {
+		return err
+	}
+	return c.each(ctx, slug, fmt.Sprintf("pulls/%d/reviews?", number), func(raw json.RawMessage) error {
+		var r gh.PullRequestReview
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return err
+		}
+		if r.GetState() != "APPROVED" || r.GetUser().GetLogin() != c.Login() || r.GetCommitID() == pr.GetHead().GetSHA() {
+			return nil
+		}
+		_, _, err := c.writeGH.PullRequests.DismissReview(ctx, owner, repo, number, r.GetID(), &gh.PullRequestReviewDismissalRequest{Message: gh.Ptr("New commits arrived after this approval.")})
+		return err
+	})
 }

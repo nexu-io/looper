@@ -27,6 +27,9 @@ type ClientConfig struct {
 	ActIn []string
 	// CommentIn is ActIn for comments and reviews that neither approve nor request changes, and nothing else.
 	CommentIn []string
+	// ApproveInto lists owner/repo:branch, of repositories in CommentIn, where pull requests may also be
+	// approved. People merge them.
+	ApproveInto []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
 	// repository must be in ActIn too.
 	MergeInto []string
@@ -46,6 +49,7 @@ type Client struct {
 	bases          map[string]string
 	actIn          []string
 	commentIn      []string
+	approveInto    []string
 	mergeInto      []string
 	reservedLabels []string
 	runIn          string
@@ -95,6 +99,13 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		}
 		c.commentIn = append(c.commentIn, slug)
 	}
+	for _, target := range given(cfg.ApproveInto) {
+		slug, branch, _ := strings.Cut(target, ":")
+		if slug = strings.ToLower(slug); branch == "" || !c.OnlyComments(slug) {
+			return nil, fmt.Errorf("ApproveInto %q must be owner/repo:branch of a repository in CommentIn", target)
+		}
+		c.approveInto = append(c.approveInto, slug+":"+branch)
+	}
 	for _, target := range given(cfg.MergeInto) {
 		slug, branch, _ := strings.Cut(target, ":")
 		if slug = strings.ToLower(slug); branch == "" || !slices.Contains(c.actIn, slug) {
@@ -122,7 +133,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
-	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, merge: c.mergeInto, runIn: c.runIn, next: login})
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, approve: c.approveInto, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }
 
