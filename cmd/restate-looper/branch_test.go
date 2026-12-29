@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -309,6 +310,52 @@ func TestAnotherBranchHasAHistoryToo(t *testing.T) {
 				t.Fatal(got, want, *wake)
 			}
 		})
+	}
+}
+
+// broken fails after it has listed everything.
+type broken struct{ *fakeChanges }
+
+func (b broken) Changed(ctx context.Context, slug string, since time.Time, each func(string, json.RawMessage) error) error {
+	return errors.Join(b.fakeChanges.Changed(ctx, slug, since, each), errors.New("GitHub went away"))
+}
+
+// The same branch, whose name the ledger hides, four times: the history, nothing new, a failure, and
+// what was missed.
+func TestAHiddenBranchHearsWhatWasMissed(t *testing.T) {
+	for _, before := range []bool{true, false} { // the failure comes before or after the comment was read
+		c, woken := newTestChannel(t)
+		c.repos[slug] = "sk-abcdefghijklmnopqrstuvwxyz"
+		src := &fakeChanges{items: [][2]string{{"issue", `{"number":3,"title":"Old","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}`}}}
+		missed := [2]string{"comment", `{"id":5,"body":"missed","issue_url":"https://x/issues/3","created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}`}
+		catchUp := func(from changeSource, fails bool) {
+			t.Helper()
+			if err := c.CatchUp(t.Context(), from, slug, time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)); (err != nil) != fails {
+				t.Fatal(err)
+			}
+		}
+		catchUp(src, false)
+		catchUp(src, false)
+		if len(*woken) != 0 {
+			t.Fatal(*woken)
+		}
+		if !before {
+			src.items = append(src.items, missed)
+		}
+		catchUp(broken{src}, true)
+		if before {
+			src.items = append(src.items, missed)
+		}
+		catchUp(src, false)
+		whole := 0
+		for _, since := range src.since {
+			if since.IsZero() {
+				whole++
+			}
+		}
+		if facts := factsOf(t, c, 3); whole != 1 || len(src.since) != 4 || len(facts) != 2 || facts[1].Quiet || !slices.Equal(*woken, []string{slug + "#3"}) {
+			t.Fatal(whole, src.since, facts, *woken)
+		}
 	}
 }
 
