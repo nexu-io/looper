@@ -248,7 +248,7 @@ func (h *history) Changed(_ context.Context, slug string, since time.Time, each 
 		return nil
 	}
 	for i, base := range []string{"main", "next", "release/a+b"} {
-		if only := h.c.repos[slug]; only != "" && only != base {
+		if only := h.c.repos[slug]; only != "" && only != base && !strings.HasPrefix(only, "sk-") {
 			continue
 		}
 		for what, raw := range map[string]string{
@@ -266,7 +266,8 @@ func (h *history) Changed(_ context.Context, slug string, since time.Time, each 
 func (*history) Reviews(context.Context, string, int, func(json.RawMessage) error) error { return nil }
 
 func TestAnotherBranchHasAHistoryToo(t *testing.T) {
-	for _, way := range [][]string{{"main", "next"}, {"main", "release/a+b"}, {"main", ""}, {"", "main"}, {"main", "next", "main"}} {
+	const key = "abcdefghijklmnopqrstuvwxyz" // the ledger keeps no name like this
+	for _, way := range [][]string{{"main", "next"}, {"main", "release/a+b"}, {"main", ""}, {"", "main"}, {"main", "next", "main"}, {"sk-" + key + "a", "sk-" + key + "b"}} {
 		t.Run(strings.Join(way, " then "), func(t *testing.T) {
 			c, wake := newTestChannel(t)
 			src := &history{c: c}
@@ -297,6 +298,11 @@ func TestAnotherBranchHasAHistoryToo(t *testing.T) {
 				}
 				for _, f := range facts(fresh) {
 					want[f] = true
+				}
+				for _, f := range factsOf(t, c, 0) {
+					if strings.Contains(f.Text, key) {
+						t.Fatal(f.Text)
+					}
 				}
 			}
 			if got := facts(c); len(want) == 0 || !slices.Equal(got, slices.Sorted(maps.Keys(want))) || len(*wake) != 0 {
