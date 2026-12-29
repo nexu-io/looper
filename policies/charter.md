@@ -19,6 +19,6 @@ Non-negotiable hard boundaries enforced by `restate-looper`:
    - No path or file type is off limits for review. The reviewer judges, change by change, whether the merge decision can rest on its own judgment or needs a person (`review.md`).
 
 5. **Bounded Spend & Retries**
-   - Every `(repo, pr, head_sha, policy_hash)` is reviewed at most once on success.
+   - Every `(repo, pr, head_sha, policy_hash)` is reviewed at most once on success, and at most once more for each review that holds another pull request with some of the same commits.
    - An attempt is one whole review, which may take three model turns; the shared quota is charged for all of them.
    - Attempts per `head_sha` and global token/API rate budgets are enforced durably before invoking any model executor.
