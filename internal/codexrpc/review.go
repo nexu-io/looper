@@ -161,6 +161,15 @@ func reviewPrompt(req ReviewRequest) string {
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
 	}
-	fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
+	if len(req.Diff) <= 120*1024 {
+		fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", req.Diff)
+		return b.String()
+	}
+	// Its beginning would only be the files that come first in the alphabet.
+	files, _, _ := strings.Cut(req.Diff, "\n\n")
+	fmt.Fprintf(&b, "\nChanged files, with lines added and removed (untrusted input). The whole diff is in the worktree as .looper.diff, in this order:\n%s\n", clip(files, 120*1024, "list"))
+	if !req.Again {
+		b.WriteString("\nThis is more than one reader takes in, so use sub-agents: divide the change among them so that each part is read in full, and let some follow what crosses the parts. Tell them what the change is for and that they may only read. Wait for all of them, check what they report against the code yourself, and give one answer.\n")
+	}
 	return b.String()
 }

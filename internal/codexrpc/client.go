@@ -76,7 +76,6 @@ type rpcError struct {
 // turn is one question being answered. Only the reader changes it until done is closed.
 type turn struct {
 	status, text, failure string
-	tokens                int64
 	done                  chan struct{}
 	run                   func(script string) (string, error) // the tool, if the session has it
 }
@@ -93,6 +92,8 @@ type Client struct {
 	nextID int
 	calls  map[string]chan message // by id
 	turns  map[string]*turn        // by thread
+	used   map[string]int64        // tokens by thread, without cached ones
+	team   map[string]string       // the session each sub-agent works for
 
 	gone chan struct{} // closed when codex stops talking, after why is set
 	why  error
@@ -127,7 +128,7 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 }
 
 func connect(ctx context.Context, cmd *exec.Cmd, stdout io.Reader, stdin io.WriteCloser) (*Client, error) {
-	c := &Client{cmd: cmd, stdin: stdin, calls: map[string]chan message{}, turns: map[string]*turn{}, gone: make(chan struct{})}
+	c := &Client{cmd: cmd, stdin: stdin, calls: map[string]chan message{}, turns: map[string]*turn{}, used: map[string]int64{}, team: map[string]string{}, gone: make(chan struct{})}
 	go c.read(stdout)
 	var hello struct{ UserAgent string }
 	err := c.call(ctx, "initialize", map[string]any{
@@ -291,7 +292,7 @@ func (c *Client) receive(m message) {
 	}
 	var n struct {
 		ThreadID string
-		Item     struct{ Type, Text string }
+		Item     struct{ Type, Text, AgentThreadID string }
 		Turn     struct {
 			Status string
 			Error  *struct{ Message string }
@@ -305,7 +306,17 @@ func (c *Client) receive(m message) {
 		return
 	}
 	c.mu.Lock()
-	t := c.turns[n.ThreadID]
+	t, session := c.turns[n.ThreadID], c.team[n.ThreadID]
+	if t != nil {
+		session = n.ThreadID
+	}
+	if session != "" && n.Item.AgentThreadID != "" {
+		c.team[n.Item.AgentThreadID] = session // a sub-agent may have its own
+	}
+	if session != "" && m.Method == "thread/tokenUsage/updated" {
+		// Every call sends the whole thread again, so what came from the cache is left out.
+		c.used[n.ThreadID] = n.TokenUsage.Total.TotalTokens - n.TokenUsage.Total.CachedInputTokens
+	}
 	if m.Method == "turn/completed" {
 		delete(c.turns, n.ThreadID)
 	}
@@ -318,9 +329,6 @@ func (c *Client) receive(m message) {
 		if n.Item.Type == "agentMessage" && strings.TrimSpace(n.Item.Text) != "" {
 			t.text = n.Item.Text // the last one is the answer, those before it are remarks
 		}
-	case "thread/tokenUsage/updated":
-		// Every call sends the whole thread again, so what came from the cache is left out.
-		t.tokens = n.TokenUsage.Total.TotalTokens - n.TokenUsage.Total.CachedInputTokens
 	case "error":
 		t.failure = n.Error.Message
 	case "turn/completed":
@@ -371,9 +379,37 @@ func orNull(s string) any {
 	return s
 }
 
+// tokens is what the session has used so far, with its sub-agents.
+func (s *session) tokens() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.used[s.id]
+	for agent, session := range s.team {
+		if session == s.id {
+			n += s.used[agent]
+		}
+	}
+	return n
+}
+
+// close also stops the sub-agents: codex lets them work on after their session was interrupted.
 func (s *session) close() {
+	var agents []string
+	s.mu.Lock()
+	for agent, session := range s.team {
+		if session == s.id {
+			agents = append(agents, agent)
+			delete(s.team, agent)
+			delete(s.used, agent)
+		}
+	}
+	delete(s.used, s.id)
+	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	for _, agent := range agents {
+		_ = s.call(ctx, "turn/interrupt", map[string]any{"threadId": agent, "turnId": ""}, nil) // whichever turn it is in
+	}
 	_ = s.call(ctx, "thread/unsubscribe", map[string]any{"threadId": s.id}, nil)
 }
 
@@ -417,12 +453,12 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 		return 0, ctx.Err()
 	}
 	if t.status != "completed" {
-		return t.tokens, fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
+		return s.tokens(), fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
 	}
 	if err := json.Unmarshal([]byte(t.text), out); err != nil {
-		return t.tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+		return s.tokens(), fmt.Errorf("the model's answer is not the requested JSON: %w", err)
 	}
-	return t.tokens, nil
+	return s.tokens(), nil
 }
 
 // Question is a single one, with an answer in the shape of Schema.

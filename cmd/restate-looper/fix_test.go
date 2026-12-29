@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -81,8 +82,20 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 	signs := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
-	for name, conflict := range map[string]bool{"finished": false, "conflict settled": true} {
+	for name, x := range map[string]struct {
+		from            string
+		conflict, trunk bool
+		author, branch  string
+	}{
+		"finished":                   {from: "ann/r"},
+		"conflict settled":           {from: "ann/r", conflict: true},
+		"finished, no fork":          {from: "o/r"},
+		"conflict settled, no fork":  {from: "o/r", conflict: true},
+		"a branch of everybody here": {from: "o/r", trunk: true},
+		"its own":                    {from: "o/r", author: "fixer[bot]", branch: "looper/fix-7"},
+	} {
 		t.Run(name, func(t *testing.T) {
+			conflict, author, branch := x.conflict, cmp.Or(x.author, "ann"), cmp.Or(x.branch, "feature")
 			theirs := t.TempDir()
 			at := func(args ...string) string {
 				t.Helper()
@@ -121,7 +134,9 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 				case strings.HasSuffix(r.URL.Path, "/issues/9"):
 					fmt.Fprint(w, `{"number":9,"state":"open","title":"Their title","body":"Their words","pull_request":{"url":"x"}}`)
 				case strings.HasSuffix(r.URL.Path, "/pulls/9"):
-					fmt.Fprintf(w, `{"number":9,"state":"open","user":{"login":"ann"},"maintainer_can_modify":true,"mergeable_state":%q,"base":{"ref":"main"},"head":{"sha":%q,"ref":"feature","repo":{"full_name":"ann/r"}}}`, mergeable, head)
+					fmt.Fprintf(w, `{"number":9,"state":"open","user":{"login":%q},"maintainer_can_modify":%t,"mergeable_state":%q,"base":{"ref":"main"},"head":{"sha":%q,"ref":%q,"repo":{"full_name":%q}}}`, author, x.from != "o/r", mergeable, head, branch, x.from)
+				case strings.HasSuffix(r.URL.Path, "/repos/o/r/branches/"+branch):
+					fmt.Fprintf(w, `{"name":"feature","protected":%t}`, x.trunk)
 				case strings.HasSuffix(r.URL.Path, "/labels"), strings.HasSuffix(r.URL.Path, "/milestones"):
 					fmt.Fprint(w, `[]`)
 				case r.Method == http.MethodPost: // signing in
@@ -144,8 +159,11 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 			w := world{Client: c, fixIn: into, fixer: fixer}
 			m := ledger.Matter{Repo: "o/r", Number: 9}
 			now, err := w.State(t.Context(), m)
-			if err != nil || !now.MayFix {
+			if err != nil || now.MayFix == x.trunk || now.Shared == (x.trunk || x.author != "") {
 				t.Fatal(now, err)
+			}
+			if !now.Shared {
+				return
 			}
 			fix := w.fix(&ghclient.Checkouts{Dir: t.TempDir(), Remote: theirs}, func(_ context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
 				if !req.Pull || req.Number != 9 || req.Title != "Their title" || req.Body != "Their words" || req.Review != "a finding" || (len(req.Conflicts) > 0) != conflict {
