@@ -44,6 +44,7 @@ type ClientConfig struct {
 // Client reads GitHub, and changes it only through Request, Queued and the rules.
 type Client struct {
 	gh             *gh.Client // only reads, with a cache
+	eventsGH       *gh.Client // gh for the App's events, so that running out of calls to repositories does not stop them
 	writeGH        *gh.Client // no cache, and lets only what a rule allows through
 	slug           string
 	bases          map[string]string
@@ -136,6 +137,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
+	c.eventsGH = client(cached(login))
 	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, approve: c.approveInto, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }

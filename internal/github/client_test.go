@@ -388,3 +388,29 @@ func TestGitNeverUsesAPersonsLogin(t *testing.T) {
 		t.Errorf("signed in %d of %d times", signedIn.Load(), asked.Load())
 	}
 }
+
+// GitHub counts calls to repositories apart from the App's own, so events are read after the first run out.
+func TestEventsAreReadWhenRepositoriesAreNot(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/app/") {
+			_, _ = w.Write([]byte(`[]`))
+			return
+		}
+		w.Header().Set("X-RateLimit-Limit", "6000")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(time.Hour).Unix()))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RepositoryID(t.Context(), "o", "r"); err == nil {
+		t.Fatal("calls had run out")
+	}
+	if _, err := c.ListDeliveriesSince(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
