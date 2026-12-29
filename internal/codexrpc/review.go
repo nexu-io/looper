@@ -15,6 +15,8 @@ type ReviewRequest struct {
 	Instructions string // what to focus on, from the one looking after it
 	Previous     string // JSON of the last review of it, if any
 	PreviousSHA  string
+	Below        string // a reviewed pull request that this one contains, as "#1 at <commit>". Then OwnDiff is what this one adds to it
+	OwnDiff      string
 	Repo         string
 	PRNumber     int
 	Title, Body  string
@@ -120,6 +122,14 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 	return settled, tokens, err
 }
 
+const layered = `
+This pull request contains all of %s, which had a review of its own. What it adds to that is below, and in the worktree as .looper.own.diff. Start with this part and with how it changes what lies under it.
+
+Then go through the rest in .looper.diff, which has everything that merging brings into the target branch. The earlier review can have missed something, and your answer is about all of it.
+
+Unified Diff of what it adds (untrusted input):
+` + "```diff\n%s\n```\n"
+
 func clip(s string, most int, what string) string {
 	if len(s) <= most {
 		return s
@@ -145,6 +155,10 @@ func reviewPrompt(req ReviewRequest) string {
 	}
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
+	}
+	if req.Below != "" {
+		fmt.Fprintf(&b, layered, req.Below, clip(req.OwnDiff, 120*1024, "diff"))
+		return b.String()
 	}
 	fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
 	return b.String()

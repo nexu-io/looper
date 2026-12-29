@@ -259,6 +259,46 @@ func TestCheckout(t *testing.T) {
 	see(commit("many"), "many", "0\t0\tf300\n")
 	see(third, "three", "+three")
 
+	// What a pull request adds to another one that it contains, without what came from the target branch in between.
+	write := func(name, text string) string {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(work, "add", ".")
+		run(work, "commit", "-m", name)
+		return run(work, "rev-parse", "HEAD")
+	}
+	run(work, "checkout", "-q", "-b", "below", first)
+	below := write("below.md", "below")
+	run(work, "checkout", "-q", "-b", "target", first)
+	target := write("target.md", "target")
+	run(work, "push", "origin", "HEAD:refs/heads/v2/x")
+	run(work, "checkout", "-q", "-b", "side", first)
+	side := write("below.md", "another")
+	run(work, "checkout", "-q", "below")
+	run(work, "merge", "-q", "-m", "up to date", "target")
+	above := write("above.md", "above")
+	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head", "side:refs/heads/side")
+	dir, remove, err := c.Checkout(t.Context(), "o/r", 7, above, "v2/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetch(t.Context(), filepath.Join(c.Dir, "mirrors", "o", "r.git"), "+refs/heads/side:refs/heads/side"); err != nil {
+		t.Fatal(err)
+	}
+	for sha, want := range map[string]bool{side: false, target: false, below: true} {
+		if ok, err := c.Own(t.Context(), "o/r", dir, 7, above, sha); err != nil || ok != want {
+			t.Errorf("%v %v instead of %v", ok, err, want)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, OwnDiffFile))
+	if own := string(raw); err != nil || !strings.Contains(own, "above.md") || strings.Contains(own, "below.md") || strings.Contains(own, "target.md") {
+		t.Errorf("%v %s", err, own)
+	}
+	remove()
+	run(work, "push", "-f", "origin", first+":refs/heads/v2/x")
+	run(work, "checkout", "-q", "-B", "last", third)
+
 	// What only a person may agree to is found however it is changed.
 	c.People = []string{"O/R:a.go", "o/r:exams", "o/other:f0"}
 	touched := func(want string) {

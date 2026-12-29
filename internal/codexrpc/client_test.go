@@ -303,6 +303,19 @@ func TestAReviewSeesWhatWasAskedFor(t *testing.T) {
 	}
 }
 
+// What a pull request adds to a reviewed one below it comes instead of the start of everything, which is still pointed to.
+func TestAReviewStartsWithWhatIsNew(t *testing.T) {
+	got := reviewPrompt(ReviewRequest{Diff: "+everything", Below: "#1 at abc", OwnDiff: "+new"})
+	for text, want := range map[string]bool{"#1 at abc": true, "+new": true, ".looper.own.diff": true, ".looper.diff": true, "+everything": false} {
+		if strings.Contains(got, text) != want {
+			t.Errorf("%q: %v", text, !want)
+		}
+	}
+	if got := reviewPrompt(ReviewRequest{Diff: "+everything"}); strings.Contains(got, "own") || !strings.Contains(got, "+everything") {
+		t.Error(got)
+	}
+}
+
 // A stranger's code runs only after a review that could not run anything found it safe.
 func TestReadsBeforeItRuns(t *testing.T) {
 	for _, safe := range []bool{true, false} {

@@ -57,6 +57,46 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 	return dir, func() { defer c.lock(slug)(); gone() }, nil
 }
 
+// OwnDiffFile is where Own puts what a commit adds to another pull request below it.
+const OwnDiffFile = ".looper.own.diff"
+
+// Own finds what a checked-out commit adds to an earlier one that it contains, and puts that into dir as
+// OwnDiffFile. What came from the target branch in between is left out. It is false if the earlier commit is
+// not below this one, is in the target branch already, or does not fit with it, so nothing can be told apart.
+func (c *Checkouts) Own(ctx context.Context, slug, dir string, number int, sha, below string) (bool, error) {
+	defer c.lock(slug)()
+	bare, err := c.bare(ctx, slug)
+	if err != nil {
+		return false, err
+	}
+	target := fmt.Sprintf("refs/looper/base/%d", number)
+	for _, in := range []struct {
+		commit string
+		want   bool
+	}{{sha, true}, {target, false}} {
+		_, err := git(ctx, "--git-dir", bare, "merge-base", "--is-ancestor", below, in.commit)
+		if failed(err) {
+			return false, err
+		}
+		if (err == nil) != in.want {
+			return false, nil
+		}
+	}
+	fork, err := git(ctx, "--git-dir", bare, "merge-base", target, sha)
+	if err != nil {
+		return false, err
+	}
+	tree, err := git(ctx, "--git-dir", bare, "merge-tree", "--write-tree", "--no-messages", below, strings.TrimSpace(fork))
+	if err != nil { // 1 is a conflict
+		if failed(err) {
+			return false, err
+		}
+		return false, nil
+	}
+	_, err = git(ctx, "--git-dir", bare, "diff", "--numstat", "--patch", "--output="+filepath.Join(dir, OwnDiffFile), strings.TrimSpace(tree), sha)
+	return err == nil, err
+}
+
 // ForPeople lists the paths of People in which a checked-out commit changes, moves or removes something.
 // Like the diff, it comes from the commit itself, so it cannot be about another one.
 func (c *Checkouts) ForPeople(ctx context.Context, slug string, number int, sha string) (touched []string, err error) {
