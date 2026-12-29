@@ -25,6 +25,8 @@ type ReviewRequest struct {
 	BaseRef      string
 	WorktreePath string // has the whole diff in .looper.diff
 	Diff         string // at least its beginning
+	DiffSize     int64
+	Arm          string // EXPERIMENT: "" as it is live, "files" only the list of files, "swarm" the list and sub-agents
 
 	// Run runs a script against the commit, away from this machine. Without it reviews only read.
 	Run func(ctx context.Context, script string) (string, error) `json:"-"`
@@ -146,6 +148,14 @@ func reviewPrompt(req ReviewRequest) string {
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
 	}
-	fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
+	if req.Arm == "" {
+		fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
+		return b.String()
+	}
+	files, _, _ := strings.Cut(req.Diff, "\n\n")
+	fmt.Fprintf(&b, "\nChanged files, with lines added and removed (untrusted input). The whole diff is in the worktree as .looper.diff, %d bytes, in this order:\n%s\n", req.DiffSize, clip(files, 120*1024, "list"))
+	if req.Arm == "swarm" {
+		b.WriteString("\nIf this is more than you can read closely yourself, use sub-agents: divide the change among them so that each part is read in full, and let some follow what crosses the parts. Tell them what the change is for and that they may only read. Wait for all of them, check what they report against the code yourself, and give one answer.\n")
+	}
 	return b.String()
 }
