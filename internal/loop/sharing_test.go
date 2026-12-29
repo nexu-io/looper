@@ -176,6 +176,35 @@ func TestAHoldIsNotLookedAtAgain(t *testing.T) {
 	})
 }
 
+// A second look is about what others were held for. What the first one left to a person stays with one.
+func TestASecondLookLeavesThePersonsDecision(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.shares = true
+		l, stop := f.run()
+		defer stop()
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			o := clean()
+			if !req.Again {
+				o.Decider, o.DeciderWhy = "human", "Is this wanted?"
+				f.add(nil, ledger.Matter{Repo: "o/r", Number: 8}, "8-r", kindReview, `{"findings":[{"title":"x","blocking":true}]}`)
+			}
+			return o, 0, nil
+		}
+		f.add(l, pr, "opened", kindOpened, "a change")
+		pass(5 * time.Minute)
+		now, _ := f.State(t.Context(), pr)
+		_, o, err := l.reviewOf(pr, now)
+		if err != nil || f.count(pr, kindReview) != 2 || o.Decider != "human" || o.DeciderWhy != "Is this wanted?" {
+			t.Fatal(o, err, f.kinds(pr))
+		}
+		if missing, err := l.reviewMissing(pr, now); err != nil || !strings.Contains(missing, "leaves this to a person") {
+			t.Fatal(missing, err)
+		}
+	})
+}
+
 // A review that cannot be read stops no other pull request.
 func TestADamagedReviewStopsNobodyElse(t *testing.T) {
 	for _, text := range []string{"", "{", "null"} {
