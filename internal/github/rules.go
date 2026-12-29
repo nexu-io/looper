@@ -280,8 +280,8 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	}
 	if p.path == "pulls/{n}/reviews" {
 		e := p.body["event"]
-		if e == "REQUEST_CHANGES" && c.OnlyComments(slug) {
-			return nil, fmt.Errorf("%w: event must be COMMENT here", ErrRefused)
+		if e != "COMMENT" && c.OnlyComments(slug) {
+			return nil, fmt.Errorf("%w: event must be COMMENT", ErrRefused)
 		}
 		if e != "REQUEST_CHANGES" && e != "COMMENT" {
 			return nil, fmt.Errorf("%w: event must be REQUEST_CHANGES or COMMENT", ErrRefused)
@@ -374,8 +374,9 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	case path == runCodePath: // only on the branch that has nothing to take
 		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == RunCode
 	case slices.Contains(t.comment, slug):
-		return path == "" && req.Method == http.MethodPost && slices.Contains(reads, in.Query) || in.Event != "REQUEST_CHANGES" && in.Event != "APPROVE" &&
-			slices.ContainsFunc(rules, func(r rule) bool { return r.comments() && r.method == req.Method && r.regexp.MatchString(path) })
+		return path == "" && req.Method == http.MethodPost && slices.Contains(reads, in.Query) || slices.ContainsFunc(rules, func(r rule) bool {
+			return r.comments() && r.method == req.Method && r.regexp.MatchString(path) && (r.path != "pulls/{n}/reviews" || in.Event == "COMMENT")
+		})
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words

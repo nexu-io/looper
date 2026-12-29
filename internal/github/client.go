@@ -90,6 +90,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		if slug = strings.ToLower(slug); c.CanAct(slug) {
 			return nil, fmt.Errorf("%s is in both ActIn and CommentIn, or there twice", slug)
 		}
+		if slug == c.runIn {
+			return nil, fmt.Errorf("%s is in CommentIn, so it cannot be RunIn, where Looper starts workflows", slug)
+		}
 		c.commentIn = append(c.commentIn, slug)
 	}
 	for _, target := range given(cfg.MergeInto) {

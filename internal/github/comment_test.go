@@ -80,6 +80,7 @@ func TestOnlyCommentsPassTheGuard(t *testing.T) {
 	}{
 		{http.MethodPost, "repos/o/r/pulls/7/reviews", map[string]any{"event": "APPROVE"}},
 		{http.MethodPost, "repos/o/r/pulls/7/reviews", map[string]any{"event": "REQUEST_CHANGES"}},
+		{http.MethodPost, "repos/o/r/pulls/7/reviews", map[string]any{"body": "a draft"}},
 		{http.MethodPatch, "repos/o/r/issues/7", map[string]any{"state": "closed"}},
 		{http.MethodPost, "repos/o/r/check-runs", map[string]any{"name": "x"}},
 		{http.MethodPost, "repos/o/r/actions/runs/40/approve", nil},
@@ -103,6 +104,7 @@ func TestOnlyCommentsIsNotMore(t *testing.T) {
 	for _, cfg := range []ClientConfig{
 		{App: app, ActIn: []string{"o/r"}, CommentIn: []string{"O/r"}},
 		{App: app, CommentIn: []string{"o/r"}, MergeInto: []string{"o/r:main"}},
+		{App: app, CommentIn: []string{"o/r"}, RunIn: "O/r"},
 		{CommentIn: []string{"o/r"}},
 	} {
 		if _, err := NewClient(cfg); err == nil {
