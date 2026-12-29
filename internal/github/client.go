@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
@@ -56,6 +57,7 @@ type Client struct {
 	runIn          string
 	runPoll        time.Duration
 	logWait        time.Duration // for the log of a failed check
+	known          sync.Map      // owner/repo#number -> filesAt
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
