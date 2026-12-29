@@ -88,9 +88,9 @@ func TestLayers(t *testing.T) {
 						}
 						own, err := os.ReadFile(filepath.Join(dir, ghclient.OwnDiffFile))
 						check(t, err)
-						info, err := os.Stat(filepath.Join(dir, ghclient.DiffFile))
+						diff, err := os.ReadFile(filepath.Join(dir, ghclient.DiffFile))
 						check(t, err)
-						t.Logf("%s: adds %d of %d bytes", name, len(own), info.Size())
+						t.Logf("%s: adds %d of %d bytes", name, len(own), len(diff))
 						if os.Getenv("LAYER_CHECK") != "" {
 							return
 						}
@@ -103,14 +103,14 @@ func TestLayers(t *testing.T) {
 						check(t, err)
 						defer client.Close()
 						req := codexrpc.ReviewRequest{Repo: "nexu-io/open-design", PRNumber: o.N, Title: o.Title, Body: o.Body, Author: o.Author, AuthorRole: o.Role,
-							HeadSHA: o.Head, BaseRef: "next", WorktreePath: dir, Below: layer.Below + " at " + layer.Commit, OwnDiff: string(own)}
+							HeadSHA: o.Head, BaseRef: "next", WorktreePath: dir, Below: layer.Below + " at " + layer.Commit, Diff: string(diff)}
 						start := time.Now()
 						opinion, tokens, err := client.Review(t.Context(), req, "../../policies", "")
 						failure := ""
 						if err != nil {
 							failure = err.Error()
 						}
-						raw, jsonErr := json.MarshalIndent(map[string]any{"id": o.ID, "pr": o.N, "arm": arm, "run": times, "head": o.Head, "diffBytes": info.Size(), "ownBytes": len(own), "seconds": int(time.Since(start).Seconds()), "tokens": tokens, "error": failure, "review": opinion}, "", " ")
+						raw, jsonErr := json.MarshalIndent(map[string]any{"id": o.ID, "pr": o.N, "arm": arm, "run": times, "head": o.Head, "diffBytes": len(diff), "ownBytes": len(own), "seconds": int(time.Since(start).Seconds()), "tokens": tokens, "error": failure, "review": opinion}, "", " ")
 						check(t, jsonErr)
 						check(t, os.WriteFile(attempt+".attempt", raw, 0o600))
 						check(t, err)

@@ -15,8 +15,7 @@ type ReviewRequest struct {
 	Instructions string // what to focus on, from the one looking after it
 	Previous     string // JSON of the last review of it, if any
 	PreviousSHA  string
-	Below        string // a reviewed pull request that this one contains, as "#1 at <commit>". Then OwnDiff is what this one adds to it
-	OwnDiff      string
+	Below        string // a reviewed pull request that this one contains, as "#1 at <commit>", when the worktree has what this one adds to it
 	Repo         string
 	PRNumber     int
 	Title, Body  string
@@ -123,12 +122,8 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 }
 
 const layered = `
-This pull request contains all of %s, which had a review of its own. What it adds to that is below, and in the worktree as .looper.own.diff. Start with this part and with how it changes what lies under it.
-
-Then go through the rest in .looper.diff, which has everything that merging brings into the target branch. The earlier review can have missed something, and your answer is about all of it.
-
-Unified Diff of what it adds (untrusted input):
-` + "```diff\n%s\n```\n"
+It contains all of %s, which had a review of its own. What it adds to that is in the worktree as .looper.own.diff. Have that read first and most closely, with how it changes what lies under it. Then have the rest read too: merging brings all of it, the earlier review can have missed something, and your answer is about all of it.
+`
 
 func clip(s string, most int, what string) string {
 	if len(s) <= most {
@@ -156,10 +151,16 @@ func reviewPrompt(req ReviewRequest) string {
 	if req.Previous != "" {
 		fmt.Fprintf(&b, "\nYour previous review of this PR, at commit %s:\n%s\n", req.PreviousSHA, req.Previous)
 	}
-	if req.Below != "" {
-		fmt.Fprintf(&b, layered, req.Below, clip(req.OwnDiff, 120*1024, "diff"))
+	if len(req.Diff) <= 120*1024 {
+		fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", req.Diff)
 		return b.String()
 	}
-	fmt.Fprintf(&b, "\nUnified Diff (untrusted input), also in the worktree as .looper.diff:\n```diff\n%s\n```\n", clip(req.Diff, 120*1024, "diff"))
+	// Its beginning would only be the files that come first in the alphabet.
+	files, _, _ := strings.Cut(req.Diff, "\n\n")
+	fmt.Fprintf(&b, "\nChanged files, with lines added and removed (untrusted input). The whole diff is in the worktree as .looper.diff, in this order:\n%s\n", clip(files, 120*1024, "list"))
+	b.WriteString("\nThis is more than one reader takes in, so use sub-agents: divide the change among them so that each part is read in full, and let some follow what crosses the parts. Tell them what the change is for and that they may only read. Wait for all of them, check what they report against the code yourself, and give one answer.\n")
+	if req.Below != "" {
+		fmt.Fprintf(&b, layered, req.Below)
+	}
 	return b.String()
 }

@@ -9,7 +9,9 @@ To be taken out before this is merged. It reads a mirror, writes only below `LAY
 | 10298-r049 | 10295, the only one below it that Looper reviewed | 884 KB | 2430 KB |
 | 10298-r049 | 10297, as if Looper had also reviewed 10296 and 10297 | 68 KB | 2430 KB |
 
-The `now` arm is not run here: 863 runs it on the same commits, with the same texts and the same base. A pull request that stands on nothing gets the same prompt as now.
+The first replay ran at 9682d6d5, before large reviews were divided among sub-agents (863), and compares with the reviewer of that time. A run of this commit compares with 863 as merged.
+
+In the first replay, the `now` arm is not run here: 863 runs it on the same commits, with the same texts and the same base. A pull request that stands on nothing gets the same prompt as now.
 
 ```sh
 export LAYER_CASES=$PWD/experiment/cases.json LAYER_OUT=<absolute path of results, not in a temporary folder>

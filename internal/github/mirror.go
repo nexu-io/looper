@@ -62,7 +62,7 @@ const OwnDiffFile = ".looper.own.diff"
 
 // Own finds what a checked-out commit adds to an earlier one that it contains, and puts that into dir as
 // OwnDiffFile. What came from the target branch in between is left out. It is false if the earlier commit is
-// not below this one, is in the target branch already, or does not fit with it, so nothing can be told apart.
+// not below this one, is in the target branch already, or nothing can be told apart: they conflict, or have several points in common.
 func (c *Checkouts) Own(ctx context.Context, slug, dir string, number int, sha, below string) (bool, error) {
 	defer c.lock(slug)()
 	bare, err := c.bare(ctx, slug)
@@ -82,8 +82,8 @@ func (c *Checkouts) Own(ctx context.Context, slug, dir string, number int, sha, 
 			return false, nil
 		}
 	}
-	fork, err := git(ctx, "--git-dir", bare, "merge-base", target, sha)
-	if err != nil {
+	fork, err := git(ctx, "--git-dir", bare, "merge-base", "--all", target, sha)
+	if err != nil || len(strings.Fields(fork)) != 1 {
 		return false, err
 	}
 	tree, err := git(ctx, "--git-dir", bare, "merge-tree", "--write-tree", "--no-messages", below, strings.TrimSpace(fork))
