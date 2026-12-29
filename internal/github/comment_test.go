@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -109,6 +110,87 @@ func TestOnlyCommentsIsNotMore(t *testing.T) {
 	} {
 		if _, err := NewClient(cfg); err == nil {
 			t.Error(cfg)
+		}
+	}
+}
+
+func TestApproveWithoutMerging(t *testing.T) {
+	key := generateTestRSAKeyPEM(t)
+	const approval = "POST /repos/o/r/pulls/5/reviews APPROVE H fine"
+	merge := Request{Method: "PUT", Path: "pulls/5/merge", Text: "fine"}
+	for _, tc := range []struct {
+		name  string
+		more  map[string]any
+		r     Request
+		calls []string
+		err   error
+	}{
+		{"no queue is needed", nil, merge, []string{approval}, nil},
+		{"auto-merge would act on it", map[string]any{"autoMergeRequest": map[string]any{}}, merge, nil, ErrRefused},
+		{"the queue would act on it", map[string]any{"mergeQueueEntry": map[string]any{}}, merge, nil, ErrRefused},
+		{"another branch", map[string]any{"baseRefName": "main"}, merge, nil, ErrWriteBlocked},
+		{"a new commit", map[string]any{"headRefOid": "I"}, merge, nil, ErrRefused},
+		{"past the review", nil, Request{Method: "POST", Path: "pulls/5/reviews", Fields: `{"event":"APPROVE"}`, Text: "fine"}, nil, ErrRefused},
+		{"cancelling a merge", nil, Request{Method: "DELETE", Path: "pulls/5/merge"}, nil, ErrRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := map[string]any{"id": "ID", "state": "OPEN", "baseRefName": "next", "headRefOid": "H", "isMergeQueueEnabled": false}
+			for k, v := range tc.more {
+				pr[k] = v
+			}
+			s := &mergeServer{pr: pr}
+			srv := httptest.NewServer(s)
+			defer srv.Close()
+			c, err := NewClient(ClientConfig{App: &App{ID: 1, Slug: "bot", PEM: key}, BaseURL: srv.URL, CommentIn: []string{"o/r"}, ApproveInto: []string{"O/r:next"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Request(t.Context(), "o/r", 5, "H", "next", &tc.r); !errors.Is(err, tc.err) || !slices.Equal(s.calls, tc.calls) {
+				t.Fatal(err, s.calls)
+			}
+			if c.MayMerge("o/r", "next") || !c.MayApprove("O/r", "next") || c.MayApprove("o/r", "main") {
+				t.Fatal("it may merge, or approve elsewhere")
+			}
+			offered := strings.Join(c.Requests("o/r", 5, true, true), "\n")
+			if strings.Count(offered, "/merge ") != 1 || !strings.Contains(offered, "does not merge it") || !strings.Contains(offered, "dismissals") {
+				t.Fatal(offered)
+			}
+			for _, query := range []string{mutEnqueue, mutDequeue, mutNoAuto} {
+				if err := c.graphQL(t.Context(), "o/r", query, map[string]any{"id": "ID", "head": "H"}, nil); !errors.Is(err, ErrWriteBlocked) {
+					t.Fatal(query, err)
+				}
+			}
+			for _, path := range []string{"check-runs", "merges"} {
+				req, _ := c.writeGH.NewRequest(http.MethodPost, "repos/o/r/"+path, nil)
+				if _, err := c.writeGH.Do(t.Context(), req, nil); !errors.Is(err, ErrWriteBlocked) {
+					t.Fatal(path, err)
+				}
+			}
+			if req, _ := c.writeGH.NewRequest(http.MethodPut, "repos/o/r/pulls/5/merge", nil); true {
+				if _, err := c.writeGH.Do(t.Context(), req, nil); !errors.Is(err, ErrWriteBlocked) {
+					t.Fatal("GitHub was asked to merge", err)
+				}
+			}
+		})
+	}
+	for _, cfg := range []ClientConfig{{ApproveInto: []string{"o/r:next"}}, {CommentIn: []string{"o/r"}, ApproveInto: []string{"o/r"}}, {ActIn: []string{"o/r"}, ApproveInto: []string{"o/r:next"}}} {
+		cfg.App = &App{ID: 1, Slug: "bot", PEM: key}
+		if _, err := NewClient(cfg); err == nil {
+			t.Error(cfg)
+		}
+	}
+}
+
+// It may take back an approval, but not lift an objection it made when it could still do more here.
+func TestOnlyApprovalsAreDismissed(t *testing.T) {
+	for state, want := range map[string]error{"APPROVED": nil, "CHANGES_REQUESTED": ErrRefused} {
+		h, c := commentsOnly(t)
+		c.approveInto = []string{"o/r:main"}
+		c.writeGH.Client().Transport.(*actGuardTransport).approve = c.approveInto
+		h.reads["pulls/7/reviews/30"] = `{"id":30,"state":"` + state + `","user":{"login":"bot[bot]"},"pull_request_url":"https://x/repos/o/r/pulls/7"}`
+		r := &Request{Method: "PUT", Path: "pulls/7/reviews/30/dismissals", Fields: `{"message":"it breaks"}`}
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, want) || (len(h.writes) == 1) != (want == nil) {
+			t.Error(state, err, h.writes)
 		}
 	}
 }

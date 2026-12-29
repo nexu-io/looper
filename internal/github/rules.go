@@ -81,7 +81,7 @@ func init() {
 		{on: "issue", method: "DELETE", path: "issues/{n}/dependencies/blocked_by/{issue}", before: "issues/{n}/dependencies/blocked_by"},
 
 		{on: "pull", method: "POST", path: "pulls/{n}/reviews", fields: "event body comments", before: aPull, about: "event is REQUEST_CHANGES or COMMENT; comments have path, line, side and body; always about the current commit"},
-		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).own, about: "only your own"},
+		{on: "pull", method: "PUT", path: "pulls/{n}/reviews/{id}/dismissals", fields: "message", before: "pulls/{n}/reviews/{id}", check: (*call).ownReview, about: "only your own"},
 		{on: "pull", method: "PUT", path: "pulls/{n}/merge", fields: "body", before: aPull, needs: Reviewed, instead: (*call).merge, about: "approves this commit with body as its words and puts it into the merge queue, which refuses it until the checks have passed"},
 		{on: "pull", method: "DELETE", path: "pulls/{n}/merge", before: aPull, needs: Branch, instead: (*call).cancelMerge, about: "takes that back as long as it is not merged"},
 		{on: "pull", method: "PATCH", path: "pulls/{n}", fields: "base", before: aPull, check: (*call).notPending, about: "not while a merge is pending; needs a new review afterwards"},
@@ -144,9 +144,20 @@ func (r rule) comments() bool {
 	return slices.Contains([]string{"issues/{n}/comments", "pulls/{n}/reviews", "pulls/{n}/comments/{id}/replies", aComment, aLine}, r.path)
 }
 
+// approves says whether it gives or takes back an approval, where a merge is no more than that.
+func (r rule) approves() bool {
+	return r.method == "PUT" && (r.path == "pulls/{n}/merge" || r.path == "pulls/{n}/reviews/{id}/dismissals")
+}
+
+// anyIn says whether one of these owner/repo:branch is in this lowercase repository.
+func anyIn(targets []string, slug string) bool {
+	return slices.ContainsFunc(targets, func(b string) bool { return strings.HasPrefix(b, slug+":") })
+}
+
 // here says whether a rule holds in this repository, for what is looked after there.
 func (c *Client) here(slug string, r rule) bool {
-	return (c.bases[strings.ToLower(slug)] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments())
+	slug = strings.ToLower(slug)
+	return (c.bases[slug] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments() || r.approves() && anyIn(c.approveInto, slug))
 }
 
 // Requests lists for the model what it may do in this repository, like the function of that name.
@@ -154,7 +165,8 @@ func (c *Client) Requests(slug string, number int, pull, merge bool) []string {
 	out := requests(number, pull, merge, func(r rule) bool { return c.here(slug, r) })
 	if c.OnlyComments(slug) {
 		for i := range out {
-			out[i] = strings.Replace(out[i], "event is REQUEST_CHANGES or COMMENT", "event is COMMENT", 1)
+			out[i] = strings.NewReplacer("event is REQUEST_CHANGES or COMMENT", "event is COMMENT",
+				"and puts it into the merge queue, which refuses it until the checks have passed", "and does not merge it, which people do here; not while GitHub would then merge it by itself").Replace(out[i])
 		}
 	}
 	return out
@@ -332,6 +344,13 @@ func (c *Client) MayMerge(slug, branch string) bool {
 	return c.CanAct(slug) && slices.Contains(c.mergeInto, slug+":"+branch)
 }
 
+// MayApprove reports whether Looper may at least approve pull requests into this branch.
+func (c *Client) MayApprove(slug, branch string) bool {
+	slug = strings.ToLower(slug)
+	base := c.bases[slug]
+	return c.MayMerge(slug, branch) || (base == "" || base == branch) && slices.Contains(c.approveInto, slug+":"+branch)
+}
+
 // reads are the GraphQL queries that change nothing.
 var reads = []string{queryThreads, queryClosers, queryUses, queryMerge, queryAgreed}
 
@@ -340,7 +359,8 @@ var reads = []string{queryThreads, queryClosers, queryUses, queryMerge, queryAgr
 type actGuardTransport struct {
 	repos   []string // lowercase owner/repo
 	comment []string // the same, for comments only
-	merge   []string // lowercase owner/repo:branch
+	approve []string // lowercase owner/repo:branch
+	merge   []string // the same
 	runIn   string   // lowercase owner/repo
 	next    http.RoundTripper
 }
@@ -366,7 +386,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		slug, path = m[1], m[2]
 	}
 	slug = strings.ToLower(slug)
-	mayMerge := slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, slug+":") })
+	mayMerge, mayApprove := anyIn(t.merge, slug), anyIn(t.approve, slug)
 	cancelID, _ := req.Context().Value(cancelRunKey{}).(int64)
 	switch {
 	case cancelID > 0:
@@ -375,7 +395,8 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == RunCode
 	case slices.Contains(t.comment, slug):
 		return path == "" && req.Method == http.MethodPost && slices.Contains(reads, in.Query) || slices.ContainsFunc(rules, func(r rule) bool {
-			return r.comments() && r.method == req.Method && r.regexp.MatchString(path) && (r.path != "pulls/{n}/reviews" || in.Event == "COMMENT")
+			return (r.comments() || mayApprove && r.approves() && r.instead == nil) && r.method == req.Method && r.regexp.MatchString(path) &&
+				(r.path != "pulls/{n}/reviews" || in.Event == "COMMENT" || mayApprove && in.Event == "APPROVE")
 		})
 	case !slices.Contains(t.repos, slug):
 		return false

@@ -65,7 +65,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 			return p, err
 		}
 		p.Now, p.Head, who = v, v.HeadSHA, append(who, v.Author)
-		mayMerge = w.MayMerge(m.Repo, v.Base)
+		mayMerge = w.MayApprove(m.Repo, v.Base)
 	default:
 		v, err := w.ViewIssue(ctx, owner, repo, m.Number)
 		if err != nil {
@@ -91,7 +91,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err error) {
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
-	s.MayMerge, s.MayFix = s.Pull && w.MayMerge(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
+	s.MayMerge, s.MayFix = s.Pull && w.MayApprove(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
 	return s, final(err)
 }
 
