@@ -73,6 +73,7 @@ func runServe(args []string) (err error) {
 	policiesDir := fs.String("policies-dir", "policies", "Folder with the policies")
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
+	commentIn := fs.String("comment-in", "", "Comma-separated owner/repo where Looper may only comment, also as a review that neither approves nor requests changes")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue only")
 	peopleDecide := fs.String("people-decide", "", "Comma-separated owner/repo:path of files or folders; a pull request that changes one is merged only after a person agrees")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
@@ -151,14 +152,14 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	client, err := ghclient.NewClient(ghclient.ClientConfig{
-		App: app, Bases: ch.repos, ActIn: strings.Split(*actIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
+		App: app, Bases: ch.repos, ActIn: strings.Split(*actIn, ","), CommentIn: strings.Split(*commentIn, ","), MergeInto: strings.Split(*mergeInto, ","), ReservedLabels: strings.Split(*reservedLabels, ","), RunIn: *runIn,
 	})
 	if err != nil {
 		return err
 	}
 	fixIn := map[string]string{}
 	for _, target := range strings.Split(*fixInto, ",") {
-		if slug, branch, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && branch != "" && client.CanAct(slug) && *runIn != "" {
+		if slug, branch, ok := strings.Cut(strings.TrimSpace(target), ":"); ok && branch != "" && client.CanAct(slug) && !client.OnlyComments(slug) && *runIn != "" {
 			fixIn[strings.ToLower(slug)] = branch
 		} else if target != "" {
 			return fmt.Errorf("--fix-into %q must be owner/repo:branch of a repository in --act-in, and needs --run-in", target)

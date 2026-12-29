@@ -139,10 +139,35 @@ func (r rule) beyondBranch() bool {
 	return r.on == "repo" || r.method == "PATCH" && r.path == aPull // moves it to another branch
 }
 
+// comments says whether all it does is say something, or change what Looper itself said.
+func (r rule) comments() bool {
+	return slices.Contains([]string{"issues/{n}/comments", "pulls/{n}/reviews", "pulls/{n}/comments/{id}/replies", aComment, aLine}, r.path)
+}
+
+// here says whether a rule holds in this repository, for what is looked after there.
+func (c *Client) here(slug string, r rule) bool {
+	return (c.bases[strings.ToLower(slug)] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments())
+}
+
+// Requests lists for the model what it may do in this repository, like the function of that name.
+func (c *Client) Requests(slug string, number int, pull, merge bool) []string {
+	out := requests(number, pull, merge, func(r rule) bool { return c.here(slug, r) })
+	if c.OnlyComments(slug) {
+		for i := range out {
+			out[i] = strings.Replace(out[i], "event is REQUEST_CHANGES or COMMENT", "event is COMMENT", 1)
+		}
+	}
+	return out
+}
+
 // Requests lists for the model what it may do about one issue, pull request (pull) or, for
 // number 0, the repository. merge says whether that includes merging, and oneBranch that it looks
 // after no more than that of the repository.
-func Requests(number int, pull, merge, oneBranch bool) (out []string) {
+func Requests(number int, pull, merge, oneBranch bool) []string {
+	return requests(number, pull, merge, func(r rule) bool { return !oneBranch || !r.beyondBranch() })
+}
+
+func requests(number int, pull, merge bool, here func(rule) bool) (out []string) {
 	kind := "issue"
 	if number == 0 {
 		kind = "repo"
@@ -150,7 +175,7 @@ func Requests(number int, pull, merge, oneBranch bool) (out []string) {
 		kind = "pull"
 	}
 	for _, r := range rules {
-		if oneBranch && r.beyondBranch() || r.on != kind && (r.on != "both" || number == 0) || r.needs >= Branch && !merge {
+		if !here(r) || r.on != kind && (r.on != "both" || number == 0) || r.needs >= Branch && !merge {
 			continue
 		}
 		s := r.method + " " + strings.ReplaceAll(r.path, "{n}", fmt.Sprint(number))
@@ -203,7 +228,7 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	p.owner, p.repo, _ = strings.Cut(slug, "/")
 	path := strings.Trim(r.Path, "/")
 	i := slices.IndexFunc(rules, func(x rule) bool {
-		return (c.bases[strings.ToLower(slug)] == "" || !x.beyondBranch()) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
+		return c.here(slug, x) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
 	})
 	if i < 0 {
 		return nil, fmt.Errorf("%w: %s %s is not among the requests you can make here", ErrRefused, r.Method, r.Path)
@@ -254,7 +279,11 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 		}
 	}
 	if p.path == "pulls/{n}/reviews" {
-		if e := p.body["event"]; e != "REQUEST_CHANGES" && e != "COMMENT" {
+		e := p.body["event"]
+		if e == "REQUEST_CHANGES" && c.OnlyComments(slug) {
+			return nil, fmt.Errorf("%w: event must be COMMENT here", ErrRefused)
+		}
+		if e != "REQUEST_CHANGES" && e != "COMMENT" {
 			return nil, fmt.Errorf("%w: event must be REQUEST_CHANGES or COMMENT", ErrRefused)
 		}
 	}
@@ -286,7 +315,12 @@ func (p *call) expand(template string) string {
 
 // CanAct reports whether Looper may change anything in owner/repo.
 func (c *Client) CanAct(slug string) bool {
-	return slices.Contains(c.actIn, strings.ToLower(slug))
+	return slices.Contains(c.actIn, strings.ToLower(slug)) || c.OnlyComments(slug)
+}
+
+// OnlyComments reports whether all Looper may do in owner/repo is comment.
+func (c *Client) OnlyComments(slug string) bool {
+	return slices.Contains(c.commentIn, strings.ToLower(slug))
 }
 
 // MayMerge reports whether Looper may approve and merge pull requests into this branch.
@@ -298,13 +332,17 @@ func (c *Client) MayMerge(slug, branch string) bool {
 	return c.CanAct(slug) && slices.Contains(c.mergeInto, slug+":"+branch)
 }
 
+// reads are the GraphQL queries that change nothing.
+var reads = []string{queryThreads, queryClosers, queryUses, queryMerge, queryAgreed}
+
 // actGuardTransport is the last line: whatever calls it, only what a rule sends gets through, and
 // only for the listed repositories.
 type actGuardTransport struct {
-	repos []string // lowercase owner/repo
-	merge []string // lowercase owner/repo:branch
-	runIn string   // lowercase owner/repo
-	next  http.RoundTripper
+	repos   []string // lowercase owner/repo
+	comment []string // the same, for comments only
+	merge   []string // lowercase owner/repo:branch
+	runIn   string   // lowercase owner/repo
+	next    http.RoundTripper
 }
 
 type cancelRunKey struct{}
@@ -335,10 +373,13 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		return req.Method == http.MethodPost && slug == t.runIn && path == fmt.Sprintf("actions/runs/%d/cancel", cancelID)
 	case path == runCodePath: // only on the branch that has nothing to take
 		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == RunCode
+	case slices.Contains(t.comment, slug):
+		return path == "" && req.Method == http.MethodPost && slices.Contains(reads, in.Query) || in.Event != "REQUEST_CHANGES" && in.Event != "APPROVE" &&
+			slices.ContainsFunc(rules, func(r rule) bool { return r.comments() && r.method == req.Method && r.regexp.MatchString(path) })
 	case !slices.Contains(t.repos, slug):
 		return false
 	case path == "": // GraphQL, only in these exact words
-		return req.Method == http.MethodPost && (in.Query == queryThreads || in.Query == queryClosers || in.Query == queryUses || in.Query == queryMerge || in.Query == queryAgreed ||
+		return req.Method == http.MethodPost && (slices.Contains(reads, in.Query) ||
 			mayMerge && slices.Contains([]string{mutEnqueue, mutDequeue, mutNoAuto}, in.Query) ||
 			slices.ContainsFunc(rules, func(r rule) bool { return r.mutation != "" && r.mutation == in.Query }))
 	case path == "check-runs":

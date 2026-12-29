@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ type ClientConfig struct {
 	Bases map[string]string
 	// ActIn lists owner/repo where Looper may send what the rules allow. Everywhere else it only reads.
 	ActIn []string
+	// CommentIn is ActIn for comments and reviews that neither approve nor request changes, and nothing else.
+	CommentIn []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
 	// repository must be in ActIn too.
 	MergeInto []string
@@ -42,6 +45,7 @@ type Client struct {
 	slug           string
 	bases          map[string]string
 	actIn          []string
+	commentIn      []string
 	mergeInto      []string
 	reservedLabels []string
 	runIn          string
@@ -82,9 +86,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	for _, slug := range given(cfg.ActIn) {
 		c.actIn = append(c.actIn, strings.ToLower(slug))
 	}
+	for _, slug := range given(cfg.CommentIn) {
+		if slug = strings.ToLower(slug); c.CanAct(slug) {
+			return nil, fmt.Errorf("%s is in both ActIn and CommentIn, or there twice", slug)
+		}
+		c.commentIn = append(c.commentIn, slug)
+	}
 	for _, target := range given(cfg.MergeInto) {
 		slug, branch, _ := strings.Cut(target, ":")
-		if slug = strings.ToLower(slug); branch == "" || !c.CanAct(slug) {
+		if slug = strings.ToLower(slug); branch == "" || !slices.Contains(c.actIn, slug) {
 			return nil, fmt.Errorf("MergeInto %q must be owner/repo:branch of a repository in ActIn", target)
 		}
 		c.mergeInto = append(c.mergeInto, slug+":"+branch)
@@ -100,8 +110,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 			return nil, err
 		}
 	}
-	if len(c.actIn) > 0 && c.slug == "" {
-		return nil, errors.New("ActIn needs GitHub App credentials with a slug")
+	if len(c.actIn)+len(c.commentIn) > 0 && c.slug == "" {
+		return nil, errors.New("ActIn and CommentIn need GitHub App credentials with a slug")
 	}
 	client := func(through http.RoundTripper) *gh.Client {
 		out := gh.NewClient(&http.Client{Timeout: 30 * time.Second, Transport: through})
@@ -109,7 +119,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return out
 	}
 	c.gh = client(cached(login))
-	c.writeGH = client(&actGuardTransport{repos: c.actIn, merge: c.mergeInto, runIn: c.runIn, next: login})
+	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }
 
