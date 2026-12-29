@@ -12,6 +12,8 @@ Of what merging would make worse, hold the merge only for findings where you wou
 
 What you made happen by running the code is no longer something that "could" happen. If merging makes someone lose or spoils what they made or paid for, opens a hole, or breaks what people here ordinarily do, hold the merge even if it is not frequent: the author can fix it now in one round, and after the merge a user has to find it first. What used to work in an unusual setup and now stops with an error, with nothing lost, holds the merge only if that is worse than what this change repairs.
 
+Check what an interruption leaves behind. However rare the trigger, hold the merge if normal use now keeps failing across retries and restarts with no clear way to recover.
+
 Keep everything else as non-blocking. Drop a finding only if it is wrong.
 
 Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you?
