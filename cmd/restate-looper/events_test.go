@@ -317,6 +317,13 @@ func (f *fakeChanges) Changed(_ context.Context, _ string, since time.Time, each
 	return nil
 }
 
+func (f *fakeChanges) Said(ctx context.Context, slug string, number int, each func(string, json.RawMessage) error) error {
+	if err := each("issue", json.RawMessage(fmt.Sprintf(`{"number":%d,"title":"T","state":"open","pull_request":{}}`, number))); err != nil {
+		return err
+	}
+	return f.Changed(ctx, slug, time.Time{}, each)
+}
+
 func (f *fakeChanges) Reviews(_ context.Context, _ string, _ int, each func(json.RawMessage) error) error {
 	for _, it := range f.reviews {
 		if err := each(json.RawMessage(it)); err != nil {
@@ -331,6 +338,9 @@ func TestHear(t *testing.T) {
 	t.Parallel()
 	c, woken := newTestChannel(t)
 	at := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	if _, err := c.Receive("pull_request", "opened", []byte(`{"action":"opened","sender":{"login":"ann"},"pull_request":{"number":3,"title":"T","html_url":"https://x/pull/3"},"repository":{"full_name":"nexu-io/looper"}}`), at); err != nil {
+		t.Fatal(err)
+	}
 	for i, body := range []string{
 		`"comment":{"id":1,"body":"drafted","path":"a.go","line":2,"created_at":"2026-01-05T00:00:00Z","user":{"login":"ann"}}`,
 		`"review":{"id":2,"state":"commented","body":"fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}`,
@@ -358,13 +368,13 @@ func TestHear(t *testing.T) {
 		}
 		return factsOf(t, c, 3)
 	}
-	if got := hear(); len(got) != 2 || len(*woken) != 0 {
+	if got := hear(); len(got) != 3 || len(*woken) != 0 {
 		t.Fatal(got, *woken)
 	}
 	src.reviews = append(src.reviews, `{"id":4,"state":"COMMENTED","body":"please wait","submitted_at":"2026-01-05T00:02:00Z","user":{"login":"bob"}}`)
 	src.items = append(src.items, [2]string{"comment", `{"id":5,"body":"me too","issue_url":"https://x/issues/3","created_at":"2026-01-05T00:03:00Z","updated_at":"2026-01-05T00:03:00Z","user":{"login":"ann"}}`})
 	hear()
-	if got := hear(); len(got) != 4 || len(*woken) != 2 {
+	if got := hear(); len(got) != 5 || len(*woken) != 2 {
 		t.Fatal(got, *woken)
 	}
 	// Somebody rewrites a review, and its event comes after we have read it.
@@ -373,7 +383,7 @@ func TestHear(t *testing.T) {
 	if _, err := c.Receive("pull_request_review", "late", []byte(`{"action":"edited","sender":{"login":"ann"},"pull_request":{"number":3},"repository":{"full_name":"nexu-io/looper"},"review":{"id":2,"state":"commented","body":"not fine","submitted_at":"2026-01-05T00:01:00Z","user":{"login":"ann"}}}`), at); err != nil {
 		t.Fatal(err)
 	}
-	if got := hear(); len(got) != 5 || len(*woken) != 3 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return f.Kind == "review-edited" && strings.HasSuffix(f.Text, "not fine") }) {
+	if got := hear(); len(got) != 6 || len(*woken) != 3 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return f.Kind == "review-edited" && strings.HasSuffix(f.Text, "not fine") }) {
 		t.Fatal(got, *woken)
 	}
 	// Words that were taken back come again. Its event, late, says nothing new.
@@ -385,7 +395,7 @@ func TestHear(t *testing.T) {
 	if _, err := c.Receive("pull_request_review", "again", []byte(`{"action":"edited","sender":{"login":"ann"},"pull_request":{"number":3},"repository":{"full_name":"nexu-io/looper"},"review":`+again+`}`), at); err != nil {
 		t.Fatal(err)
 	}
-	if got := hear(); len(got) != 7 || len(*woken) != 5 || !strings.HasSuffix(got[6].Text, "\nnot fine") {
+	if got := hear(); len(got) != 8 || len(*woken) != 5 || !strings.HasSuffix(got[7].Text, "\nnot fine") {
 		t.Fatal(got, *woken)
 	}
 }

@@ -160,6 +160,7 @@ func TestBranchCatchUp(t *testing.T) {
 	const old = `"2023-01-01T00:00:00Z"`
 	now := time.Now().UTC()
 	var round atomic.Int32
+	var hearing atomic.Bool
 	var body atomic.Value
 	body.Store("does this")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -175,12 +176,23 @@ func TestBranchCatchUp(t *testing.T) {
 				w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
 				fmt.Fprintf(w, `[{"number":7,"state":"closed","base":{"ref":"release/Next"},"created_at":%s,"closed_at":%s,"merged_at":%s,"updated_at":%q}]`, old, old, old, now.Format(time.RFC3339))
 			case "2":
+				w.Header().Set("Link", `<https://x/?page=3>; rel="next"`)
 				if round.Load() == 0 {
 					fmt.Fprint(w, "[]")
 					return
 				}
+				if hearing.Load() {
+					t.Error("one pull request is no reason to list all")
+				}
 				fmt.Fprintf(w, `[{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q},{"number":10,"base":{"ref":"release/Next"},"updated_at":%s}]`, body.Load(), old, now.Format(time.RFC3339), old)
+			case "3":
+				if round.Load() > 0 {
+					t.Error("read on after the first old one")
+				}
+				fmt.Fprint(w, "[]")
 			}
+		case "pulls/9":
+			fmt.Fprintf(w, `{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q}`, body.Load(), old, now.Format(time.RFC3339))
 		case "issues/7/comments", "issues/9/comments":
 			fmt.Fprintf(w, `[{"id":11,"issue_url":%q,"body":"comment","created_at":%s}]`, strings.TrimSuffix(path, "/comments"), old)
 		case "pulls/7/comments", "pulls/9/comments":
@@ -214,6 +226,7 @@ func TestBranchCatchUp(t *testing.T) {
 	}
 	*wake = nil
 	catchUp()
+	hearing.Store(true)
 	if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -261,6 +274,10 @@ func (h *history) Changed(_ context.Context, slug string, since time.Time, each 
 			}
 		}
 	}
+	return nil
+}
+
+func (*history) Said(context.Context, string, int, func(string, json.RawMessage) error) error {
 	return nil
 }
 

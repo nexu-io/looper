@@ -35,22 +35,43 @@ func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each
 }
 
 func (c *Client) changedInto(ctx context.Context, slug, base string, since time.Time, each func(what string, raw json.RawMessage) error) error {
-	return c.each(ctx, slug, "pulls?state=all&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) error {
+	// GitHub cannot leave out the old ones, but it can list them last.
+	return c.until(ctx, slug, "pulls?state=all&sort=updated&direction=desc&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) (old bool, err error) {
 		var pr gh.PullRequest
-		if err := json.Unmarshal(raw, &pr); err != nil || pr.GetUpdatedAt().Before(since) { // GitHub cannot leave these out
+		err = json.Unmarshal(raw, &pr)
+		return pr.GetUpdatedAt().Before(since), err
+	}, func(raw json.RawMessage) error {
+		var pr gh.PullRequest
+		if err := json.Unmarshal(raw, &pr); err != nil {
 			return err
 		}
-		if err := each("issue", raw); err != nil {
-			return err
-		}
-		for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
-			path := fmt.Sprintf("%s/%d/comments?", list.path, pr.GetNumber())
-			if err := c.each(ctx, slug, path, func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.said(ctx, slug, pr.GetNumber(), raw, each)
 	})
+}
+
+// Said passes on one pull request and every comment there, like Changed.
+func (c *Client) Said(ctx context.Context, slug string, number int, each func(what string, raw json.RawMessage) error) error {
+	req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d", slug, number), nil)
+	if err != nil {
+		return err
+	}
+	var raw json.RawMessage
+	if _, err := c.writeGH.Do(ctx, req, &raw); err != nil {
+		return fmt.Errorf("get %s#%d: %w", slug, number, err)
+	}
+	return c.said(ctx, slug, number, raw, each)
+}
+
+func (c *Client) said(ctx context.Context, slug string, number int, pr json.RawMessage, each func(what string, raw json.RawMessage) error) error {
+	if err := each("issue", pr); err != nil {
+		return err
+	}
+	for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
+		if err := c.each(ctx, slug, fmt.Sprintf("%s/%d/comments?", list.path, number), func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Reviews passes on every review of a pull request.
@@ -94,13 +115,28 @@ func (c *Client) WhyFailed(ctx context.Context, slug string, check int64) (strin
 
 // each reads a list without the cache, which would keep every one of these addresses forever.
 func (c *Client) each(ctx context.Context, slug, path string, each func(raw json.RawMessage) error) error {
+	return c.until(ctx, slug, path, func(json.RawMessage) (bool, error) { return false, nil }, each)
+}
+
+// until is each up to the first item that is old.
+func (c *Client) until(ctx context.Context, slug, path string, old func(raw json.RawMessage) (bool, error), each func(raw json.RawMessage) error) error {
 	all, err := pages(math.MaxInt, func(at gh.ListOptions) (items []json.RawMessage, resp *gh.Response, err error) {
 		req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/%sper_page=100&page=%d", slug, path, at.Page), nil)
 		if err != nil {
 			return nil, nil, err
 		}
-		resp, err = c.writeGH.Do(ctx, req, &items)
-		return items, resp, err
+		if resp, err = c.writeGH.Do(ctx, req, &items); err != nil {
+			return nil, resp, err
+		}
+		for i, raw := range items {
+			if done, err := old(raw); err != nil {
+				return nil, resp, err
+			} else if done {
+				items, resp.NextPage = items[:i], 0
+				break
+			}
+		}
+		return items, resp, nil
 	})
 	if err != nil {
 		return err
