@@ -410,7 +410,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 }
 
 // Hear reads what was said lately about one pull request, before a step that rests on nobody objecting.
-// Events can be late.
+// Events can be late. The reviews come last, as most objections are there and the lists can be long.
 func (c *channel) Hear(ctx context.Context, source changeSource, m ledger.Matter, since time.Time) error {
 	_, err := c.changes(ctx, source, m.Repo, since, func(ledger.Fact) bool { return false }, func(each func(string, json.RawMessage) error) error {
 		return source.Said(ctx, m.Repo, m.Number, each)

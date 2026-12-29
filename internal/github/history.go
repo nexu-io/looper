@@ -45,12 +45,18 @@ func (c *Client) changedInto(ctx context.Context, slug, base string, since time.
 		if err := json.Unmarshal(raw, &pr); err != nil {
 			return err
 		}
-		return c.said(ctx, slug, pr.GetNumber(), raw, each)
+		if err := each("issue", raw); err != nil {
+			return err
+		}
+		return c.comments(ctx, slug, pr.GetNumber(), each)
 	})
 }
 
-// Said passes on one pull request and every comment there, like Changed.
+// Said passes on every comment on one pull request and then the pull request, like Changed.
 func (c *Client) Said(ctx context.Context, slug string, number int, each func(what string, raw json.RawMessage) error) error {
+	if err := c.comments(ctx, slug, number, each); err != nil {
+		return err
+	}
 	req, err := c.writeGH.NewRequest(http.MethodGet, fmt.Sprintf("repos/%s/pulls/%d", slug, number), nil)
 	if err != nil {
 		return err
@@ -59,13 +65,10 @@ func (c *Client) Said(ctx context.Context, slug string, number int, each func(wh
 	if _, err := c.writeGH.Do(ctx, req, &raw); err != nil {
 		return fmt.Errorf("get %s#%d: %w", slug, number, err)
 	}
-	return c.said(ctx, slug, number, raw, each)
+	return each("issue", raw)
 }
 
-func (c *Client) said(ctx context.Context, slug string, number int, pr json.RawMessage, each func(what string, raw json.RawMessage) error) error {
-	if err := each("issue", pr); err != nil {
-		return err
-	}
+func (c *Client) comments(ctx context.Context, slug string, number int, each func(what string, raw json.RawMessage) error) error {
 	for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
 		if err := c.each(ctx, slug, fmt.Sprintf("%s/%d/comments?", list.path, number), func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
 			return err

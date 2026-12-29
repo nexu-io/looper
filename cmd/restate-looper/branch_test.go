@@ -249,6 +249,49 @@ func TestBranchCatchUp(t *testing.T) {
 	}
 }
 
+// Somebody objects in a review while GitHub still lists the comments.
+func TestHearReadsReviewsLast(t *testing.T) {
+	for _, base := range []string{"", "next"} {
+		for _, slow := range []string{"issues/9/comments", "pulls/9/comments"} {
+			t.Run(base+" "+slow, func(t *testing.T) {
+				c, wake := newTestChannel(t)
+				c.repos[slug] = base
+				now := time.Now().UTC().Format(time.RFC3339)
+				var waits atomic.Bool
+				var reads atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					reads.Add(1)
+					switch path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/"); {
+					case path == "pulls/9":
+						fmt.Fprintf(w, `{"number":9,"title":"T","state":"open","base":{"ref":"next"},"pull_request":{},"created_at":%q,"updated_at":%[1]q}`, now)
+					case path == "pulls/9/reviews" && waits.Load():
+						fmt.Fprintf(w, `[{"id":13,"state":"COMMENTED","body":"wait","submitted_at":%q,"user":{"login":"ann"}}]`, now)
+					case path == slow && r.URL.Query().Get("page") == "1":
+						w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
+						fmt.Fprint(w, "[]")
+					case path == slow:
+						waits.Store(true)
+						fmt.Fprint(w, "[]")
+					default:
+						fmt.Fprint(w, "[]")
+					}
+				}))
+				defer srv.Close()
+				client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL, Bases: c.repos})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, time.Now().Add(-time.Hour)); err != nil {
+					t.Fatal(err)
+				}
+				if got := factsOf(t, c, 9); len(*wake) == 0 || !slices.ContainsFunc(got, func(f ledger.Fact) bool { return strings.HasSuffix(f.Text, "wait") }) || reads.Load() != 5 {
+					t.Fatal(got, reads.Load())
+				}
+			})
+		}
+	}
+}
+
 // history is a repository with an old pull request into each branch, listed as GitHub does.
 type history struct {
 	c     *channel
