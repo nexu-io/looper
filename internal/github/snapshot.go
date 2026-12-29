@@ -527,7 +527,7 @@ type Status struct {
 	Author     string
 	From       string // owner/repo:branch it comes from
 	Conflict   bool   // it does not go together with Base
-	Shared     bool   // its author lets maintainers push to it
+	Shared     bool   // others may push to it: its author lets maintainers, or it is an unprotected branch of the repository
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
@@ -542,11 +542,20 @@ func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s 
 	if err != nil {
 		return s, fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	return Status{
+	s = Status{
 		Open: pr.GetState() == "open", Pull: true, Draft: pr.GetDraft(),
 		Head: pr.GetHead().GetSHA(), Base: pr.GetBase().GetRef(), Author: pr.GetUser().GetLogin(),
 		From: pr.GetHead().GetRepo().GetFullName() + ":" + pr.GetHead().GetRef(), Conflict: pr.GetMergeableState() == "dirty", Shared: pr.GetMaintainerCanModify(),
-	}, nil
+	}
+	// GitHub only asks the author that about a fork. In the repository itself it says which branches are not one person's.
+	if s.Open && strings.EqualFold(pr.GetHead().GetRepo().GetFullName(), owner+"/"+repo) {
+		b, _, err := c.gh.Repositories.GetBranch(ctx, owner, repo, pr.GetHead().GetRef(), 1)
+		if err != nil {
+			return s, fmt.Errorf("get branch %s: %w", pr.GetHead().GetRef(), err)
+		}
+		s.Shared = !b.GetProtected()
+	}
+	return s, nil
 }
 
 // Permission returns login's permission on the repo: admin, write, read or none.

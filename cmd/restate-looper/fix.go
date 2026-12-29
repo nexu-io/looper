@@ -20,8 +20,8 @@ import (
 	"restate-looper/internal/loop"
 )
 
-// mayFix is about open issues, pull requests that the fixer opened itself, and those of others that let
-// maintainers push. When to touch somebody else's is for the model and the goals.
+// mayFix is about open issues, pull requests that the fixer opened itself, and those of others that
+// may be pushed to. When to touch somebody else's is for the model and the goals.
 func (w world) mayFix(slug string, now ghclient.Status) bool {
 	into := w.fixIn[strings.ToLower(slug)]
 	return now.Open && into != "" && (!now.Pull || w.fixer.Issue(slug, now) != 0 || now.Shared && now.Base == into)
