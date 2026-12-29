@@ -152,6 +152,7 @@ func (f *Fixer) Offer(ctx context.Context, slug, branch, message string) (string
 	owner, repo, _ := strings.Cut(slug, "/")
 	base := f.into[strings.ToLower(slug)]
 	title, body, _ := strings.Cut(message, "\n\n")
+	body = clip(body, 65_000) // GitHub takes 65536 characters; the commit keeps them all
 	pr, _, err := f.gh.PullRequests.Create(ctx, owner, repo, &gh.NewPullRequest{Title: &title, Head: &branch, Base: &base, Body: &body})
 	if err != nil {
 		return "", fmt.Errorf("the branch %s is there, but not its pull request; asking for the fix again only opens it: %w", branch, err)

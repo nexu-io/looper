@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -231,6 +232,77 @@ func TestBranchCatchUp(t *testing.T) {
 		if !slices.Equal(kinds, want) {
 			t.Fatal(n, kinds)
 		}
+	}
+}
+
+// history is a repository with an old pull request into each branch, listed as GitHub does.
+type history struct {
+	c     *channel
+	since []time.Time
+}
+
+func (h *history) Changed(_ context.Context, slug string, since time.Time, each func(string, json.RawMessage) error) error {
+	h.since = append(h.since, since)
+	at := time.Now().AddDate(0, 0, -30).UTC().Truncate(time.Second)
+	if at.Before(since) {
+		return nil
+	}
+	for i, base := range []string{"main", "next", "release/a+b"} {
+		if only := h.c.repos[slug]; only != "" && only != base {
+			continue
+		}
+		for what, raw := range map[string]string{
+			"issue":   `{"number":%d,"title":"Old","state":"open","created_at":%q,"updated_at":%[2]q,"pull_request":{}}`,
+			"comment": `{"id":5,"issue_url":"https://x/issues/%d","body":"wait","created_at":%q,"updated_at":%[2]q}`,
+		} {
+			if err := each(what, fmt.Appendf(nil, raw, i+1, at.Format(time.RFC3339))); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (*history) Reviews(context.Context, string, int, func(json.RawMessage) error) error { return nil }
+
+func TestAnotherBranchHasAHistoryToo(t *testing.T) {
+	for _, way := range [][]string{{"main", "next"}, {"main", "release/a+b"}, {"main", ""}, {"", "main"}, {"main", "next", "main"}} {
+		t.Run(strings.Join(way, " then "), func(t *testing.T) {
+			c, wake := newTestChannel(t)
+			src := &history{c: c}
+			facts := func(c *channel) (out []string) {
+				for n := 1; n < 4; n++ {
+					for _, f := range factsOf(t, c, n) {
+						out = append(out, fmt.Sprint(n, f.Kind, f.ID, f.Quiet))
+					}
+				}
+				slices.Sort(out)
+				return out
+			}
+			want := map[string]bool{}
+			for _, base := range way {
+				c.repos[slug] = base
+				for range 2 {
+					if err := c.CatchUp(t.Context(), src, slug, time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if last := src.since[len(src.since)-2:]; !last[0].IsZero() || last[1].IsZero() {
+					t.Fatal("the whole history is read once for each: ", last)
+				}
+				fresh, _ := newTestChannel(t)
+				fresh.repos[slug] = base
+				if err := fresh.CatchUp(t.Context(), &history{c: fresh}, slug, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range facts(fresh) {
+					want[f] = true
+				}
+			}
+			if got := facts(c); len(want) == 0 || !slices.Equal(got, slices.Sorted(maps.Keys(want))) || len(*wake) != 0 {
+				t.Fatal(got, want, *wake)
+			}
+		})
 	}
 }
 
