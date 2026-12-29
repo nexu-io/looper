@@ -371,24 +371,3 @@ func TestBranchQueue(t *testing.T) {
 		t.Fatal(ok, err, pushed, *wake)
 	}
 }
-
-// A push is told before it is written down, so that it is told again if that failed.
-func TestBranchPushToAPullRequest(t *testing.T) {
-	c, _ := newTestChannel(t)
-	c.repos[slug] = "next"
-	var fail error
-	told := 0
-	c.moved = func(_ string, number int) error { told += number; return fail }
-	body := fmt.Appendf(nil, `{"action":"synchronize","repository":{"full_name":%q},"pull_request":{"number":7,"base":{"ref":"next"}}}`, slug)
-	fail = errors.New("GitHub is down")
-	if _, err := c.Receive("pull_request", "x", body, time.Now()); !errors.Is(err, fail) || len(factsOf(t, c, 7)) != 0 {
-		t.Fatal(err)
-	}
-	fail = nil
-	if ok, err := c.Receive("pull_request", "x", body, time.Now()); !ok || err != nil || told != 14 || len(factsOf(t, c, 7)) != 1 {
-		t.Fatal(ok, err, told)
-	}
-	if _, err := c.Receive("pull_request", "y", []byte(strings.Replace(string(body), `"next"`, `"main"`, 1)), time.Now()); err != nil || told != 14 {
-		t.Fatal(err, told)
-	}
-}

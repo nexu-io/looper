@@ -33,7 +33,6 @@ type channel struct {
 	runIn  string                                        // lowercase owner/repo where reviews run code, on a branch of its own
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
-	moved  func(repo string, number int) error            // told about every push to a pull request
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
 	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
 }
@@ -263,11 +262,6 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	}
 	if event == "push" && c.pushed != nil {
 		if err := c.pushed(repo, p.Ref, p.After, p.Sender.Login); err != nil {
-			return false, err
-		}
-	}
-	if p.PullRequest != nil && p.Action == "synchronize" && c.moved != nil {
-		if err := c.moved(repo, p.PullRequest.Number); err != nil {
 			return false, err
 		}
 	}

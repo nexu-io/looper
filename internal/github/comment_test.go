@@ -3,7 +3,6 @@ package github
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -182,39 +181,16 @@ func TestApproveWithoutMerging(t *testing.T) {
 	}
 }
 
-func TestApprovalsOfOlderCommitsAreTakenBack(t *testing.T) {
-	var writes []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch path := strings.TrimPrefix(r.URL.Path, "/repos/o/r/"); {
-		case strings.HasSuffix(path, "installation"):
-			fmt.Fprint(w, `{"id":1}`)
-		case strings.HasSuffix(path, "/access_tokens"):
-			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, `{"token":"t","expires_at":"2099-01-01T00:00:00Z"}`)
-		case r.Method != http.MethodGet:
-			writes = append(writes, r.Method+" "+path)
-			fmt.Fprint(w, `{}`)
-		case path == "pulls/7":
-			fmt.Fprint(w, `{"number":7,"head":{"sha":"new"}}`)
-		case path == "pulls/7/reviews":
-			fmt.Fprint(w, `[{"id":1,"state":"APPROVED","commit_id":"old","user":{"login":"bot[bot]"}},{"id":2,"state":"APPROVED","commit_id":"old","user":{"login":"ann"}},
-				{"id":3,"state":"COMMENTED","commit_id":"old","user":{"login":"bot[bot]"}},{"id":4,"state":"APPROVED","commit_id":"new","user":{"login":"bot[bot]"}}]`)
-		default:
-			t.Error("unexpected", r.URL)
-		}
-	}))
-	defer srv.Close()
-	app := &App{ID: 1, Slug: "bot", PEM: generateTestRSAKeyPEM(t)}
-	for _, tc := range []struct {
-		into []string
-		want []string
-	}{{nil, nil}, {[]string{"o/r:next"}, []string{"PUT pulls/7/reviews/1/dismissals"}}} {
-		c, err := NewClient(ClientConfig{App: app, BaseURL: srv.URL, CommentIn: []string{"o/r"}, ApproveInto: tc.into})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := c.Outdated(t.Context(), "o/r", 7); err != nil || !slices.Equal(writes, tc.want) {
-			t.Fatal(err, writes)
+// It may take back an approval, but not lift an objection it made when it could still do more here.
+func TestOnlyApprovalsAreDismissed(t *testing.T) {
+	for state, want := range map[string]error{"APPROVED": nil, "CHANGES_REQUESTED": ErrRefused} {
+		h, c := commentsOnly(t)
+		c.approveInto = []string{"o/r:main"}
+		c.writeGH.Client().Transport.(*actGuardTransport).approve = c.approveInto
+		h.reads["pulls/7/reviews/30"] = `{"id":30,"state":"` + state + `","user":{"login":"bot[bot]"},"pull_request_url":"https://x/repos/o/r/pulls/7"}`
+		r := &Request{Method: "PUT", Path: "pulls/7/reviews/30/dismissals", Fields: `{"message":"it breaks"}`}
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", r); !errors.Is(err, want) || (len(h.writes) == 1) != (want == nil) {
+			t.Error(state, err, h.writes)
 		}
 	}
 }

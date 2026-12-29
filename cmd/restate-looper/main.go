@@ -205,13 +205,6 @@ func runServe(args []string) (err error) {
 		}
 		return err
 	}
-	ch.moved = func(repo string, number int) error {
-		err := client.Outdated(ctx, repo, number)
-		if ghclient.Final(err) { // asking again would hold up every other event
-			err = fmt.Errorf("%w: %w", errBadEvent, err)
-		}
-		return err
-	}
 	ch.why = func(repo string, check int64) (string, error) {
 		why, err := client.WhyFailed(ctx, repo, check)
 		if ghclient.Final(err) { // the failure itself still counts

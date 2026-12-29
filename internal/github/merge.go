@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	gh "github.com/google/go-github/v68/github"
@@ -232,28 +231,4 @@ func Final(err error) bool {
 	return errors.Is(err, ErrWriteBlocked) || errors.Is(err, ErrRefused) || errors.As(err, &refused) && slices.Contains([]int{
 		http.StatusForbidden, http.StatusNotFound, http.StatusNotAcceptable, http.StatusGone, http.StatusUnprocessableEntity,
 	}, refused.Response.StatusCode)
-}
-
-// Outdated takes back what Looper approved before the current commit, where it only approves: GitHub
-// may count that for the new commit too, and nothing else holds the merge.
-func (c *Client) Outdated(ctx context.Context, slug string, number int) error {
-	if !anyIn(c.approveInto, strings.ToLower(slug)) {
-		return nil
-	}
-	owner, repo, _ := strings.Cut(slug, "/")
-	pr, _, err := c.writeGH.PullRequests.Get(ctx, owner, repo, number)
-	if err != nil {
-		return err
-	}
-	return c.each(ctx, slug, fmt.Sprintf("pulls/%d/reviews?", number), func(raw json.RawMessage) error {
-		var r gh.PullRequestReview
-		if err := json.Unmarshal(raw, &r); err != nil {
-			return err
-		}
-		if r.GetState() != "APPROVED" || r.GetUser().GetLogin() != c.Login() || r.GetCommitID() == pr.GetHead().GetSHA() {
-			return nil
-		}
-		_, _, err := c.writeGH.PullRequests.DismissReview(ctx, owner, repo, number, r.GetID(), &gh.PullRequestReviewDismissalRequest{Message: gh.Ptr("New commits arrived after this approval.")})
-		return err
-	})
 }

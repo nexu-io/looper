@@ -157,6 +157,14 @@ func (p *call) own(ctx context.Context) error {
 	return p.ofThis(ctx)
 }
 
+// ownReview also keeps an objection standing where Looper can only approve.
+func (p *call) ownReview(ctx context.Context) error {
+	if it, _ := p.was[0].(map[string]any); p.OnlyComments(p.owner+"/"+p.repo) && it["state"] != "APPROVED" {
+		return fmt.Errorf("%w: %s is not an approval", ErrRefused, p.vars["id"])
+	}
+	return p.own(ctx)
+}
+
 // ownRun wants a check of exactly this pull request. Other branches can have the same commit, and
 // a push of it can deploy or release.
 func (p *call) ownRun(ctx context.Context) error {
