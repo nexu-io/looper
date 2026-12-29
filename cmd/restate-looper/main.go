@@ -74,7 +74,7 @@ func runServe(args []string) (err error) {
 	shadow := fs.Bool("shadow", true, "Kept for older start commands; there is no other mode")
 	actIn := fs.String("act-in", "", "Comma-separated owner/repo where Looper may make every request in internal/github/rules.go; elsewhere it only reads")
 	commentIn := fs.String("comment-in", "", "Comma-separated owner/repo where Looper may only comment, also as a review that neither approves nor requests changes")
-	approveInto := fs.String("approve-into", "", "Comma-separated owner/repo:branch of repositories in --comment-in where Looper may also approve pull requests; people merge them")
+	approveInto := fs.String("approve-into", "", "Comma-separated owner/repo:branch of repositories in --act-in or --comment-in where Looper may approve pull requests; people merge them")
 	mergeInto := fs.String("merge-into", "", "Comma-separated owner/repo:branch where Looper may approve and merge pull requests, through the merge queue only")
 	peopleDecide := fs.String("people-decide", "", "Comma-separated owner/repo:path of files or folders; a pull request that changes one is merged only after a person agrees")
 	runIn := fs.String("run-in", "", "owner/repo whose branch run-code has the workflow that runs the code of pull requests for reviews, in public; without it reviews only read")
