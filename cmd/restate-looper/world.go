@@ -211,7 +211,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
 				if runCode {
 					req.Run = func(ctx context.Context, script string) (string, error) {
-						out, err := client.RunCode(ctx, req.Repo, req.HeadSHA, req.BaseRef, script)
+						out, err := client.RunCode(ctx, req.Repo, req.PRNumber, req.HeadSHA, req.BaseRef, script)
 						fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
 						return out, err
 					}

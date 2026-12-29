@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
 	"time"
+
+	gh "github.com/google/go-github/v68/github"
 )
 
 // RunCode is a branch with one workflow, .github/workflows/run-code.yml, and nothing else. It gets
@@ -30,43 +33,100 @@ var colors = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 // RunCode runs a script against one commit on a machine of GitHub's that is thrown away afterwards,
 // and returns what it printed and how it ended.
-func (c *Client) RunCode(ctx context.Context, slug, commit, base, script string) (string, error) {
+func (c *Client) RunCode(ctx context.Context, slug string, number int, commit, base, script string) (string, error) {
 	if c.runIn == "" {
 		return "", errors.New("no repository to run code in")
 	}
 	owner, repo, _ := strings.Cut(c.runIn, "/")
-	req, err := c.writeGH.NewRequest(http.MethodPost, fmt.Sprintf("repos/%s/%s", c.runIn, runCodePath), map[string]any{
-		"ref": RunCode, "return_run_details": true,
-		"inputs": map[string]string{"repository": slug, "commit": commit, "base": base, "script": script},
-	})
-	if err != nil {
-		return "", err
-	}
-	var started struct {
-		ID int64 `json:"workflow_run_id"`
-	}
-	if _, err := c.writeGH.Do(ctx, req, &started); err != nil {
-		return "", fmt.Errorf("start a machine: %w", err)
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(c.runPoll):
+	for attempt := 1; attempt <= 2; attempt++ {
+		req, err := c.writeGH.NewRequest(http.MethodPost, fmt.Sprintf("repos/%s/%s", c.runIn, runCodePath), map[string]any{
+			"ref": RunCode, "return_run_details": true,
+			"inputs": map[string]string{"repository": slug, "commit": commit, "base": base, "script": script},
+		})
+		if err != nil {
+			return "", err
 		}
-		jobs, _, err := c.writeGH.Actions.ListWorkflowJobs(ctx, owner, repo, started.ID, nil)
+		var started struct {
+			ID int64 `json:"workflow_run_id"`
+		}
+		if _, err := c.writeGH.Do(ctx, req, &started); err != nil {
+			return "", fmt.Errorf("start a machine: %w", err)
+		}
+		if started.ID <= 0 {
+			return "", errors.New("dispatch returned no run ID")
+		}
+		fmt.Printf("[run] %s#%d: %s run %d (attempt %d)\n", slug, number, c.runIn, started.ID, attempt)
+		job, err := c.waitJob(ctx, owner, repo, started.ID)
 		if err != nil {
 			return "", fmt.Errorf("look at run %d: %w", started.ID, err)
 		}
-		if len(jobs.Jobs) == 0 || jobs.Jobs[0].GetStatus() != "completed" {
+		if job == nil {
+			// Only this dispatch response grants permission to cancel that run.
+			stop := context.WithValue(ctx, cancelRunKey{}, started.ID)
+			resp, err := c.writeGH.Actions.CancelWorkflowRunByID(stop, owner, repo, started.ID)
+			if err != nil && (resp == nil || resp.StatusCode != http.StatusAccepted) {
+				fmt.Printf("[run] %s#%d: could not cancel run %d: %v\n", slug, number, started.ID, err)
+			}
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			continue
 		}
-		job := jobs.Jobs[0]
-		out, err := c.jobLog(ctx, c.runIn, job.GetID())
+		out, err := readRun(ctx, func(ctx context.Context) (string, error) { return c.jobLog(ctx, c.runIn, job.GetID()) })
 		if err != nil {
 			return "", fmt.Errorf("read the output of run %d: %w", started.ID, err)
 		}
 		return printed(out) + "\n[ended: " + job.GetConclusion() + "]", nil
+	}
+	return "", errors.New("GitHub did not start the script in either attempt. This provides no evidence about the code")
+}
+
+// waitJob returns nil without an error only if GitHub still has no machine for us.
+// Even a queued job can have a started_at timestamp.
+func (c *Client) waitJob(ctx context.Context, owner, repo string, id int64) (*gh.WorkflowJob, error) {
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(c.runPoll):
+		}
+		jobs, err := readRun(ctx, func(ctx context.Context) (*gh.Jobs, error) {
+			jobs, _, err := c.writeGH.Actions.ListWorkflowJobs(ctx, owner, repo, id, nil)
+			return jobs, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(jobs.Jobs) > 0 {
+			switch jobs.Jobs[0].GetStatus() {
+			case "completed":
+				return jobs.Jobs[0], nil
+			case "in_progress":
+				deadline = time.Time{}
+			}
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return nil, nil
+		}
+	}
+}
+
+// Retry only reads. A lost dispatch response may already have started a machine.
+func readRun[T any](ctx context.Context, read func(context.Context) (T, error)) (T, error) {
+	for attempt := 1; ; attempt++ {
+		request, cancel := context.WithTimeout(ctx, 30*time.Second)
+		v, err := read(request)
+		cancel()
+		var network net.Error
+		if err == nil || attempt == 3 || !(errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return v, err
+		}
+		select {
+		case <-ctx.Done():
+			return v, ctx.Err()
+		case <-time.After(time.Duration(attempt) * time.Second):
+		}
 	}
 }
 

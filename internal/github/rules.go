@@ -307,6 +307,8 @@ type actGuardTransport struct {
 	next  http.RoundTripper
 }
 
+type cancelRunKey struct{}
+
 var requestPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/(.+)$`)
 
 func (t *actGuardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -327,7 +329,10 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 	}
 	slug = strings.ToLower(slug)
 	mayMerge := slices.ContainsFunc(t.merge, func(b string) bool { return strings.HasPrefix(b, slug+":") })
+	cancelID, _ := req.Context().Value(cancelRunKey{}).(int64)
 	switch {
+	case cancelID > 0:
+		return req.Method == http.MethodPost && slug == t.runIn && path == fmt.Sprintf("actions/runs/%d/cancel", cancelID)
 	case path == runCodePath: // only on the branch that has nothing to take
 		return req.Method == http.MethodPost && slug == t.runIn && in.Ref == RunCode
 	case !slices.Contains(t.repos, slug):
