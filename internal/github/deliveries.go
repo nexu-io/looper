@@ -30,7 +30,7 @@ func (c *Client) ListDeliveriesSince(ctx context.Context, since time.Time) ([]De
 	var out []Delivery
 	opts := &gh.ListCursorOptions{PerPage: 100}
 	for {
-		page, resp, err := c.gh.Apps.ListHookDeliveries(ctx, opts)
+		page, resp, err := c.eventsGH.Apps.ListHookDeliveries(ctx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("list app hook deliveries: %w", err)
 		}
@@ -57,7 +57,7 @@ func (c *Client) ListDeliveriesSince(ctx context.Context, since time.Time) ([]De
 // DeliveryPayload fetches the original event body. It arrives over an App-authenticated
 // API call, so no HMAC check is needed.
 func (c *Client) DeliveryPayload(ctx context.Context, id int64) (json.RawMessage, error) {
-	d, _, err := c.gh.Apps.GetHookDelivery(ctx, id)
+	d, _, err := c.eventsGH.Apps.GetHookDelivery(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("get app hook delivery %d: %w", id, err)
 	}
