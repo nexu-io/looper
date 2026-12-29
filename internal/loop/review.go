@@ -207,26 +207,34 @@ func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
 
 const again = "-again-" // in the ID of a request to look once more at a commit that was approved
 
-// askAgain asks for one more look. One at a time is enough: when it ends in approval, lookAgain finds
+// askAgain asks for one more look after a review that approved, if that is still the last one. One at a time is enough: when it ends in approval, lookAgain finds
 // what came up meanwhile. So a late approval never follows a hold, and no two spend the same attempt.
-func (l *Loop) askAgain(m ledger.Matter, commit string) error {
+func (l *Loop) askAgain(m ledger.Matter, approval, commit string) error {
 	l.asking.Lock()
 	defer l.asking.Unlock()
 	st, err := l.load(m)
 	if err != nil || len(st.openReviews()) > 0 {
 		return err
 	}
+	for _, e := range slices.Backward(st.entries) {
+		if e.Kind == kindReview {
+			if e.ID != approval {
+				return nil
+			}
+			break
+		}
+	}
 	return l.record(m, ledger.Fact{ID: fmt.Sprintf("%d%s%d", m.Number, again, len(st.entries)), Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
 }
 
 // lookAgain follows every review. If this one holds the pull request, approved ones with some of the
 // same commits are checked for that. If it approves, and another was held meanwhile, it is checked itself.
-func (l *Loop) lookAgain(m ledger.Matter, commit string, o *codexrpc.Opinion, knew map[string]string) error {
+func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opinion, knew map[string]string) error {
 	if approves(o) {
 		held, err := l.held(m, commit)
 		for id := range held {
 			if knew[id] == "" {
-				return l.askAgain(m, commit) // one look is enough for all of them
+				return l.askAgain(m, review, commit) // one look is enough for all of them
 			}
 		}
 		return err
@@ -244,7 +252,7 @@ func (l *Loop) lookAgain(m ledger.Matter, commit string, o *codexrpc.Opinion, kn
 		}
 		now, err := try(l, func() (State, error) { return l.World.State(l.ctx, other) })
 		if err == nil && now.Open && its.Commit == l.Review.covers(now.Head, now.Base) {
-			if err = l.askAgain(other, its.Commit); err == nil {
+			if err = l.askAgain(other, its.ID, its.Commit); err == nil {
 				err = l.Wake(other)
 			}
 		}
@@ -462,7 +470,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err := result(kindReview, string(raw)); err != nil {
 		return err
 	}
-	if err := l.lookAgain(m, asked.Commit, opinion, held); err != nil {
+	if err := l.lookAgain(m, asked.ID+".result", asked.Commit, opinion, held); err != nil {
 		l.Report(fmt.Errorf("look again after the review of %s: %w", m, err)) // the review itself is done
 	}
 	return nil

@@ -3,6 +3,7 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -125,7 +126,7 @@ func TestSecondLooksComeOneByOne(t *testing.T) {
 					if err := l.record(m, ledger.Fact{ID: fmt.Sprintf("%d-r", m.Number), Kind: kindReview, Quiet: true, Commit: commit, Text: string(raw)}); err != nil {
 						t.Fatal(err)
 					}
-					if err := l.lookAgain(m, commit, o, nil); err != nil {
+					if err := l.lookAgain(m, fmt.Sprintf("%d-r", m.Number), commit, o, nil); err != nil {
 						t.Fatal(err)
 					}
 					pass(10 * time.Second)
@@ -138,6 +139,41 @@ func TestSecondLooksComeOneByOne(t *testing.T) {
 			})
 		})
 	}
+}
+
+// GitHub answers so late that the approval it was asked about has been replaced by a hold.
+func TestAHoldIsNotLookedAtAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.shares = true
+		l, stop := f.run()
+		defer stop()
+		looks := 0
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			if looks++; looks == 2 {
+				return &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: "here too", Blocking: true}}}, 0, nil
+			}
+			return clean(), 0, nil
+		}
+		f.add(l, pr, "opened", kindOpened, "a change")
+		pass(time.Minute)
+		now, _ := f.State(t.Context(), pr)
+		first, _, err := l.reviewOf(pr, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.add(nil, ledger.Matter{Repo: "o/r", Number: 8}, "8-r", kindReview, `{"verdict":"request_changes_advisory","findings":[{"title":"x","blocking":true}]}`)
+		for range 2 { // both decided on the first review
+			if err := errors.Join(l.askAgain(pr, first.ID, first.Commit), l.Wake(pr)); err != nil {
+				t.Fatal(err)
+			}
+			pass(time.Minute)
+		}
+		if _, o, err := l.reviewOf(pr, now); err != nil || approves(o) || looks != 2 {
+			t.Fatal(o, err, looks, f.kinds(pr))
+		}
+	})
 }
 
 // A review that cannot be read stops no other pull request.

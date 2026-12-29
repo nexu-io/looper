@@ -85,6 +85,6 @@ Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<ba
 
 **When a review is finished.** The reviewer answers "would merging this now leave the repository better?", sees its own previous review, and then looks again as the maintainer (`policies/settle.md`) to decide which findings are worth holding the merge for. It says when it has seen `enough`; no round limit is involved.
 
-**When pull requests share commits.** After its own first look, the reviewer gets what other pull requests with some of the same commits are held for, and checks each point in this version. Without such a pull request nothing changes. When a review holds a pull request, approved ones that share commits with it are looked at again, for that only; until this ends the gate approves and merges none of them. Commits that the target branch already has do not count, and neither do changes to the same file.
+**When pull requests share commits.** After its own first look, the reviewer gets what other pull requests with some of the same commits are held for, and checks each point in this version. Without such a pull request nothing changes. When a review holds a pull request, approved ones that share commits with it are looked at again, for that only; until this ends the gate starts no approval or merge of them. Commits that the target branch already has do not count, and neither do changes to the same file.
 
 **Run Looper with its own `CODEX_HOME`.** Otherwise your personal Codex instructions, plugins and MCP servers become part of its judgment.
