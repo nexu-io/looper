@@ -117,7 +117,8 @@ func TestDeliveryPullerFiltersRetriesAndResumes(t *testing.T) {
 	}
 }
 
-// slowDeliveries answers only once as many are being read as may be, and never gives event 5.
+// slowDeliveries answers only once as many are being read as may be. It has no body for events 2 to 4,
+// and never gives event 7.
 type slowDeliveries struct {
 	fakeDeliveries
 	mu    sync.Mutex
@@ -137,13 +138,17 @@ func (s *slowDeliveries) DeliveryPayload(ctx context.Context, id int64) (json.Ra
 	case <-time.After(5 * time.Second):
 		return nil, errors.New("read one at a time")
 	}
-	if id == 5 {
+	if id >= 2 && id <= 4 {
+		return nil, ghclient.ErrNoPayload
+	}
+	if id == 7 {
 		return nil, errors.New("GitHub is down")
 	}
 	return s.fakeDeliveries.DeliveryPayload(ctx, id)
 }
 
-// Events are read a few at a time but recorded in order: none is passed over, and none is read twice.
+// Events are read a few at a time but recorded in order: none is passed over, and only one that failed
+// is asked for again, once a poll.
 func TestDeliveriesAreReadTogetherAndRecordedInOrder(t *testing.T) {
 	t.Parallel()
 	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
@@ -156,16 +161,16 @@ func TestDeliveriesAreReadTogetherAndRecordedInOrder(t *testing.T) {
 	for i := range int64(20) {
 		src.all = append(src.all, ghclient.Delivery{ID: i + 1, GUID: fmt.Sprint(i + 1), Event: "pull_request", RepoID: 7, DeliveredAt: t0.Add(time.Duration(i+3) * time.Minute)})
 	}
-	for i, want := range []int{4, 0, 0} {
+	for i, want := range []int{3, 0, 0} {
 		if n, err := p.Poll(t.Context(), t0.Add(time.Hour)); err == nil || n != want {
 			t.Fatalf("poll %d: n=%d err=%v", i, n, err)
 		}
 	}
-	if !p.cursor.Equal(src.all[3].DeliveredAt) || len(factsOf(t, c, 6)) != 0 {
+	if !p.cursor.Equal(src.all[5].DeliveredAt) || len(factsOf(t, c, 8)) != 0 {
 		t.Fatalf("went past the event that could not be read, to %s", p.cursor)
 	}
 	for id, n := range src.asked {
-		if id > 12 || id != 5 && n != 1 || id == 5 && n != 4 { // with the others, then once a poll
+		if want := map[bool]int{true: 3, false: 1}[id == 7]; n != want || id > 14 {
 			t.Errorf("event %d was asked for %d times", id, n)
 		}
 	}

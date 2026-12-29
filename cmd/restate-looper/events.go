@@ -565,11 +565,16 @@ type deliveryPuller struct {
 
 	cursor time.Time
 	seen   map[int64]time.Time
-	read   map[int64]json.RawMessage // read ahead, not recorded yet
+	read   map[int64]payload // read ahead, not recorded yet
+}
+
+type payload struct {
+	body json.RawMessage
+	err  error
 }
 
 func newDeliveryPuller(source deliverySource, ch *channel, repoIDs map[int64]bool, cursorPath string, now time.Time) (*deliveryPuller, error) {
-	p := &deliveryPuller{source: source, channel: ch, repoIDs: repoIDs, cursorPath: cursorPath, seen: map[int64]time.Time{}, read: map[int64]json.RawMessage{}}
+	p := &deliveryPuller{source: source, channel: ch, repoIDs: repoIDs, cursorPath: cursorPath, seen: map[int64]time.Time{}, read: map[int64]payload{}}
 	raw, err := os.ReadFile(cursorPath)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -608,33 +613,34 @@ func news(d ghclient.Delivery) bool {
 	return true
 }
 
-// payload is the body of the first of ds. It reads the next few along with it, and keeps them, so
-// that reading ahead costs no more calls when recording stops halfway.
+// payload is the body of the first of ds. It reads the next few along with it and keeps what came of
+// each, so that reading ahead costs no more calls than reading one by one.
 func (p *deliveryPuller) payload(ctx context.Context, ds []ghclient.Delivery) (json.RawMessage, error) {
-	if body, ok := p.read[ds[0].ID]; ok {
-		return body, nil
-	}
-	var ahead []ghclient.Delivery
-	for _, d := range ds {
-		if _, dup := p.seen[d.ID]; !dup && p.repoIDs[d.RepoID] && news(d) {
-			if ahead = append(ahead, d); len(ahead) == deliveriesAtOnce {
+	if _, ok := p.read[ds[0].ID]; !ok {
+		var ahead []int64
+		next := deliveriesAtOnce
+		for _, d := range ds {
+			if _, dup := p.seen[d.ID]; dup || !p.repoIDs[d.RepoID] || !news(d) {
+				continue
+			}
+			if _, ok := p.read[d.ID]; !ok {
+				ahead = append(ahead, d.ID)
+			}
+			if next--; next == 0 {
 				break
 			}
 		}
-	}
-	ahead = slices.DeleteFunc(ahead, func(d ghclient.Delivery) bool { return p.read[d.ID] != nil })
-	bodies, errs := make([]json.RawMessage, len(ahead)), make([]error, len(ahead))
-	var wg sync.WaitGroup
-	for i, d := range ahead {
-		wg.Go(func() { bodies[i], errs[i] = p.source.DeliveryPayload(ctx, d.ID) })
-	}
-	wg.Wait()
-	for i, d := range ahead {
-		if errs[i] == nil {
-			p.read[d.ID] = bodies[i]
+		got := make([]payload, len(ahead))
+		var wg sync.WaitGroup
+		for i, id := range ahead {
+			wg.Go(func() { got[i].body, got[i].err = p.source.DeliveryPayload(ctx, id) })
+		}
+		wg.Wait()
+		for i, id := range ahead {
+			p.read[id] = got[i]
 		}
 	}
-	return bodies[0], errs[0]
+	return p.read[ds[0].ID].body, p.read[ds[0].ID].err
 }
 
 // Poll records new deliveries oldest first. On a retryable error it stops without moving
@@ -677,6 +683,11 @@ func (p *deliveryPuller) Poll(ctx context.Context, now time.Time) (accepted int,
 				return accepted, serr
 			}
 			p.cursor = d.DeliveredAt
+		}
+	}
+	for id, got := range p.read {
+		if got.err != nil && !errors.Is(got.err, ghclient.ErrNoPayload) {
+			delete(p.read, id) // the next poll asks again
 		}
 	}
 	for id, at := range p.seen {
