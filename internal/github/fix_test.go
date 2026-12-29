@@ -111,7 +111,9 @@ func TestAFixBecomesAPullRequest(t *testing.T) {
 
 	// GitHub refuses a longer description, on every try. The commit keeps all of it.
 	const most = 65_536
-	fill := func(n int, end string) string { return strings.Repeat("ä", n-len("Fixes #7\n\n")-utf8.RuneCountInString(end)) + end }
+	fill := func(n int, end string) string {
+		return strings.Repeat("ä", n-len("Fixes #7\n\n")-utf8.RuneCountInString(end)) + end
+	}
 	for _, tc := range []struct {
 		body, end string // and how the description ends
 	}{
