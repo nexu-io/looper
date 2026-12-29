@@ -106,8 +106,8 @@ type IssueView struct {
 type PRView struct {
 	PRState
 	Setup
-	State      string          `json:"state"`         // open, closed or merged
-	Commits    []CommitSummary `json:"latestCommits"` // oldest first; a later one may undo what was said about an earlier one
+	State      string          `json:"state"`                   // open, closed or merged
+	Commits    []CommitSummary `json:"latestCommits,omitempty"` // oldest first; a later one may undo what was said about an earlier one
 	RepoLabels []Label         `json:"repositoryLabels"`
 	Milestones []Milestone     `json:"repositoryMilestones"`
 	Neighbours []PRNeighbour   `json:"otherOpenPullRequests"`
@@ -379,8 +379,12 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 	commits, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
 		return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
 	})
-	if err != nil {
+	if err != nil && !Final(err) {
 		return nil, fmt.Errorf("list the commits of #%d: %w", number, err)
+	}
+	// GitHub lists the first 250 only, and somebody may just have pushed: better none than the wrong ones.
+	if n := len(commits); n > 0 && commits[n-1].GetSHA() != v.HeadSHA {
+		commits = nil
 	}
 	for _, cm := range commits[max(0, len(commits)-snapshotCommits):] {
 		v.Commits = append(v.Commits, CommitSummary{SHA: cm.GetSHA(), CommittedAt: cm.GetCommit().GetCommitter().GetDate().Time, Message: clip(cm.GetCommit().GetMessage(), snapshotBody)})

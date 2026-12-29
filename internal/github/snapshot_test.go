@@ -65,6 +65,15 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if len(v.Commits) != snapshotCommits || v.Commits[9].SHA != "s7" || v.Commits[9].CommittedAt.Year() != 2026 || !strings.HasSuffix(v.Commits[9].Message, "Writers may publish.") {
 		t.Errorf("the latest commits: %+v", v.Commits)
 	}
+	for _, other := range []string{`[{"sha":"s6"}]`, ""} { // not up to the head, or not to be read
+		replies["/repos/o/r/pulls/7/commits"] = other
+		if other == "" {
+			delete(replies, "/repos/o/r/pulls/7/commits")
+		}
+		if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || len(v.Commits) != 0 {
+			t.Errorf("commits %q: %v %+v", other, err, v)
+		}
+	}
 	if len(v.Checks) != 5 || v.Checks[4].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[4].HTMLURL, "/runs/5") {
 		t.Errorf("a run that waits to be allowed is not shown: %+v", v.Checks)
 	}
