@@ -25,7 +25,7 @@ func TestBranchSnapshot(t *testing.T) {
 			fmt.Fprint(w, pr)
 		case "/pulls/9":
 			fmt.Fprint(w, `{"number":9,"base":{"ref":"next"},"head":{"sha":"abc"}}`)
-		case "/pulls/7/files", "/pulls/9/files", "/pulls/7/comments", "/pulls/9/comments", "/labels", "/milestones":
+		case "/pulls/7/files", "/pulls/9/files", "/pulls/7/comments", "/pulls/9/comments", "/pulls/7/commits", "/labels", "/milestones":
 			fmt.Fprint(w, `[]`)
 		case "/commits/abc/check-runs", "/actions/runs", "/issues/7":
 			fmt.Fprint(w, `{}`)

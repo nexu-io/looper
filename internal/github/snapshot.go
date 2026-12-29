@@ -106,10 +106,18 @@ type IssueView struct {
 type PRView struct {
 	PRState
 	Setup
-	State      string        `json:"state"` // open, closed or merged
-	RepoLabels []Label       `json:"repositoryLabels"`
-	Milestones []Milestone   `json:"repositoryMilestones"`
-	Neighbours []PRNeighbour `json:"otherOpenPullRequests"`
+	State      string          `json:"state"`         // open, closed or merged
+	Commits    []CommitSummary `json:"latestCommits"` // oldest first; a later one may undo what was said about an earlier one
+	RepoLabels []Label         `json:"repositoryLabels"`
+	Milestones []Milestone     `json:"repositoryMilestones"`
+	Neighbours []PRNeighbour   `json:"otherOpenPullRequests"`
+}
+
+// CommitSummary is a commit of a pull request, in the words of who made it.
+type CommitSummary struct {
+	SHA         string    `json:"sha"`
+	CommittedAt time.Time `json:"committedAt"`
+	Message     string    `json:"message"`
 }
 
 // Setup is what people arranged around an issue or pull request.
@@ -154,6 +162,7 @@ const (
 	snapshotFiles   = 40
 	allFiles        = 300
 	snapshotComment = 10
+	snapshotCommits = 10
 	whyFailed       = 4000 // characters
 )
 
@@ -367,6 +376,15 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		return nil, err
 	}
 	v := &PRView{PRState: m.PRState, State: m.State, Neighbours: []PRNeighbour{}}
+	commits, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
+		return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the commits of #%d: %w", number, err)
+	}
+	for _, cm := range commits[max(0, len(commits)-snapshotCommits):] {
+		v.Commits = append(v.Commits, CommitSummary{SHA: cm.GetSHA(), CommittedAt: cm.GetCommit().GetCommitter().GetDate().Time, Message: clip(cm.GetCommit().GetMessage(), snapshotBody)})
+	}
 	if v.RepoLabels, err = c.labels(ctx, c.gh, owner, repo); err != nil {
 		return nil, err
 	}

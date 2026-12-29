@@ -21,6 +21,7 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 		"/repos/o/r/pulls/7":               merged,
 		"/repos/o/r/pulls/7/files":         `[{"filename":"a.go"},{"filename":"b.go"}]`,
 		"/repos/o/r/pulls/7/comments":      `[]`,
+		"/repos/o/r/pulls/7/commits":       "[" + strings.Repeat(`{"sha":"old"},`, 10) + `{"sha":"s7","commit":{"message":"Drop the role check\n\nWriters may publish.","committer":{"date":"2026-01-02T03:04:05Z"}}}]`,
 		"/repos/o/r/commits/s7/check-runs": `{"check_runs":[{"id":61,"name":"build","status":"queued","app":{"slug":"github-actions"}},{"id":62,"name":"no answer","status":"queued","app":{"slug":"github-actions"}},{"id":63,"name":"else","status":"queued","app":{"slug":"other"}},{"id":64,"name":"started","status":"queued","app":{"slug":"github-actions"}}]}`,
 		"/repos/o/r/actions/jobs/61":       `{"id":61,"status":"queued","created_at":"2026-01-02T03:04:05Z","labels":["old-machine"]}`,
 		"/repos/o/r/actions/jobs/64":       `{"id":64,"status":"in_progress","created_at":"2026-01-02T03:04:05Z","labels":["new-machine"]}`,
@@ -60,6 +61,9 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	}
 	if v.State != "merged" || len(v.Labels) != 1 || len(v.Milestones) != 1 || len(v.Neighbours) != 3 {
 		t.Fatalf("view: %+v", v)
+	}
+	if len(v.Commits) != snapshotCommits || v.Commits[9].SHA != "s7" || v.Commits[9].CommittedAt.Year() != 2026 || !strings.HasSuffix(v.Commits[9].Message, "Writers may publish.") {
+		t.Errorf("the latest commits: %+v", v.Commits)
 	}
 	if len(v.Checks) != 5 || v.Checks[4].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[4].HTMLURL, "/runs/5") {
 		t.Errorf("a run that waits to be allowed is not shown: %+v", v.Checks)
