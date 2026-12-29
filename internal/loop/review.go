@@ -115,6 +115,10 @@ func (l *Loop) reviewOf(m ledger.Matter, now State) (f ledger.Fact, o *codexrpc.
 
 // reviewMissing says what the independent review of this commit lacks for approving or merging it.
 func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
+	st, err := l.load(m) // before the review is read, or a second look could end in between
+	if err != nil {
+		return "", err
+	}
 	f, o, err := l.reviewOf(m, now)
 	if err != nil {
 		return "", err
@@ -125,8 +129,8 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 	if !approves(o) {
 		return "the independent review does not approve this commit", nil
 	}
-	if st, err := l.load(m); err != nil || len(st.openReviews()) > 0 {
-		return "this commit is being looked at again, because another pull request with some of the same commits was held", err
+	if len(st.openReviews()) > 0 {
+		return "this commit is being looked at again, because another pull request with some of the same commits was held", nil
 	}
 	if o.Decider != "looper" {
 		if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
