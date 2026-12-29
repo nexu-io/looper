@@ -157,16 +157,20 @@ func anyIn(targets []string, slug string) bool {
 // here says whether a rule holds in this repository, for what is looked after there.
 func (c *Client) here(slug string, r rule) bool {
 	slug = strings.ToLower(slug)
-	return (c.bases[slug] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments() || r.approves() && anyIn(c.approveInto, slug))
+	mayApprove := anyIn(c.approveInto, slug)
+	return (c.bases[slug] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments() || r.approves() && mayApprove) &&
+		(!mayApprove || r.needs != Branch) // people merge there, so there is nothing to take back
 }
 
 // Requests lists for the model what it may do in this repository, like the function of that name.
 func (c *Client) Requests(slug string, number int, pull, merge bool) []string {
 	out := requests(number, pull, merge, func(r rule) bool { return c.here(slug, r) })
-	if c.OnlyComments(slug) {
-		for i := range out {
-			out[i] = strings.NewReplacer("event is REQUEST_CHANGES or COMMENT", "event is COMMENT",
-				"and puts it into the merge queue, which refuses it until the checks have passed", "and does not merge it, which people do here; not while GitHub would then merge it by itself").Replace(out[i])
+	for i := range out {
+		if c.OnlyComments(slug) {
+			out[i] = strings.Replace(out[i], "event is REQUEST_CHANGES or COMMENT", "event is COMMENT", 1)
+		}
+		if anyIn(c.approveInto, strings.ToLower(slug)) {
+			out[i] = strings.Replace(out[i], "and puts it into the merge queue, which refuses it until the checks have passed", "and does not merge it, which people do here; not while GitHub would then merge it by itself", 1)
 		}
 	}
 	return out
@@ -408,7 +412,7 @@ func (t *actGuardTransport) allows(req *http.Request) bool {
 		return req.Method == http.MethodPost && mayMerge
 	}
 	return slices.ContainsFunc(rules, func(r rule) bool {
-		if r.path == "pulls/{n}/reviews" && !mayMerge && in.Event != "REQUEST_CHANGES" && in.Event != "COMMENT" {
+		if r.path == "pulls/{n}/reviews" && !mayMerge && !(mayApprove && in.Event == "APPROVE") && in.Event != "REQUEST_CHANGES" && in.Event != "COMMENT" {
 			return false
 		}
 		return r.mutation == "" && r.instead == nil && r.method == req.Method && r.regexp.MatchString(path)

@@ -27,8 +27,8 @@ type ClientConfig struct {
 	ActIn []string
 	// CommentIn is ActIn for comments and reviews that neither approve nor request changes, and nothing else.
 	CommentIn []string
-	// ApproveInto lists owner/repo:branch, of repositories in CommentIn, where pull requests may also be
-	// approved. People merge them.
+	// ApproveInto lists owner/repo:branch, where pull requests may be approved but not merged, which
+	// people do. The repository must be in ActIn or CommentIn too.
 	ApproveInto []string
 	// MergeInto lists owner/repo:branch where pull requests may be approved and merged. The
 	// repository must be in ActIn too.
@@ -101,8 +101,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	for _, target := range given(cfg.ApproveInto) {
 		slug, branch, _ := strings.Cut(target, ":")
-		if slug = strings.ToLower(slug); branch == "" || !c.OnlyComments(slug) {
-			return nil, fmt.Errorf("ApproveInto %q must be owner/repo:branch of a repository in CommentIn", target)
+		if slug = strings.ToLower(slug); branch == "" || !c.CanAct(slug) {
+			return nil, fmt.Errorf("ApproveInto %q must be owner/repo:branch of a repository in ActIn or CommentIn", target)
 		}
 		c.approveInto = append(c.approveInto, slug+":"+branch)
 	}
@@ -110,6 +110,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		slug, branch, _ := strings.Cut(target, ":")
 		if slug = strings.ToLower(slug); branch == "" || !slices.Contains(c.actIn, slug) {
 			return nil, fmt.Errorf("MergeInto %q must be owner/repo:branch of a repository in ActIn", target)
+		}
+		if anyIn(c.approveInto, slug) {
+			return nil, fmt.Errorf("%s is in both ApproveInto and MergeInto", slug)
 		}
 		c.mergeInto = append(c.mergeInto, slug+":"+branch)
 	}
