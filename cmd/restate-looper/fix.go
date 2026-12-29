@@ -103,7 +103,7 @@ func (w world) fix(checkouts *ghclient.Checkouts, write func(context.Context, co
 			if req.Conflicts != nil { // the machine only knows the two commits
 				script = fmt.Sprintf("git read-tree --reset -u \"$(git merge-tree --write-tree %s %s | head -n 1)\" || exit 1\n", merge.Head, merge.Target) + script
 			}
-			return w.RunCode(ctx, m.Repo, commit, base, script)
+			return w.RunCode(ctx, m.Repo, m.Number, commit, base, script)
 		}
 		fix, tokens, err := write(ctx, req)
 		if err != nil {
