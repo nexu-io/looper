@@ -211,6 +211,26 @@ func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
 
 func hold(m ledger.Matter, review string) string { return fmt.Sprintf("#%d/%s", m.Number, review) }
 
+// knew finds the holds that the finished reviews of this commit were told of. Only the last attempt of
+// each counts: it is the one that gave the result.
+func (l *Loop) knew(m ledger.Matter, commit string) (map[string]bool, error) {
+	facts, err := l.facts(m, kindReviewRun, kindReview)
+	told, out := map[string]string{}, map[string]bool{}
+	for _, f := range facts {
+		if f.Commit != commit {
+			continue
+		}
+		if f.Kind == kindReviewRun {
+			told[f.ID[:strings.LastIndex(f.ID, ".run")]] = f.Text
+			continue
+		}
+		for _, h := range strings.Fields(told[strings.TrimSuffix(f.ID, ".result")]) {
+			out[h] = true
+		}
+	}
+	return out, err
+}
+
 const again = "-again-" // in the ID of a request to look once more at a commit that was approved
 
 // askAgain asks for one more look after a review that approved, if that is still the last one and no
@@ -224,33 +244,26 @@ func (l *Loop) askAgain(m ledger.Matter, approval, commit string, holds ...strin
 	if err != nil || len(st.openReviews()) > 0 {
 		return err
 	}
-	finished := map[string]bool{}
-	last := ""
+	last, asked := "", 0
 	for _, e := range st.entries {
 		if e.Kind == kindReview {
-			finished[e.ID], last = true, e.ID
+			last = e.ID
 		}
 	}
-	if last != approval {
-		return nil
-	}
-	earlier, err := l.facts(m, kindReviewAsked, kindReviewRun)
+	requests, err := l.facts(m, kindReviewAsked)
 	if err != nil {
 		return err
 	}
-	asked := 0
-	for _, f := range earlier {
-		if f.Commit != commit {
-			continue
-		}
-		if f.Kind == kindReviewAsked {
+	for _, f := range requests {
+		if f.Commit == commit {
 			asked++
-		} else if finished[f.ID[:strings.LastIndex(f.ID, ".run")]+".result"] {
-			knew := strings.Fields(f.Text)
-			holds = slices.DeleteFunc(holds, func(h string) bool { return slices.Contains(knew, h) })
 		}
 	}
-	if len(holds) == 0 || asked >= maxAttempts {
+	knew, err := l.knew(m, commit)
+	if err != nil {
+		return err
+	}
+	if last != approval || asked >= maxAttempts || !slices.ContainsFunc(holds, func(h string) bool { return !knew[h] }) {
 		return nil
 	}
 	return l.record(m, ledger.Fact{ID: fmt.Sprintf("%d%s%d", m.Number, again, len(st.entries)), Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
@@ -466,12 +479,18 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err
 	}
-	req.Again = strings.Contains(asked.ID, again)
+	if req.Again = strings.Contains(asked.ID, again); req.Again {
+		knew, err := l.knew(m, asked.Commit)
+		if err != nil {
+			return err
+		}
+		maps.DeleteFunc(held, func(h, _ string) bool { return knew[h] })
+	}
 	req.Elsewhere = strings.Join(slices.Sorted(maps.Values(held)), "\n\n")
 	if req.Again && req.Elsewhere == "" {
-		return result(kindReviewFailed, "what the other pull request was held for is settled there")
+		return result(kindReviewFailed, "nothing new is left to check: the other pull request is no longer held, or a review knew of it")
 	}
-	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit, Text: strings.Join(append([]string{"holds elsewhere that it knows of:"}, slices.Sorted(maps.Keys(held))...), " ")}) // read by askAgain
+	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit, Text: strings.Join(append([]string{"holds elsewhere that it knows of:"}, slices.Sorted(maps.Keys(held))...), " ")}) // read by knew
 	if err != nil {
 		return err
 	}

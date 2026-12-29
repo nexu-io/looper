@@ -234,6 +234,57 @@ func TestAHoldIsPaidForOnce(t *testing.T) {
 	})
 }
 
+// A second look that finds only holds a review already knew of ends without being paid for, and what
+// only a failed attempt was told of was not checked.
+func TestNothingNewIsNotPaidFor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.shares = true
+		var asked []codexrpc.ReviewRequest
+		l, stop := f.run()
+		defer stop()
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			asked = append(asked, req)
+			return clean(), 0, nil
+		}
+		eight, nine := ledger.Matter{Repo: "o/r", Number: 8}, ledger.Matter{Repo: "o/r", Number: 9}
+		text := `{"verdict":"request_changes_advisory","findings":[{"title":"%s","blocking":true}]}`
+		f.add(nil, nine, "9-r", kindReview, fmt.Sprintf(text, "nine"))
+		f.add(l, pr, "opened", kindOpened, "a change") // told of #9 from the start
+		pass(time.Minute)
+		now, _ := f.State(t.Context(), pr)
+		commit := l.Review.covers(now.Head, now.Base)
+		look := func(id string, attempts, failed int) {
+			t.Helper()
+			if _, err := f.l.Add(pr, ledger.Fact{ID: id, Kind: kindReviewAsked, Commit: commit, Quiet: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := l.Wake(pr); err != nil {
+				t.Fatal(err)
+			}
+			pass(time.Minute)
+			if len(asked) != attempts || f.count(pr, kindReviewFailed) != failed {
+				t.Fatal(id, len(asked), f.kinds(pr))
+			}
+		}
+		look("7-again-90", 1, 1) // the hold on #8 it was asked for is gone
+		// An attempt that was told of #8 failed, and the one that gave the result was not.
+		for _, r := range []ledger.Fact{{ID: "x", Kind: kindReviewAsked}, {ID: "x.run2", Kind: kindReviewRun, Text: "#8/8-r"}, {ID: "x.run3", Kind: kindReviewRun}, {ID: "x.result", Kind: kindReview, Text: `{"verdict":"approve_advisory"}`}} {
+			r.Quiet, r.Commit = true, commit
+			if _, err := f.l.Add(pr, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.add(nil, eight, "8-r", kindReview, fmt.Sprintf(text, "eight"))
+		look("7-again-91", 2, 1)
+		if e := asked[1].Elsewhere; !strings.Contains(e, "eight") || strings.Contains(e, "nine") {
+			t.Fatal(e)
+		}
+		look("7-again-92", 2, 2)
+	})
+}
+
 // A second look is about what others were held for. What the first one left to a person stays with one.
 func TestASecondLookLeavesThePersonsDecision(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
