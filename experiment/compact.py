@@ -32,6 +32,6 @@ for f in sorted(glob.glob(sys.argv[1] + '/*.json') + glob.glob(sys.argv[1] + '/*
                 cmds.append(['root' if who == root else 'sub', c[:400], len(i.get('aggregatedOutput') or '')])
     kids |= set(tokens) - {root}
     slim = lambda o: o and {**{k: o.get(k) for k in ('enough', 'enoughWhy', 'deciderWhy', 'safeToRun')}, 'verdict': o['verdict'], 'decider': o.get('decider'), 'findings': [{**{k: x.get(k) for k in ('blocking', 'severity', 'file', 'line', 'title')}, 'detail': (x.get('detail') or '')[:600]} for x in o.get('findings') or []]}
-    rows.append({k: r[k] for k in ('id', 'pr', 'arm', 'run', 'diffBytes', 'seconds')} | {'failed': r['error'], 'tokensReported': r['tokens'], 'usageKnown': bool(tokens), 'tokensRoot': tokens.get(root, 0), 'tokensAll': sum(tokens.values()), 'cachedAll': sum(cached.values()), 'outputAll': sum(output.values()),
+    rows.append({k: r[k] for k in ('id', 'pr', 'arm', 'run', 'diffBytes', 'seconds')} | {'failed': r['error'], 'tokensReported': r['tokens'], 'usageKnown': root in tokens and kids <= set(tokens), 'tokensRoot': tokens.get(root, 0), 'tokensAll': sum(tokens.values()), 'cachedAll': sum(cached.values()), 'outputAll': sum(output.values()),
         'subAgents': len(kids), 'compactions': compactions, 'errors': errors, 'first': slim(drafts[0]) if drafts else None, 'final': r['review'] and slim(r['review']) | {'summary': r['review']['summary']}, 'commands': cmds})
 json.dump(rows, sys.stdout, ensure_ascii=False, indent=0)
