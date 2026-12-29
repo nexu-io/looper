@@ -20,8 +20,9 @@ type Present struct {
 	Now    any               // shown as JSON
 	Head   string            // the current commit of a pull request
 
-	Requests []string // what may be done to it on GitHub
-	MayFix   bool     // whether a change can be written for it
+	Requests  []string // what may be done to it on GitHub
+	Proposals []string // what is only recorded
+	MayFix    bool     // whether a change can be written for it
 }
 
 const (
@@ -101,6 +102,9 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	}
 	if len(present.Requests) > 0 {
 		fmt.Fprintf(&b, "\n# Requests you can make\n\n%s\n", strings.Join(present.Requests, "\n"))
+	}
+	if len(present.Proposals) > 0 {
+		fmt.Fprintf(&b, "\n# Requests that are only recorded\n\nThese are not carried out here, and nobody sees them. If you would make one, add it as a `github` step all the same: it shows what you would do if you could. It changes nothing, so what people need to know still has to be said with the requests above.\n\n%s\n", strings.Join(present.Proposals, "\n"))
 	}
 	return b.String(), present, nil
 }

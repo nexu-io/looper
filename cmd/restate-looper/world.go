@@ -75,7 +75,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 	}
 	p.MayFix = w.mayFix(m.Repo, now)
 	if w.CanAct(m.Repo) {
-		p.Requests = w.Requests(m.Repo, m.Number, now.Pull, mayMerge)
+		p.Requests, p.Proposals = w.Requests(m.Repo, m.Number, now.Pull, mayMerge), w.Proposals(m.Repo, m.Number, now.Pull)
 	}
 	for _, login := range who {
 		if _, done := p.People[login]; done || login == "" {

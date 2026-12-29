@@ -154,10 +154,15 @@ func anyIn(targets []string, slug string) bool {
 	return slices.ContainsFunc(targets, func(b string) bool { return strings.HasPrefix(b, slug+":") })
 }
 
+// concerns says whether a rule is about what is looked after in this repository.
+func (c *Client) concerns(slug string, r rule) bool {
+	return c.bases[strings.ToLower(slug)] == "" || !r.beyondBranch()
+}
+
 // here says whether a rule holds in this repository, for what is looked after there.
 func (c *Client) here(slug string, r rule) bool {
 	slug = strings.ToLower(slug)
-	return (c.bases[slug] == "" || !r.beyondBranch()) && (!c.OnlyComments(slug) || r.comments() || r.approves() && anyIn(c.approveInto, slug))
+	return c.concerns(slug, r) && (!c.OnlyComments(slug) || r.comments() || r.approves() && anyIn(c.approveInto, slug))
 }
 
 // Requests lists for the model what it may do in this repository, like the function of that name.
@@ -168,6 +173,19 @@ func (c *Client) Requests(slug string, number int, pull, merge bool) []string {
 			out[i] = strings.NewReplacer("event is REQUEST_CHANGES or COMMENT", "event is COMMENT",
 				"and puts it into the merge queue, which refuses it until the checks have passed", "and does not merge it, which people do here; not while GitHub would then merge it by itself").Replace(out[i])
 		}
+	}
+	return out
+}
+
+// Proposals lists, where Looper only comments, what it could do elsewhere. Such a request is only recorded,
+// to see what Looper would do if it were allowed to.
+func (c *Client) Proposals(slug string, number int, pull bool) []string {
+	if !c.OnlyComments(slug) {
+		return nil
+	}
+	out := requests(number, pull, true, func(r rule) bool { return c.concerns(slug, r) && !c.here(slug, r) })
+	if pull {
+		out = append(out, fmt.Sprintf("POST pulls/%d/reviews (event, body, comments): event is REQUEST_CHANGES", number))
 	}
 	return out
 }
@@ -240,7 +258,7 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	p.owner, p.repo, _ = strings.Cut(slug, "/")
 	path := strings.Trim(r.Path, "/")
 	i := slices.IndexFunc(rules, func(x rule) bool {
-		return c.here(slug, x) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
+		return c.concerns(slug, x) && x.method == r.Method && (x.on == "repo") == (number == 0) && x.regexp.MatchString(path)
 	})
 	if i < 0 {
 		return nil, fmt.Errorf("%w: %s %s is not among the requests you can make here", ErrRefused, r.Method, r.Path)
@@ -292,12 +310,15 @@ func (c *Client) plan(slug string, number int, r *Request) (*call, error) {
 	}
 	if p.path == "pulls/{n}/reviews" {
 		e := p.body["event"]
-		if e != "COMMENT" && c.OnlyComments(slug) {
-			return nil, fmt.Errorf("%w: event must be COMMENT", ErrRefused)
-		}
 		if e != "REQUEST_CHANGES" && e != "COMMENT" {
 			return nil, fmt.Errorf("%w: event must be REQUEST_CHANGES or COMMENT", ErrRefused)
 		}
+		if e != "COMMENT" && c.OnlyComments(slug) {
+			return nil, ErrProposal
+		}
+	}
+	if !c.here(slug, p.rule) {
+		return nil, ErrProposal
 	}
 	return p, nil
 }

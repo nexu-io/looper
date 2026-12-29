@@ -115,6 +115,8 @@ func (f *fake) Needs(_ ledger.Matter, s Step) (ghclient.Needs, error) {
 		return ghclient.Branch, nil
 	case "run":
 		return ghclient.Harmless, nil
+	case "elsewhere":
+		return ghclient.Nothing, ghclient.ErrProposal
 	case "impossible":
 		return ghclient.Nothing, errors.New("no rule allows it")
 	}
@@ -1440,6 +1442,23 @@ func TestARefusalIsReadOnce(t *testing.T) {
 		f.add(l, pr, "c2", "comment", "")
 		pass(24 * time.Hour)
 		if f.judgments() != 3 || f.public() != 1 {
+			t.Fatal(f.kinds(pr))
+		}
+	})
+}
+
+// What is only recorded is neither done nor a reason to judge again.
+func TestAProposalIsOnlyRecorded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) {
+			return Judgment{Steps: []Step{ask("elsewhere"), say("hi")}}, nil
+		}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "c1", "comment", "")
+		pass(24 * time.Hour)
+		if f.count(pr, kindNotDone) != 1 || f.count(pr, kindRefused) != 0 || len(f.prompts(pr)) != 1 || f.count(pr, "did-github") != 1 {
 			t.Fatal(f.kinds(pr))
 		}
 	})

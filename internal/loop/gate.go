@@ -135,7 +135,9 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			return notDone("only recorded as a proposal"), nil
 		}
 		var err error
-		if needs, err = l.World.Needs(m, step); err != nil {
+		if needs, err = l.World.Needs(m, step); errors.Is(err, ghclient.ErrProposal) {
+			return notDone("only recorded as a proposal"), nil
+		} else if err != nil {
 			return refused(err), nil
 		}
 		tried, unclear, err := l.before(m, st, id)

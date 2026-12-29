@@ -72,6 +72,52 @@ func TestOnlyCommentsAreOffered(t *testing.T) {
 	}
 }
 
+// What it could do elsewhere is asked for and only recorded, if it is about this pull request and well formed.
+func TestTheRestIsOnlyProposed(t *testing.T) {
+	h, c := commentsOnly(t)
+	c.bases = map[string]string{"o/r": "main"}
+	offered := strings.Join(c.Proposals("o/r", 7, true), "\n")
+	for _, s := range []string{"event is REQUEST_CHANGES", "PUT pulls/7/merge", "PATCH issues/7 "} {
+		if !strings.Contains(offered, s) {
+			t.Error(s, offered)
+		}
+	}
+	for _, s := range []string{"POST issues/7/comments", "PATCH pulls/7 ", "issues/7/pin"} {
+		if strings.Contains(offered, s) {
+			t.Error(s, offered)
+		}
+	}
+	if got := c.Proposals("o/r", 0, false); len(got) != 0 {
+		t.Error(got)
+	}
+	if _, acts := newRequestHub(t); len(acts.Proposals("o/r", 7, true)) != 0 {
+		t.Error("nothing is left to propose where it may do everything")
+	}
+	for _, tc := range []struct {
+		r        Request
+		proposal bool
+	}{
+		{Request{Method: "PATCH", Path: "issues/7", Fields: `{"state":"closed"}`}, true},
+		{Request{Method: "PUT", Path: "pulls/7/merge", Text: "fine"}, true},
+		{Request{Method: "POST", Path: "pulls/7/reviews", Fields: `{"event":"REQUEST_CHANGES"}`, Text: "no"}, true},
+		{Request{Method: "POST", Path: "pulls/7/reviews", Fields: `{"event":"APPROVE"}`, Text: "yes"}, false},
+		{Request{Method: "PATCH", Path: "issues/8", Fields: `{"state":"closed"}`}, false},
+		{Request{Method: "PATCH", Path: "issues/7", Fields: `{"color":"red"}`}, false},
+		{Request{Method: "PATCH", Path: "pulls/7", Fields: `{"base":"main"}`}, false},
+		{Request{Method: "PUT", Path: "pulls/7/anything"}, false},
+	} {
+		if _, err := c.RequestNeeds("o/r", 7, &tc.r); !errors.Is(err, ErrRefused) || errors.Is(err, ErrProposal) != tc.proposal {
+			t.Error(tc.r, err)
+		}
+		if _, err := c.Request(t.Context(), "o/r", 7, "abc", "main", &tc.r); !errors.Is(err, ErrRefused) {
+			t.Error(tc.r, err)
+		}
+	}
+	if len(h.writes) != 0 {
+		t.Fatal(h.writes)
+	}
+}
+
 // The last line holds even if something else sends the request.
 func TestOnlyCommentsPassTheGuard(t *testing.T) {
 	_, c := commentsOnly(t)

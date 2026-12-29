@@ -39,6 +39,9 @@ func graphQLRepo(ctx context.Context) string {
 // ErrRefused is an answer that asking again will not change.
 var ErrRefused = errors.New("refused")
 
+// ErrProposal is for a request that is sound but not allowed in this repository.
+var ErrProposal = fmt.Errorf("%w: only recorded as a proposal", ErrRefused)
+
 func (c *Client) graphQL(ctx context.Context, slug, query string, vars map[string]any, out any) error {
 	req, err := c.writeGH.NewRequest(http.MethodPost, "graphql", map[string]any{"query": query, "variables": vars})
 	if err != nil {
