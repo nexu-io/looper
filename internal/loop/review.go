@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,6 +30,7 @@ type Reviewer struct {
 	// Checkout puts one commit of a pull request into a folder.
 	Checkout   func(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error)
 	ForPeople  func(ctx context.Context, slug string, number int, sha string) (paths []string, err error) // where a checked-out commit changes what only a person may agree to
+	Shares     func(ctx context.Context, slug string, number int, sha, other string) (bool, error)        // whether a reviewed commit and another one have new commits in common
 	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
 	PolicyHash func() string // a new review policy makes old commits reviewable again
 }
@@ -120,8 +122,11 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 	if o == nil {
 		return "this commit has no independent review yet", nil
 	}
-	if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
+	if !approves(o) {
 		return "the independent review does not approve this commit", nil
+	}
+	if st, err := l.load(m); err != nil || len(st.openReviews()) > 0 {
+		return "this commit is being looked at again, because another pull request with some of the same commits was held", err
 	}
 	if o.Decider != "looper" {
 		if ok, err := l.World.Agreed(l.ctx, m, now.Head, f.At); err != nil || !ok {
@@ -129,6 +134,111 @@ func (l *Loop) reviewMissing(m ledger.Matter, now State) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+func isBlocking(f codexrpc.ReviewFinding) bool { return f.Blocking }
+
+func approves(o *codexrpc.Opinion) bool {
+	return o.Verdict == "approve_advisory" && !slices.ContainsFunc(o.Findings, isBlocking)
+}
+
+type reviewed struct {
+	ledger.Fact
+	*codexrpc.Opinion
+}
+
+// lastReviews is the last review of every other pull request in the repository.
+func (l *Loop) lastReviews(m ledger.Matter) (map[ledger.Matter]reviewed, error) {
+	out := map[ledger.Matter]reviewed{}
+	matters, err := l.Ledger.Matters(m.Repo)
+	for _, other := range matters {
+		reviews, err := l.facts(other, kindReview)
+		if err != nil {
+			return nil, err
+		}
+		if other == m || len(reviews) == 0 {
+			continue
+		}
+		last := reviewed{Fact: reviews[len(reviews)-1]}
+		if err := json.Unmarshal([]byte(last.Text), &last.Opinion); err != nil {
+			return nil, err
+		}
+		out[other] = last
+	}
+	return out, err
+}
+
+// shares says whether both commits bring the same new ones. A commit can be gone, which is no reason
+// to do without the review.
+func (l *Loop) shares(m ledger.Matter, commit, other string) bool {
+	head, _, _ := strings.Cut(commit, "@")
+	other, _, _ = strings.Cut(other, "@")
+	ok, err := l.Review.Shares(l.ctx, m.Repo, m.Number, head, other)
+	if err != nil && l.ctx.Err() == nil {
+		l.Report(fmt.Errorf("compare the commits of %s with %s: %w", m, other, err))
+	}
+	return ok
+}
+
+// held finds what other pull requests with some of the same commits are held for: the problems by the
+// ID of the review.
+func (l *Loop) held(m ledger.Matter, commit string) (map[string]string, error) {
+	others, err := l.lastReviews(m)
+	out := map[string]string{}
+	for other, o := range others {
+		problems := slices.DeleteFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return !f.Blocking })
+		if len(problems) == 0 || !l.shares(m, commit, o.Commit) {
+			continue
+		}
+		raw, err := json.MarshalIndent(problems, "", " ")
+		if err != nil {
+			return nil, err
+		}
+		out[o.ID] = fmt.Sprintf("#%d:\n%s", other.Number, raw)
+	}
+	return out, err
+}
+
+// again starts the ID of a request to look once more at a commit that was approved.
+const again = "again-"
+
+// lookAgain follows every review. If this one holds the pull request, approved ones with some of the
+// same commits are checked for that. If it approves, and another was held meanwhile, it is checked itself.
+func (l *Loop) lookAgain(m ledger.Matter, review ledger.Fact, o *codexrpc.Opinion, knew map[string]string) error {
+	ask := func(at ledger.Matter, commit, because string) error {
+		return l.record(at, ledger.Fact{ID: again + because, Kind: kindReviewAsked, Commit: commit, Quiet: true, Text: "approved before; another pull request with some of the same commits was held since"})
+	}
+	if approves(o) {
+		held, err := l.held(m, review.Commit)
+		for id := range held {
+			if knew[id] == "" {
+				return ask(m, review.Commit, id) // one look is enough for all of them
+			}
+		}
+		return err
+	}
+	if !slices.ContainsFunc(o.Findings, isBlocking) {
+		return nil
+	}
+	others, err := l.lastReviews(m)
+	if err != nil {
+		return err
+	}
+	for other, its := range others {
+		if !approves(its.Opinion) || !l.shares(other, its.Commit, review.Commit) {
+			continue
+		}
+		now, err := try(l, func() (State, error) { return l.World.State(l.ctx, other) })
+		if err == nil && now.Open && its.Commit == l.Review.covers(now.Head, now.Base) {
+			if err = ask(other, its.Commit, review.ID); err == nil {
+				err = l.Wake(other)
+			}
+		}
+		if err != nil {
+			l.Report(fmt.Errorf("%s: %w", other, err))
+		}
+	}
+	return nil
 }
 
 // failed reports whether a requested review ended without an opinion.
@@ -303,6 +413,15 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	held, err := l.held(m, asked.Commit)
+	if err != nil {
+		return err
+	}
+	req.Again = strings.HasPrefix(asked.ID, again)
+	req.Elsewhere = strings.Join(slices.Sorted(maps.Values(held)), "\n\n")
+	if req.Again && req.Elsewhere == "" {
+		return result(kindReviewFailed, "what the other pull request was held for is settled there")
+	}
 	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
@@ -326,7 +445,13 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 		return err
 	}
 	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, tokens)
-	return result(kindReview, string(raw))
+	if err := result(kindReview, string(raw)); err != nil {
+		return err
+	}
+	if err := l.lookAgain(m, ledger.Fact{ID: asked.ID + ".result", Commit: asked.Commit}, opinion, held); err != nil {
+		l.Report(fmt.Errorf("look again after the review of %s: %w", m, err)) // the review itself is done
+	}
+	return nil
 }
 
 var errNoCalls = errors.New("no model calls left this hour")

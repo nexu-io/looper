@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,6 +300,32 @@ func TestAReviewSeesWhatWasAskedFor(t *testing.T) {
 	for _, want := range []string{"the brief", "the last results"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%s is missing", want)
+		}
+	}
+}
+
+// What others were held for is shown only after the reviewer has looked for itself. A commit that it
+// has reviewed is settled again in one go.
+func TestWhatOthersWereHeldFor(t *testing.T) {
+	for name, tc := range map[string]struct {
+		req  ReviewRequest
+		told []bool // in each turn
+	}{
+		"nothing": {ReviewRequest{}, []bool{false}},
+		"new":     {ReviewRequest{Elsewhere: "#8 leaks"}, []bool{false, true}},
+		"again":   {ReviewRequest{Elsewhere: "#8 leaks", Again: true}, []bool{true}},
+	} {
+		var told []bool
+		_, c := newCodex(t, func(x *codex, thread, prompt string) {
+			told = append(told, strings.Contains(prompt, "#8 leaks"))
+			x.says(thread, `{"verdict":"approve_advisory","findings":[]}`)
+			x.ends(thread, "completed", "")
+		})
+		tc.req.WorktreePath = "/w"
+		_, _, err := c.Review(t.Context(), tc.req, "../../policies", "")
+		_ = c.Close()
+		if err != nil || !slices.Equal(told, tc.told) {
+			t.Errorf("%s: %v %v", name, told, err)
 		}
 	}
 }

@@ -38,6 +38,7 @@ type fake struct {
 	unheard        []ledger.Fact // on GitHub, but no event has told it yet
 	agreed         string        // the commit a person approves
 	forPeople      []string      // files in it that only a person may agree to
+	shares         bool          // all pull requests have a new commit in common
 	noMerge        bool          // people merge into this branch
 	mayFix, shared bool          // a change can be written for it
 	conflict       bool
@@ -172,7 +173,7 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Shares: func(context.Context, string, int, string, string) (bool, error) { return f.shares, nil }, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
 			if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
 				f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
 			}

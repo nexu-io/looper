@@ -259,6 +259,26 @@ func TestCheckout(t *testing.T) {
 	see(commit("many"), "many", "0\t0\tf300\n")
 	see(third, "three", "+three")
 
+	// Commits that the target branch has too are nothing in common, and neither is the same change made twice.
+	shares := func(sha, other string, want bool) {
+		t.Helper()
+		if got, err := c.Shares(t.Context(), "o/r", 7, sha, other); err != nil || got != want {
+			t.Errorf("%s and %s: %v %v", sha, other, got, err)
+		}
+	}
+	shares(third, second, true)
+	shares(second, third, true)
+	shares(third, first, false)
+	run(work, "reset", "--hard", first)
+	commit("two")
+	run(work, "commit", "--amend", "-m", "two again")
+	run(work, "push", "-f", "origin", "HEAD:refs/pull/7/head")
+	see(run(work, "rev-parse", "HEAD"), "two", "+two")
+	shares(run(work, "rev-parse", "HEAD"), third, false)
+	if _, err := c.Shares(t.Context(), "o/r", 7, third, strings.Repeat("1", 40)); err == nil {
+		t.Error("a commit that is gone was compared")
+	}
+
 	// What only a person may agree to is found however it is changed.
 	c.People = []string{"O/R:a.go", "o/r:exams", "o/other:f0"}
 	touched := func(want string) {
