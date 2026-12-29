@@ -8,6 +8,8 @@ Take each finding and picture what really happens if you merge anyway:
 
 Compare with the target branch as it is today, not with a perfect version of this change. What goes wrong there just the same does not hold the merge, however bad it is: merging takes nothing from anybody, and waiting leaves everybody with that and with what this change already repairs. Keep it as non-blocking and say that it was there before. The one exception is a change that does not do its main job at all.
 
+A problem that nobody can meet until someone turns on what this change leaves off by default does not hold the merge either, however bad it is once on. Keep it as non-blocking and start its title with "Before turning on" and the name of the switch. First check that it is really off where this repository is deployed, and that nothing of the problem shows while it is off.
+
 Of what merging would make worse, hold the merge only for findings where you would honestly tell the author "I cannot take this until that is fixed": it fails in normal use, or loses or leaks something that cannot be recovered. Likelihood and harm decide this, not whether the reasoning is correct. A bug that breaks the main path stays blocking even if it looks small in the diff.
 
 What you made happen by running the code is no longer something that "could" happen. If merging makes someone lose or spoils what they made or paid for, opens a hole, or breaks what people here ordinarily do, hold the merge even if it is not frequent: the author can fix it now in one round, and after the merge a user has to find it first. What used to work in an unusual setup and now stops with an error, with nothing lost, holds the merge only if that is worse than what this change repairs.
