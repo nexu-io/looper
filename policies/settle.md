@@ -16,4 +16,4 @@ Check what an interruption leaves behind. However rare the trigger, hold the mer
 
 Keep everything else as non-blocking. Drop a finding only if it is wrong.
 
-Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you?
+Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you? Where a condition is still missing, or a mistake could not be undone, it stays `human` all the same.
