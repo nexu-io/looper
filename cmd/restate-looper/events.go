@@ -299,10 +299,9 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	if len(numbers) == 0 {
 		numbers = []int{0}
 	}
-	if base != "" && p.Issue != nil && p.Issue.PullRequest == nil && p.Action != "opened" {
-		if err := c.past(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.At); err != nil {
-			return false, err
-		}
+	issue := base != "" && p.Issue != nil && p.Issue.PullRequest == nil
+	if issue && f.Kind == "opened" { // past keeps that itself, after what was said since
+		numbers = nil
 	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
@@ -310,12 +309,18 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 			return false, err
 		}
 	}
+	if issue {
+		if err := c.past(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.At); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
 }
 
 // past records what was said on an issue before we first hear of it, as the first catch-up for a branch
-// leaves the issues out. What came since the last catch-up, or since at if there was none, is news. That
-// it was opened is kept after the comments: without it they may not be complete, and the loop waits.
+// leaves the issues out. What the next catch-up would read, or came since at if there was none, is news.
+// That it was opened is kept after the comments and the event that brought us here: without it something may
+// be missing, and the loop waits.
 func (c *channel) past(m ledger.Matter, at time.Time) error {
 	if known, err := c.latest(m, "opened"); err != nil || known.ID != "" {
 		return err
@@ -323,7 +328,7 @@ func (c *channel) past(m ledger.Matter, at time.Time) error {
 	if last, _, err := c.caughtUpAt(m.Repo); err != nil {
 		return err
 	} else if !last.IsZero() {
-		at = last
+		at = last.Add(-catchUpOverlap)
 	}
 	silent := &channel{ledger: c.ledger, repos: c.repos, self: c.self}
 	_, err := silent.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
@@ -424,8 +429,9 @@ func (c *channel) rouse(m ledger.Matter, isNew bool) error {
 }
 
 const (
-	catchUpEvery = 24 * time.Hour
-	caughtUp     = "caught-up"
+	catchUpEvery   = 24 * time.Hour
+	catchUpOverlap = time.Hour
+	caughtUp       = "caught-up"
 )
 
 type changeSource interface {
@@ -460,7 +466,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	}
 	whole := since.IsZero()
 	if !whole {
-		since = since.Add(-time.Hour)
+		since = since.Add(-catchUpOverlap)
 	}
 	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
 		return source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
