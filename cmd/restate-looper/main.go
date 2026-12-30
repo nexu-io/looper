@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -199,13 +198,7 @@ func runServe(args []string) (err error) {
 		}
 		return base, err
 	}
-	ch.issue = func(repo string, number int, each func(string, json.RawMessage) error) error {
-		err := client.Issue(ctx, repo, number, each)
-		if ghclient.Final(err) { // it is gone, and the event itself still counts
-			return nil
-		}
-		return err
-	}
+	ch.issue = issuesOf(ctx, client)
 	ch.pushed = func(repo, ref, sha, by string) error {
 		err := final(client.Queued(ctx, repo, ref, sha, by))
 		if errors.Is(err, loop.ErrFinal) {

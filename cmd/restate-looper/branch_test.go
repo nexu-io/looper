@@ -136,6 +136,55 @@ func TestBranchIssueHasAPast(t *testing.T) {
 	}
 }
 
+// GitHub refuses the second page of the comments, where somebody says no. Neither way in may go on without it.
+func TestBranchIssuePastIsWhole(t *testing.T) {
+	c, wake := newTestChannel(t)
+	c.repos[slug] = "next"
+	now := time.Now().UTC().Format(time.RFC3339)
+	comment := func(id int, at string) string {
+		return fmt.Sprintf(`{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at)
+	}
+	var refuses atomic.Bool
+	refuses.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/"); {
+		case path == "issues/9":
+			fmt.Fprint(w, `{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`)
+		case path == "issues/9/comments" && r.URL.Query().Get("page") == "1":
+			w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
+			fmt.Fprintf(w, "[%s]", comment(1, "2026-01-02T00:00:00Z"))
+		case path == "issues/9/comments" && refuses.Load():
+			w.WriteHeader(403)
+		case path == "issues/9/comments":
+			fmt.Fprintf(w, "[%s,%s]", comment(2, "2026-01-03T00:00:00Z"), comment(3, now))
+		case path == "issues/comments":
+			fmt.Fprintf(w, "[%s]", comment(3, now))
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL, Bases: c.repos})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.issue = issuesOf(t.Context(), client)
+	if err := c.CatchUp(t.Context(), client, slug, time.Now()); err != nil { // the first time, without issues
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(3, now))
+	if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); ok || !errors.Is(err, errBadEvent) {
+		t.Fatal(ok, err)
+	}
+	if err := c.CatchUp(t.Context(), client, slug, time.Now()); err == nil || len(*wake)+len(factsOf(t, c, 9)) != 0 {
+		t.Fatal(err, *wake, factsOf(t, c, 9))
+	}
+	refuses.Store(false)
+	if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); !ok || err != nil || len(*wake) != 1 || len(factsOf(t, c, 9)) != 4 {
+		t.Fatal(ok, err, *wake, factsOf(t, c, 9))
+	}
+}
+
 type commentDelivery struct{ fakeDeliveries }
 
 func (*commentDelivery) DeliveryPayload(context.Context, int64) (json.RawMessage, error) {

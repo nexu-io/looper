@@ -325,6 +325,16 @@ func (c *channel) past(m ledger.Matter, at time.Time) error {
 	return err
 }
 
+func issuesOf(ctx context.Context, client *ghclient.Client) func(string, int, func(string, json.RawMessage) error) error {
+	return func(repo string, number int, each func(string, json.RawMessage) error) error {
+		err := client.Issue(ctx, repo, number, each)
+		if ghclient.Final(err) { // without its past nobody may judge it, and asking again would hold up every other event
+			err = fmt.Errorf("%w: %w", errBadEvent, err)
+		}
+		return err
+	}
+}
+
 // closes finds the issues that a pull request says it closes, in the words GitHub knows: #2,
 // owner/repo#2 or the address of the issue.
 var closes = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?:https://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/issues/)|#)(\d+)\b`)
