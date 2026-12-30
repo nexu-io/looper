@@ -213,7 +213,7 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 		if !strings.HasPrefix(pr, "Review") {
 			pr = "settled"
 		}
-		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}]}`)
+		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}],"settled":[{"id":"F1","how":"wrong"}]}`)
 		x.note("thread/tokenUsage/updated", thread, map[string]any{"tokenUsage": map[string]any{"total": map[string]any{"totalTokens": 1500, "cachedInputTokens": 500}}})
 		// A sub-agent has a thread of its own, which nobody asked for an answer.
 		x.note("item/completed", thread, map[string]any{"item": map[string]any{"type": "subAgentActivity", "agentThreadId": "agent-of-" + thread}})
@@ -240,6 +240,53 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 	}
 	if x.seen["initialized"] != 1 || x.seen["turn/start"] != 30 || x.seen["thread/unsubscribe"] != 20 || x.seen["turn/interrupt"] != 20 {
 		t.Error(x.seen)
+	}
+}
+
+// What held the merge stays open until the last look accounts for it, over several reviews.
+func TestWhatHeldTheMergeIsAccountedFor(t *testing.T) {
+	const previous = `{"findings":[{"id":"F2","title":"old","blocking":true},{"title":"older, without a number","blocking":true}],"settled":[{"id":"F1","how":"fixed"}]}`
+	for name, tc := range map[string]struct {
+		previous, found, last string
+		open, settled         string
+	}{
+		"nothing said":           {previous, `[]`, `"findings":[],"settled":[]`, "F2 F3", "F1"},
+		"fixed":                  {previous, `[]`, `"findings":[],"settled":[{"id":"F2","how":"fixed"},{"id":"F3","how":"wrong"}]`, "", "F1 F2 F3"},
+		"still there":            {previous, `[{"id":"F2","title":"old","blocking":true}]`, `"findings":[{"id":"F2","blocking":true}],"settled":[{"id":"F2","how":"fixed"},{"id":"F3","how":"fixed"}]`, "F2", "F1 F3"},
+		"found now, then small":  {"", `[{"title":"x","blocking":true}]`, `"findings":[{"id":"F1","blocking":false}],"settled":[{"id":"F1","how":"acceptable","usedToWork":true}]`, "", "F1"},
+		"found now, still fails": {"", `[{"title":"x","blocking":true}]`, `"findings":[{"id":"F1","blocking":false}],"settled":[{"id":"F1","how":"acceptable","usedToWork":true,"keepsFailing":true}]`, "F1", ""},
+		"never held it":          {"", `[{"title":"x"}]`, `"findings":[{"title":"x"}],"settled":[]`, "", ""},
+		"new in the last look":   {previous, `[]`, `"findings":[{"id":"F9","title":"y","blocking":true}],"settled":[{"id":"F2","how":"fixed"},{"id":"F3","how":"fixed"}]`, "F10", "F1 F2 F3"},
+	} {
+		_, c := newCodex(t, func(x *codex, thread, prompt string) {
+			if strings.HasPrefix(prompt, "Review") {
+				x.says(thread, `{"verdict":"approve_advisory","findings":`+tc.found+`,"settled":[]}`)
+			} else {
+				x.says(thread, `{"verdict":"approve_advisory",`+tc.last+`}`)
+			}
+			x.ends(thread, "completed", "")
+		})
+		o, _, err := c.Review(t.Context(), ReviewRequest{WorktreePath: "/w", Previous: tc.previous}, "../../policies", "")
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		var open, settled []string
+		for _, f := range o.Findings {
+			if f.Blocking {
+				open = append(open, f.ID)
+			}
+		}
+		for _, s := range o.Settled {
+			settled = append(settled, s.ID)
+		}
+		if strings.Join(open, " ") != tc.open || strings.Join(settled, " ") != tc.settled {
+			t.Errorf("%s: open %v, settled %v", name, open, settled)
+		}
+		// The loop does not approve with a blocking finding either; only what code put back changes the verdict.
+		if putBack := strings.Contains(o.Summary, "still holds the merge"); putBack != (o.Verdict != "approve_advisory") || putBack && tc.open == "" {
+			t.Errorf("%s: %s %s", name, o.Verdict, o.Summary)
+		}
+		_ = c.Close()
 	}
 }
 

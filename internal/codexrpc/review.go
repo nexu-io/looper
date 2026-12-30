@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,6 +34,7 @@ type ReviewRequest struct {
 
 // ReviewFinding is one problem.
 type ReviewFinding struct {
+	ID         string `json:"id,omitempty"` // given by code, and kept from one review to the next
 	Severity   string `json:"severity"`
 	Blocking   bool   `json:"blocking"`
 	File       string `json:"file,omitempty"`
@@ -39,6 +42,15 @@ type ReviewFinding struct {
 	Title      string `json:"title"`
 	Detail     string `json:"detail"`
 	Suggestion string `json:"suggestion,omitempty"`
+}
+
+// Settled says why a problem that held the merge no longer does.
+type Settled struct {
+	ID         string `json:"id"`
+	How        string `json:"how"` // fixed, wrong or acceptable
+	Why        string `json:"why"`
+	UsedToWork bool   `json:"usedToWork"`   // on the target branch, for those who meet it
+	KeepsOn    bool   `json:"keepsFailing"` // for them, each time they do the same
 }
 
 // Opinion is the reviewer's answer.
@@ -52,21 +64,30 @@ type Opinion struct {
 	SafeToRun  bool            `json:"safeToRun"` // whether CI may run it; not whether it is good
 	SafeWhy    string          `json:"safeToRunWhy,omitempty"`
 	Findings   []ReviewFinding `json:"findings"`
+	Settled    []Settled       `json:"settled,omitempty"`
 }
 
 var reviewSchema = json.RawMessage(`{
   "type": "object", "additionalProperties": false,
-  "required": ["summary", "findings", "verdict", "enough", "enoughWhy", "decider", "deciderWhy", "safeToRun", "safeToRunWhy"],
+  "required": ["summary", "findings", "settled", "verdict", "enough", "enoughWhy", "decider", "deciderWhy", "safeToRun", "safeToRunWhy"],
   "properties": {
     "summary": {"type": "string"},
     "findings": {"type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["severity", "blocking", "file", "line", "title", "detail", "suggestion"],
+      "required": ["id", "severity", "blocking", "file", "line", "title", "detail", "suggestion"],
       "properties": {
+        "id": {"type": "string"},
         "severity": {"type": "string", "enum": ["high", "medium", "low"]},
         "blocking": {"type": "boolean"},
         "file": {"type": "string"}, "line": {"type": "integer"},
         "title": {"type": "string"}, "detail": {"type": "string"}, "suggestion": {"type": "string"}
+      }}},
+    "settled": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "how", "why", "usedToWork", "keepsFailing"],
+      "properties": {
+        "id": {"type": "string"}, "how": {"type": "string", "enum": ["fixed", "wrong", "acceptable"]}, "why": {"type": "string"},
+        "usedToWork": {"type": "boolean"}, "keepsFailing": {"type": "boolean"}
       }}},
     "verdict": {"type": "string", "enum": ["approve_advisory", "comment", "request_changes_advisory"]},
     "enough": {"type": "boolean"},
@@ -101,6 +122,22 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 		return nil, 0, err
 	}
 	defer s.close()
+	var open []ReviewFinding // what held the merge so far
+	previous := &Opinion{}
+	if req.Previous != "" && json.Unmarshal([]byte(req.Previous), previous) == nil {
+		for _, f := range previous.Findings {
+			if f.Blocking && f.ID != "" {
+				open = append(open, f)
+			}
+		}
+		if open = holding(open, previous); len(open) > 0 {
+			raw, err := json.MarshalIndent(previous, "", " ")
+			if err != nil {
+				return nil, 0, err
+			}
+			req.Previous = string(raw)
+		}
+	}
 	first := &Opinion{}
 	tokens, err := s.ask(ctx, reviewPrompt(req), reviewSchema, first)
 	// The code is a stranger's, so it is read first and runs only if that found it safe.
@@ -110,14 +147,78 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 		tokens, err = s.ask(ctx, policies[3], reviewSchema, first)
 		s.runs = 0
 	}
-	if err != nil || len(first.Findings) == 0 {
+	first.Settled = previous.Settled // kept, and their numbers stay taken
+	if err != nil || len(first.Findings)+len(open) == 0 {
 		return first, tokens, err
 	}
 	// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
 	// model looks again as the maintainer and decides what is worth holding the merge for.
-	settled := &Opinion{}
-	tokens, err = s.ask(ctx, policies[2], reviewSchema, settled)
-	return settled, tokens, err
+	open = holding(open, first)
+	ask := policies[2]
+	if len(open) > 0 {
+		raw, err := json.MarshalIndent(open, "", " ")
+		if err != nil {
+			return nil, tokens, err
+		}
+		ask += "\n\nHeld the merge until now:\n" + string(raw)
+	}
+	last := &Opinion{}
+	tokens, err = s.ask(ctx, ask, reviewSchema, last)
+	if err == nil {
+		last.keepOpen(open)
+		last.Settled = slices.Concat(previous.Settled, last.Settled)
+		holding(open, last) // numbers what the last look added
+	}
+	return last, tokens, err
+}
+
+// holding adds what o would hold the merge for to open, and numbers what is new.
+func holding(open []ReviewFinding, o *Opinion) []ReviewFinding {
+	next := 1
+	taken := func(id string) {
+		if n, err := strconv.Atoi(strings.TrimPrefix(id, "F")); err == nil {
+			next = max(next, n+1)
+		}
+	}
+	for _, f := range slices.Concat(open, o.Findings) {
+		taken(f.ID)
+	}
+	for _, s := range o.Settled {
+		taken(s.ID)
+	}
+	for i := range o.Findings {
+		f := &o.Findings[i]
+		if !f.Blocking || slices.ContainsFunc(open, func(b ReviewFinding) bool { return b.ID == f.ID }) {
+			continue
+		}
+		f.ID = fmt.Sprintf("F%d", next)
+		next++
+		open = append(open, *f)
+	}
+	return open
+}
+
+// keepOpen puts back what held the merge and was neither found again nor settled. That something
+// worked and now fails each time is a fact, which no gain elsewhere settles.
+func (o *Opinion) keepOpen(open []ReviewFinding) {
+	answers := o.Settled
+	o.Settled = nil
+	for _, was := range open {
+		if slices.ContainsFunc(o.Findings, func(f ReviewFinding) bool { return f.ID == was.ID && f.Blocking }) {
+			continue
+		}
+		why := "nothing says what became of it"
+		if i := slices.IndexFunc(answers, func(s Settled) bool { return s.ID == was.ID }); i >= 0 {
+			if s := answers[i]; s.How != "acceptable" || !s.UsedToWork || !s.KeepsOn {
+				o.Settled = append(o.Settled, s)
+				continue
+			}
+			why = "it worked before and now fails each time"
+		}
+		o.Findings = append(slices.DeleteFunc(o.Findings, func(f ReviewFinding) bool { return f.ID == was.ID }), was)
+		o.Verdict = "request_changes_advisory"
+		o.Summary += fmt.Sprintf("\nNot approved after all: %s (%s) still holds the merge, because %s.", was.ID, was.Title, why)
+	}
 }
 
 func clip(s string, most int, what string) string {
