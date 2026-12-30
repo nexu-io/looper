@@ -314,34 +314,52 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 }
 
 // past records what was said on an issue before we first hear of it, as the first catch-up for a branch
-// leaves the issues out. Nobody should judge one by its last word. What is older than at wakes nobody.
+// leaves the issues out. Nobody should judge one by its last word, so all of it is kept before anybody is
+// woken, and only by the newest of what is not older than at. That it was opened is kept after the
+// comments and says that they are complete.
 func (c *channel) past(m ledger.Matter, at time.Time) error {
 	if known, err := c.latest(m, "opened"); err != nil || known.ID != "" {
 		return err
 	}
-	_, err := c.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
+	quiet := true
+	_, err := c.changes(context.Background(), nil, m.Repo, at, func(ledger.Fact) bool { return quiet }, func(each func(string, json.RawMessage) error) error {
 		type said struct {
 			what string
 			raw  json.RawMessage
+			at   time.Time
 		}
-		var later []said // what wakes somebody comes after everything older is kept
+		var all, newest []said
 		err := c.issue(m.Repo, m.Number, func(what string, raw json.RawMessage) error {
 			var it eventItem
 			if err := json.Unmarshal(raw, &it); err != nil {
 				return err
 			}
-			if !it.CreatedAt.Before(at) || what == "comment" && !it.UpdatedAt.Before(at) {
-				later = append(later, said{what, raw})
+			s := said{what, raw, it.CreatedAt}
+			if what == "comment" && it.UpdatedAt.After(s.at) {
+				s.at = it.UpdatedAt
+			}
+			if s.at.Before(at) || it.User.Login == c.self || newest != nil && s.at.Before(newest[0].at) {
+				all = append(all, s)
 				return nil
 			}
-			return each(what, raw)
+			all, newest = append(all, newest...), []said{s}
+			return nil
 		})
-		for _, s := range later {
-			if err == nil {
-				err = each(s.what, s.raw)
+		if err != nil {
+			return err
+		}
+		for _, s := range all {
+			if err := each(s.what, s.raw); err != nil {
+				return err
 			}
 		}
-		return err
+		quiet = false
+		for _, s := range newest {
+			if err := each(s.what, s.raw); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return err
 }

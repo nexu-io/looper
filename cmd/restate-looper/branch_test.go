@@ -136,55 +136,55 @@ func TestBranchIssueHasAPast(t *testing.T) {
 	}
 }
 
-// Reading a long discussion takes a while. Nobody is woken before all that is older is kept, even if it
-// breaks off, and the newest comment is there last although GitHub has it among the others.
+// Keeping a long discussion takes a while and can break off. Nobody is woken before all of it is there.
 func TestBranchIssueWakesLast(t *testing.T) {
 	for _, way := range []string{"event", "catch-up"} {
 		t.Run(way, func(t *testing.T) {
 			c, wake := newTestChannel(t)
 			c.repos[slug] = "next"
-			now := time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
-			comment := func(id int, at string) json.RawMessage {
-				return fmt.Appendf(nil, `{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at)
+			m, now := ledger.Matter{Repo: slug, Number: 9}, time.Now().UTC().Add(time.Minute)
+			comment := func(id int, at time.Time) string {
+				return fmt.Sprintf(`{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at.Format(time.RFC3339))
 			}
-			breaks := true
+			old := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 			c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
-				if err := errors.Join(each("comment", comment(3, now)), each("comment", comment(1, "2026-01-02T00:00:00Z"))); err != nil {
-					return err
-				}
-				if len(*wake) != 0 {
-					t.Error("woken while the rest is still read")
-				}
-				if breaks {
-					return errors.New("the disk is full")
-				}
-				return each("issue", json.RawMessage(`{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`))
+				return errors.Join(
+					each("comment", json.RawMessage(comment(1, old))), each("comment", json.RawMessage(comment(2, now))),
+					each("comment", json.RawMessage(comment(3, now.Add(time.Second)))),
+					each("issue", json.RawMessage(`{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`)))
 			}
 			src := &fakeChanges{}
-			hear := func() error {
-				if way == "catch-up" {
-					return c.CatchUp(t.Context(), src, slug, time.Now())
-				}
-				_, err := c.Receive("issue_comment", "a", fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(3, now)), time.Now())
-				return err
-			}
 			if err := c.CatchUp(t.Context(), src, slug, time.Now()); err != nil {
 				t.Fatal(err)
 			}
-			src.items = [][2]string{{"comment", string(comment(3, now))}}
-			if err := hear(); err == nil || len(*wake) != 0 {
-				t.Fatal(err, *wake)
+			// It broke off once after the first comment.
+			if _, err := c.add(m, ledger.Fact{ID: "comment-1", Kind: "comment", At: old}, true); err != nil {
+				t.Fatal(err)
 			}
-			breaks = false
-			if err := hear(); err != nil || len(*wake) != 1 {
-				t.Fatal(err, *wake)
+			c.wake = func(ledger.Matter) error {
+				if len(factsOf(t, c, 9)) != 4 {
+					t.Error("woken too early")
+				}
+				*wake = append(*wake, "")
+				return nil
+			}
+			if way == "catch-up" {
+				src.items = [][2]string{{"comment", comment(2, now)}, {"comment", comment(3, now.Add(time.Second))}}
+				if err := c.CatchUp(t.Context(), src, slug, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				raw := fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(2, now))
+				if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); !ok || err != nil {
+					t.Fatal(ok, err)
+				}
 			}
 			var ids []string
 			for _, f := range factsOf(t, c, 9) {
-				ids = append(ids, f.ID)
+				ids = append(ids, fmt.Sprint(f.ID, f.Quiet))
 			}
-			if !slices.Equal(ids, []string{"comment-1", "opened", "comment-3"}) {
-				t.Fatal(ids)
+			if want := []string{"comment-1true", "comment-2true", "openedtrue", "comment-3false"}; !slices.Equal(ids, want) || len(*wake) != 1 {
+				t.Fatal(ids, *wake)
 			}
 		})
 	}
@@ -386,7 +386,7 @@ func TestBranchCatchUp(t *testing.T) {
 		t.Fatal(*wake)
 	}
 	catchUp()
-	if len(*wake) != 6 || slices.Contains(*wake, slug+"#20") || !slices.Contains(*wake, slug+"#22") || len(factsOf(t, c, 21)) != 0 {
+	if len(*wake) != 5 || slices.Contains(*wake, slug+"#20") || !slices.Contains(*wake, slug+"#22") || len(factsOf(t, c, 21)) != 0 {
 		t.Fatal(*wake)
 	}
 	*wake = nil
