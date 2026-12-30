@@ -213,7 +213,7 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 		if !strings.HasPrefix(pr, "Review") {
 			pr = "settled"
 		}
-		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}],"settled":[{"id":"F1","how":"wrong","why":"y"}]}`)
+		x.says(thread, `{"verdict":"comment","summary":"`+pr+`","findings":[{"title":"x","blocking":`+fmt.Sprint(pr != "settled")+`}]}`)
 		x.note("thread/tokenUsage/updated", thread, map[string]any{"tokenUsage": map[string]any{"total": map[string]any{"totalTokens": 1500, "cachedInputTokens": 500}}})
 		// A sub-agent has a thread of its own, which nobody asked for an answer.
 		x.note("item/completed", thread, map[string]any{"item": map[string]any{"type": "subAgentActivity", "agentThreadId": "agent-of-" + thread}})
@@ -240,66 +240,6 @@ func TestReviewsAtTheSameTime(t *testing.T) {
 	}
 	if x.seen["initialized"] != 1 || x.seen["turn/start"] != 30 || x.seen["thread/unsubscribe"] != 20 || x.seen["turn/interrupt"] != 20 {
 		t.Error(x.seen)
-	}
-}
-
-// What held the merge stays open until the last look accounts for it, over several reviews.
-func TestWhatHeldTheMergeIsAccountedFor(t *testing.T) {
-	const previous = `{"findings":[{"id":"F2","title":"old","blocking":true},{"title":"older, without a number","blocking":true}],"settled":[{"id":"F1","how":"fixed","why":"y"}]}`
-	const x = `[{"title":"x","blocking":true}]`
-	for name, tc := range map[string]struct {
-		previous          string
-		read, ran         string // findings before and after running it; it runs only if ran is set
-		findings, settled string // the last answer
-		open, closed      string
-	}{
-		"nothing said":            {previous, `[]`, ``, `[]`, `[]`, "F2 F3", "F1"},
-		"settled":                 {previous, `[]`, ``, `[]`, `[{"id":"F2","how":"fixed","why":"y"},{"id":"F3","how":"wrong","why":"y"}]`, "", "F1 F2 F3"},
-		"one of two fixed":        {previous, `[{"id":"F2","blocking":true}]`, ``, `[{"id":"F2","blocking":true}]`, `[{"id":"F2","how":"fixed","why":"y"},{"id":"F3","how":"fixed","why":"y"}]`, "F2", "F1 F3"},
-		"small after all":         {"", x, ``, `[{"id":"F1"}]`, `[{"id":"F1","how":"acceptable","why":"y","usedToWork":true}]`, "", "F1"},
-		"still fails":             {"", x, ``, `[{"id":"F1"}]`, `[{"id":"F1","how":"acceptable","why":"y","usedToWork":true,"keepsFailing":true}]`, "F1", ""},
-		"never held it":           {"", `[{"title":"x"}]`, ``, `[{"title":"x"}]`, `[]`, "", ""},
-		"new in the last look":    {previous, `[]`, ``, `[{"id":"F9","blocking":true}]`, `[{"id":"F2","how":"fixed","why":"y"},{"id":"F3","how":"fixed","why":"y"}]`, "F4", "F1 F2 F3"},
-		"gone after running":      {"", x, `[]`, `[]`, `[]`, "F1", ""},
-		"disproved by running":    {"", x, `[]`, `[]`, `[{"id":"F1","how":"wrong","why":"y"}]`, "", "F1"},
-		"seen again in running":   {"", x, `[{"id":"F1","blocking":true}]`, `[{"id":"F1","blocking":true}]`, `[]`, "F1", ""},
-		"two under one number":    {previous, `[{"id":"F2","title":"a","blocking":true},{"id":"F2","title":"b","blocking":true}]`, ``, `[]`, `[{"id":"F2","how":"fixed","why":"y"},{"id":"F3","how":"fixed","why":"y"}]`, "F4", "F1 F2 F3"},
-		"back after settled":      {`{"findings":[],"settled":[{"id":"F1","how":"acceptable","why":"y"}]}`, `[{"id":"F1","blocking":true}]`, ``, `[{"id":"F1","blocking":true}]`, `[]`, "F1", ""},
-		"two answers":             {"", x, ``, `[]`, `[{"id":"F1","how":"fixed","why":"y"},{"id":"F1","how":"acceptable","why":"y","usedToWork":true,"keepsFailing":true}]`, "F1", ""},
-		"an answer without a why": {"", x, ``, `[]`, `[{"id":"F1","how":"wrong","why":" "}]`, "F1", ""},
-	} {
-		_, c := newCodex(t, func(x *codex, thread, prompt string) {
-			switch {
-			case strings.HasPrefix(prompt, "Review"):
-				x.says(thread, `{"verdict":"approve_advisory","safeToRun":true,"findings":`+tc.read+`,"settled":[]}`)
-			case strings.HasPrefix(prompt, "You have read the change"):
-				x.says(thread, `{"verdict":"approve_advisory","safeToRun":true,"findings":`+tc.ran+`,"settled":[]}`)
-			default:
-				x.says(thread, `{"verdict":"approve_advisory","findings":`+tc.findings+`,"settled":`+tc.settled+`}`)
-			}
-			x.ends(thread, "completed", "")
-		})
-		req := ReviewRequest{WorktreePath: "/w", Previous: tc.previous}
-		if tc.ran != "" {
-			req.Run = func(context.Context, string) (string, error) { return "", nil }
-		}
-		o, _, err := c.Review(t.Context(), req, "../../policies", "")
-		if err != nil {
-			t.Fatal(name, err)
-		}
-		var open, closed []string
-		for _, f := range o.Findings {
-			if f.Blocking {
-				open = append(open, f.ID)
-			}
-		}
-		for _, s := range o.Settled {
-			closed = append(closed, s.ID)
-		}
-		if strings.Join(open, " ") != tc.open || strings.Join(closed, " ") != tc.closed || (o.Verdict == "approve_advisory") != (tc.open == "") {
-			t.Errorf("%s: open %v, settled %v, %s", name, open, closed, o.Verdict)
-		}
-		_ = c.Close()
 	}
 }
 

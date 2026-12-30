@@ -16,6 +16,4 @@ Check what an interruption leaves behind. However rare the trigger, hold the mer
 
 Keep everything else as non-blocking. Drop a finding only if it is wrong.
 
-Below may be a list of problems that held the merge until now, each with an `id`. Account for every one of them. If it still holds the merge, it is a blocking finding with that `id`. If not, put it in `settled`: `fixed` if this commit repairs it, `wrong` if it does not happen, `acceptable` if it happens and you would merge anyway, and in `why` what you saw that shows it. One answer for each. For each, say what is so, not how much it matters: `usedToWork` if the people who meet it could do this on the target branch, `keepsFailing` if it now fails each time they do the same. What is on neither list, or worked before and now keeps failing, still holds the merge. Findings that are new have an empty `id`.
-
 Then give the final review in the same format. It replaces the first one. If nothing is left that you would hold the merge for, approve, and mean it. Reconsider `decider` too: would a person looking at this really add something, or would they just agree with you?

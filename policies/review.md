@@ -53,5 +53,4 @@ It is `true` when you have read all of the change and everything in it that CI w
 
 - `verdict`: `approve_advisory` if nothing is blocking, `request_changes_advisory` if something is, `comment` if you could not judge.
 - `summary`: two to four sentences: what the change does for the repository, and your answer to the question above.
-- `findings`: `severity` (high, medium, low), `blocking`, `file`, `line`, `title`, `detail` (who hits it, how, and the cost), `suggestion` (the smallest fix), `id` (that of the same finding in your previous review, else empty).
-- `settled`: empty until you are asked for it.
+- `findings`: `severity` (high, medium, low), `blocking`, `file`, `line`, `title`, `detail` (who hits it, how, and the cost), `suggestion` (the smallest fix).
