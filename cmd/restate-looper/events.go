@@ -320,7 +320,28 @@ func (c *channel) past(m ledger.Matter, at time.Time) error {
 		return err
 	}
 	_, err := c.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
-		return c.issue(m.Repo, m.Number, each)
+		type said struct {
+			what string
+			raw  json.RawMessage
+		}
+		var later []said // what wakes somebody comes after everything older is kept
+		err := c.issue(m.Repo, m.Number, func(what string, raw json.RawMessage) error {
+			var it eventItem
+			if err := json.Unmarshal(raw, &it); err != nil {
+				return err
+			}
+			if !it.CreatedAt.Before(at) || what == "comment" && !it.UpdatedAt.Before(at) {
+				later = append(later, said{what, raw})
+				return nil
+			}
+			return each(what, raw)
+		})
+		for _, s := range later {
+			if err == nil {
+				err = each(s.what, s.raw)
+			}
+		}
+		return err
 	})
 	return err
 }

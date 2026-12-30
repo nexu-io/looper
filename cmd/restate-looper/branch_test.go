@@ -136,6 +136,60 @@ func TestBranchIssueHasAPast(t *testing.T) {
 	}
 }
 
+// Reading a long discussion takes a while. Nobody is woken before all that is older is kept, even if it
+// breaks off, and the newest comment is there last although GitHub has it among the others.
+func TestBranchIssueWakesLast(t *testing.T) {
+	for _, way := range []string{"event", "catch-up"} {
+		t.Run(way, func(t *testing.T) {
+			c, wake := newTestChannel(t)
+			c.repos[slug] = "next"
+			now := time.Now().UTC().Add(time.Minute).Format(time.RFC3339)
+			comment := func(id int, at string) json.RawMessage {
+				return fmt.Appendf(nil, `{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at)
+			}
+			breaks := true
+			c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
+				if err := errors.Join(each("comment", comment(3, now)), each("comment", comment(1, "2026-01-02T00:00:00Z"))); err != nil {
+					return err
+				}
+				if len(*wake) != 0 {
+					t.Error("woken while the rest is still read")
+				}
+				if breaks {
+					return errors.New("the disk is full")
+				}
+				return each("issue", json.RawMessage(`{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`))
+			}
+			src := &fakeChanges{}
+			hear := func() error {
+				if way == "catch-up" {
+					return c.CatchUp(t.Context(), src, slug, time.Now())
+				}
+				_, err := c.Receive("issue_comment", "a", fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(3, now)), time.Now())
+				return err
+			}
+			if err := c.CatchUp(t.Context(), src, slug, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			src.items = [][2]string{{"comment", string(comment(3, now))}}
+			if err := hear(); err == nil || len(*wake) != 0 {
+				t.Fatal(err, *wake)
+			}
+			breaks = false
+			if err := hear(); err != nil || len(*wake) != 1 {
+				t.Fatal(err, *wake)
+			}
+			var ids []string
+			for _, f := range factsOf(t, c, 9) {
+				ids = append(ids, f.ID)
+			}
+			if !slices.Equal(ids, []string{"comment-1", "opened", "comment-3"}) {
+				t.Fatal(ids)
+			}
+		})
+	}
+}
+
 // GitHub refuses the second page of the comments, where somebody says no. Neither way in may go on without it.
 func TestBranchIssuePastIsWhole(t *testing.T) {
 	c, wake := newTestChannel(t)

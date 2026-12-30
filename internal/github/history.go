@@ -36,25 +36,8 @@ func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each
 }
 
 func (c *Client) changedInto(ctx context.Context, slug, base string, since time.Time, each func(what string, raw json.RawMessage) error) error {
-	for _, list := range []struct{ what, path string }{{"comment", "issues/comments?"}, {"issue", "issues?state=all&"}} {
-		if since.IsZero() {
-			break
-		}
-		err := c.each(ctx, slug, list.path+"sort=updated&direction=asc&since="+since.UTC().Format(time.RFC3339)+"&", func(raw json.RawMessage) error {
-			var it struct {
-				Link string `json:"html_url"`
-			}
-			if err := json.Unmarshal(raw, &it); err != nil || !OnIssue(slug, it.Link) {
-				return err
-			}
-			return each(list.what, raw)
-		})
-		if err != nil {
-			return fmt.Errorf("list %ss of %s: %w", list.what, slug, err)
-		}
-	}
 	// GitHub cannot leave out the old ones, but it can list them last.
-	return c.until(ctx, slug, "pulls?state=all&sort=updated&direction=desc&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) (old bool, err error) {
+	err := c.until(ctx, slug, "pulls?state=all&sort=updated&direction=desc&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) (old bool, err error) {
 		var pr gh.PullRequest
 		err = json.Unmarshal(raw, &pr)
 		return pr.GetUpdatedAt().Before(since), err
@@ -68,6 +51,27 @@ func (c *Client) changedInto(ctx context.Context, slug, base string, since time.
 		}
 		return c.comments(ctx, slug, pr.GetNumber(), each)
 	})
+	if err != nil {
+		return err
+	}
+	if since.IsZero() {
+		return nil
+	}
+	for _, list := range []struct{ what, path string }{{"comment", "issues/comments?"}, {"issue", "issues?state=all&"}} {
+		err := c.each(ctx, slug, list.path+"sort=updated&direction=asc&since="+since.UTC().Format(time.RFC3339)+"&", func(raw json.RawMessage) error {
+			var it struct {
+				Link string `json:"html_url"`
+			}
+			if err := json.Unmarshal(raw, &it); err != nil || !OnIssue(slug, it.Link) {
+				return err
+			}
+			return each(list.what, raw)
+		})
+		if err != nil {
+			return fmt.Errorf("list %ss of %s: %w", list.what, slug, err)
+		}
+	}
+	return nil
 }
 
 // OnIssue says whether an address is that of an issue or a comment on one, and not of a pull request.
