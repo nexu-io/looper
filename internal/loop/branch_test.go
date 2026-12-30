@@ -144,3 +144,35 @@ func TestBranchPendingReview(t *testing.T) {
 		})
 	}
 }
+
+// An issue belongs to no branch, so it is looked after, and may get a fix.
+func TestBranchIssue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.base, f.mayFix = "", true
+		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
+			if n != 1 {
+				return Judgment{}, nil
+			}
+			return Judgment{Steps: []Step{{Action: "fix", Text: "please"}}}, nil
+		}
+		l := f.loop()
+		l.Bases = map[string]string{pr.Repo: "next"}
+		fixes := 0
+		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+			fixes++
+			return true, "opened", nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { cancel(); l.Wait() }()
+		f.add(l, pr, "first", "comment", "")
+		pass(time.Hour)
+		if len(f.prompts(pr)) == 0 || fixes != 1 {
+			t.Fatal(fixes, f.kinds(pr))
+		}
+	})
+}

@@ -379,9 +379,9 @@ func (l *Loop) settled(st *state) (at time.Time) {
 	return at
 }
 
-// outside says whether base is another branch than the one Looper looks after there.
+// outside says whether base is another branch than the one Looper looks after there. An issue has none.
 func (l *Loop) outside(m ledger.Matter, base string) bool {
-	return l.Bases[m.Repo] != "" && base != l.Bases[m.Repo]
+	return base != "" && l.Bases[m.Repo] != "" && base != l.Bases[m.Repo]
 }
 
 // look finishes what was left over and then, if it is time, takes one judgment. A time means

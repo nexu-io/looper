@@ -15,7 +15,8 @@ import (
 
 // Changed passes on every issue, pull request and comment changed since then, as GitHub's own
 // JSON. They have the same shape as in webhook payloads. what is issue, comment or line_comment.
-// Of a repository with one branch to look after it is only the pull requests into that.
+// Of a repository with one branch to look after it is only the pull requests into that, and the issues,
+// except the first time: the old ones of all branches can be thousands.
 func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each func(what string, raw json.RawMessage) error) error {
 	if base := c.bases[slug]; base != "" {
 		return c.changedInto(ctx, slug, base, since, each)
@@ -35,6 +36,21 @@ func (c *Client) Changed(ctx context.Context, slug string, since time.Time, each
 }
 
 func (c *Client) changedInto(ctx context.Context, slug, base string, since time.Time, each func(what string, raw json.RawMessage) error) error {
+	if !since.IsZero() {
+		err := c.each(ctx, slug, "issues?state=all&sort=updated&direction=asc&since="+since.UTC().Format(time.RFC3339)+"&", func(raw json.RawMessage) error {
+			var it gh.Issue
+			if err := json.Unmarshal(raw, &it); err != nil || it.IsPullRequest() {
+				return err
+			}
+			if err := each("issue", raw); err != nil || it.GetComments() == 0 {
+				return err
+			}
+			return c.said(ctx, slug, "issues", it.GetNumber(), "comment", each)
+		})
+		if err != nil {
+			return fmt.Errorf("list issues of %s: %w", slug, err)
+		}
+	}
 	// GitHub cannot leave out the old ones, but it can list them last.
 	return c.until(ctx, slug, "pulls?state=all&sort=updated&direction=desc&base="+url.QueryEscape(base)+"&", func(raw json.RawMessage) (old bool, err error) {
 		var pr gh.PullRequest
@@ -70,11 +86,15 @@ func (c *Client) Said(ctx context.Context, slug string, number int, each func(wh
 
 func (c *Client) comments(ctx context.Context, slug string, number int, each func(what string, raw json.RawMessage) error) error {
 	for _, list := range []struct{ what, path string }{{"comment", "issues"}, {"line_comment", "pulls"}} {
-		if err := c.each(ctx, slug, fmt.Sprintf("%s/%d/comments?", list.path, number), func(raw json.RawMessage) error { return each(list.what, raw) }); err != nil {
+		if err := c.said(ctx, slug, list.path, number, list.what, each); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c *Client) said(ctx context.Context, slug, path string, number int, what string, each func(what string, raw json.RawMessage) error) error {
+	return c.each(ctx, slug, fmt.Sprintf("%s/%d/comments?", path, number), func(raw json.RawMessage) error { return each(what, raw) })
 }
 
 // Reviews passes on every review of a pull request.

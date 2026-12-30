@@ -224,7 +224,7 @@ func ciKind(event string, c *checkItem) string {
 	}
 }
 
-// into says whether an event is about this branch or a pull request into it, and takes the other
+// into says whether an event is about this branch, a pull request into it or an issue, and takes the other
 // pull requests out of a check they share.
 func (c *channel) into(base, repo string, p *eventPayload) (bool, error) {
 	check := cmp.Or(p.CheckRun, p.CheckSuite)
@@ -234,6 +234,8 @@ func (c *channel) into(base, repo string, p *eventPayload) (bool, error) {
 	case p.Issue != nil && p.Issue.PullRequest != nil: // a comment, which does not say it
 		now, err := c.base(repo, p.Issue.Number)
 		return now == base, err
+	case p.Issue != nil: // it belongs to no branch
+		return true, nil
 	case check != nil && len(check.PullRequests) > 0:
 		check.PullRequests = slices.DeleteFunc(check.PullRequests, func(pr eventItem) bool { return pr.Base.Ref != base })
 		return len(check.PullRequests) > 0, nil

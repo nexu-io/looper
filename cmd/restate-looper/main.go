@@ -66,7 +66,7 @@ Add -h to either for all flags.
 
 func runServe(args []string) (err error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle, or owner/repo:branch for only the pull requests into that branch; other events are ignored")
+	repos := fs.String("repos", "nexu-io/looper", "Comma-separated owner/repo list to handle, or owner/repo:branch for only the issues and the pull requests into that branch; other events are ignored")
 	pollEvery := fs.Duration("poll-deliveries", 5*time.Second, "How often to read new events from GitHub")
 	appCreds := fs.String("app-creds", ghclient.DefaultAppPath(), "The GitHub App's credentials, as setup-app saved them")
 	workDir := fs.String("work-dir", ".restate-looper", "Folder for the ledger, the goals and checkouts")
