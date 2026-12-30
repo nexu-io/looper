@@ -34,7 +34,9 @@ type channel struct {
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
-	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
+	// what GitHub has on an issue, its comments first
+	issue  func(repo string, number int, each func(what string, raw json.RawMessage) error) error
+	asleep sync.Map // matters that could not be woken, until an event is delivered again
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -110,6 +112,19 @@ type eventPayload struct {
 		ID      string `json:"id"`
 		Message string `json:"message"`
 	} `json:"commits"`
+}
+
+// number is that of the issue or pull request, which a comment says only in an address.
+func (it *eventItem) number() (int, error) {
+	if it.Number != 0 {
+		return it.Number, nil
+	}
+	url := cmp.Or(it.IssueURL, it.PullURL)
+	n, err := strconv.Atoi(url[strings.LastIndex(url, "/")+1:])
+	if err != nil {
+		return 0, fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
+	}
+	return n, nil
 }
 
 func (it *eventItem) opened() ledger.Fact {
@@ -284,6 +299,11 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	if len(numbers) == 0 {
 		numbers = []int{0}
 	}
+	if base != "" && p.Issue != nil && p.Issue.PullRequest == nil && p.Action != "opened" {
+		if err := c.past(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.At); err != nil {
+			return false, err
+		}
+	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
 		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, event == "push" && p.Ref != "refs/heads/"+cmp.Or(base, p.Repository.DefaultBranch)); err != nil {
@@ -291,6 +311,18 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 		}
 	}
 	return true, nil
+}
+
+// past records what was said on an issue before we first hear of it, as the first catch-up for a branch
+// leaves the issues out. Nobody should judge one by its last word. What is older than at wakes nobody.
+func (c *channel) past(m ledger.Matter, at time.Time) error {
+	if known, err := c.latest(m, "opened"); err != nil || known.ID != "" {
+		return err
+	}
+	_, err := c.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
+		return c.issue(m.Repo, m.Number, each)
+	})
+	return err
 }
 
 // closes finds the issues that a pull request says it closes, in the words GitHub knows: #2,
@@ -372,8 +404,9 @@ func (c *channel) rouse(m ledger.Matter, isNew bool) error {
 }
 
 const (
-	catchUpEvery = 24 * time.Hour
-	caughtUp     = "caught-up"
+	catchUpEvery   = 24 * time.Hour
+	catchUpOverlap = time.Hour
+	caughtUp       = "caught-up"
 )
 
 type changeSource interface {
@@ -408,10 +441,25 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	}
 	whole := since.IsZero()
 	if !whole {
-		since = since.Add(-time.Hour)
+		since = since.Add(-catchUpOverlap)
 	}
 	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
-		return source.Changed(ctx, repo, since, each)
+		return source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
+			var it eventItem
+			if err := json.Unmarshal(raw, &it); err != nil {
+				return err
+			}
+			if c.repos[repo] != "" && ghclient.OnIssue(repo, it.Link) {
+				n, err := it.number()
+				if err != nil {
+					return err
+				}
+				if err := c.past(ledger.Matter{Repo: repo, Number: n}, since.Add(catchUpOverlap)); err != nil {
+					return err
+				}
+			}
+			return each(what, raw)
+		})
 	})
 	if err != nil {
 		return err
@@ -458,19 +506,16 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
-		m, facts := ledger.Matter{Repo: repo, Number: it.Number}, []ledger.Fact{}
+		n, err := it.number()
+		if err != nil {
+			return err
+		}
+		m, facts := ledger.Matter{Repo: repo, Number: n}, []ledger.Fact{}
 		if what == "issue" {
 			if facts, err = c.missed(m, &it); err != nil {
 				return err
 			}
 		} else {
-			url := it.IssueURL
-			if what == "line_comment" {
-				url = it.PullURL
-			}
-			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
-				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
-			}
 			kind := strings.ReplaceAll(what, "_", "-")
 			first := it.comment(kind, false)
 			known, err := c.version(m, first.ID)

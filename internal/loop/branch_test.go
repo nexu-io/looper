@@ -150,7 +150,7 @@ func TestBranchIssue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
-		f.base, f.mayFix = "", true
+		f.issue, f.base, f.mayFix = true, "", true
 		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 			if n != 1 {
 				return Judgment{}, nil
