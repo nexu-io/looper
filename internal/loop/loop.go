@@ -97,6 +97,7 @@ type Loop struct {
 	busy    map[ledger.Matter]lock
 	reviews map[string]context.CancelFunc // running now, by matter and the ID of the fact that asked
 	waking  sync.Mutex
+	asking  sync.Mutex // for a second look: finding that there is none and asking for one are one step
 	budget  sync.Mutex // counting and reserving are one step, for model calls and public steps
 	slots   lock
 	work    sync.WaitGroup
