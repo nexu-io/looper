@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -51,6 +52,8 @@ type PR struct {
 	AllFiles []string
 	Setup    Setup
 	AskedFor string // of a fix by Looper: the issue, and what its writer reported last
+
+	version version
 }
 
 // CheckRunSummary is one check on the current commit.
@@ -281,11 +284,11 @@ func (c *Client) FetchPR(ctx context.Context, owner, repo string, number int) (*
 	if err != nil {
 		return nil, fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	p := &PR{Body: pr.GetBody(), State: pr.GetState(), HeadRepo: pr.GetHead().GetRepo().GetFullName()}
+	p := &PR{Body: pr.GetBody(), State: pr.GetState(), HeadRepo: pr.GetHead().GetRepo().GetFullName(), version: versionOf(pr)}
 	if pr.GetMerged() {
 		p.State = "merged"
 	}
-	if p.AllFiles, err = c.files(ctx, owner, repo, number); err != nil {
+	if p.AllFiles, err = c.filesOf(ctx, owner, repo, pr); err != nil {
 		return nil, err
 	}
 	p.PRState = PRState{
@@ -319,25 +322,22 @@ func (c *Client) files(ctx context.Context, owner, repo string, number int) (out
 	return out, nil
 }
 
-type filesAt struct {
-	head, base string
-	files      []string
+// version is what GitHub compares for a pull request. While it stays, so do its files and commits.
+// The base commit is not the tip of the target branch, and moves much less often.
+type version struct{ head, base, baseSHA string }
+
+func versionOf(pr *gh.PullRequest) version {
+	return version{pr.GetHead().GetSHA(), pr.GetBase().GetRef(), pr.GetBase().GetSHA()}
 }
 
-// filesOf is files of a listed pull request, asked for once per commit and target branch. There are
-// many of these, and the cache starts anew with each token.
+func filesKey(owner, repo string, number int) string {
+	return strings.ToLower(fmt.Sprintf("files of %s/%s#%d", owner, repo, number))
+}
+
 func (c *Client) filesOf(ctx context.Context, owner, repo string, pr *gh.PullRequest) ([]string, error) {
-	key, now := fmt.Sprintf("%s/%s#%d", owner, repo, pr.GetNumber()), filesAt{head: pr.GetHead().GetSHA(), base: pr.GetBase().GetRef()}
-	if known, ok := c.known.Load(key); ok {
-		if known := known.(filesAt); known.head == now.head && known.base == now.base {
-			return known.files, nil
-		}
-	}
-	var err error
-	if now.files, err = c.files(ctx, owner, repo, pr.GetNumber()); err == nil {
-		c.known.Store(key, now)
-	}
-	return now.files, err
+	return once(c, filesKey(owner, repo, pr.GetNumber()), versionOf(pr), func() ([]string, error) {
+		return c.files(ctx, owner, repo, pr.GetNumber())
+	})
 }
 
 // observe also reads the checks and the latest comments on the current code.
@@ -401,6 +401,8 @@ func (c *Client) observe(ctx context.Context, owner, repo string, number int) (*
 	return p, nil
 }
 
+var errOtherCommits = errors.New("the commits listed do not end with the current one")
+
 // ViewPR reads one pull request and how the other open ones relate to it.
 func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*PRView, error) {
 	m, err := c.observe(ctx, owner, repo, number)
@@ -408,15 +410,18 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		return nil, err
 	}
 	v := &PRView{PRState: m.PRState, State: m.State, Setup: m.Setup, Neighbours: []PRNeighbour{}}
-	commits, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
-		return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
+	commits, err := once(c, fmt.Sprintf("commits of %s/%s#%d", owner, repo, number), m.version, func() ([]*gh.RepositoryCommit, error) {
+		all, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
+			return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
+		})
+		// GitHub lists the first 250 only, and somebody may just have pushed: better none than the wrong ones.
+		if n := len(all); n > 0 && all[n-1].GetSHA() != v.HeadSHA {
+			return nil, errOtherCommits
+		}
+		return all, err
 	})
-	if err != nil && !Final(err) {
+	if err != nil && !errors.Is(err, errOtherCommits) && !Final(err) {
 		return nil, fmt.Errorf("list the commits of #%d: %w", number, err)
-	}
-	// GitHub lists the first 250 only, and somebody may just have pushed: better none than the wrong ones.
-	if n := len(commits); n > 0 && commits[n-1].GetSHA() != v.HeadSHA {
-		commits = nil
 	}
 	for _, cm := range commits[max(0, len(commits)-snapshotCommits):] {
 		v.Commits = append(v.Commits, CommitSummary{SHA: cm.GetSHA(), CommittedAt: cm.GetCommit().GetCommitter().GetDate().Time, Message: clip(cm.GetCommit().GetMessage(), snapshotBody)})
@@ -436,7 +441,11 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 			v.Comments[i].Resolved = threads[cm.ID].IsResolved || threads[cm.ReplyTo].IsResolved
 		}
 	}
-	others, _, err := c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Base: c.bases[strings.ToLower(owner+"/"+repo)], Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1}})
+	// They only give hints, and the list changes with every comment anywhere: once a minute is enough.
+	others, err := once(c, fmt.Sprintf("open in %s/%s", owner, repo), time.Now().Truncate(time.Minute), func() (out []*gh.PullRequest, err error) {
+		out, _, err = c.gh.PullRequests.List(ctx, owner, repo, &gh.PullRequestListOptions{State: "open", Base: c.bases[strings.ToLower(owner+"/"+repo)], Sort: "updated", Direction: "desc", ListOptions: gh.ListOptions{PerPage: snapshotPRs + 1}})
+		return out, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("list open pull requests: %w", err)
 	}
@@ -549,12 +558,14 @@ type Status struct {
 }
 
 func (c *Client) Status(ctx context.Context, owner, repo string, number int) (s Status, err error) {
-	it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
-	if err != nil {
-		return s, fmt.Errorf("get #%d: %w", number, err)
-	}
-	if !it.IsPullRequest() {
-		return Status{Open: it.GetState() == "open"}, nil
+	if _, pull := c.known.Load(filesKey(owner, repo, number)); !pull {
+		it, _, err := c.gh.Issues.Get(ctx, owner, repo, number)
+		if err != nil {
+			return s, fmt.Errorf("get #%d: %w", number, err)
+		}
+		if !it.IsPullRequest() {
+			return Status{Open: it.GetState() == "open"}, nil
+		}
 	}
 	pr, _, err := c.gh.PullRequests.Get(ctx, owner, repo, number)
 	if err != nil {

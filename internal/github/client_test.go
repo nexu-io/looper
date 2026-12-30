@@ -59,6 +59,8 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 		}
 		full.Add(1)
 		_, _ = w.Write([]byte(body))
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte("\n")) // comes after what a decoder needs, as from GitHub
 	}))
 	defer srv.Close()
 	c, err := NewClient(ClientConfig{BaseURL: srv.URL})
@@ -77,7 +79,7 @@ func TestReadsAskEveryTimeAndUseTheCache(t *testing.T) {
 			t.Fatalf("comments on code that is gone do not count: %+v", p.Comments)
 		}
 	}
-	if full.Load() != 6 || unchanged.Load() != 6 {
+	if full.Load() != 6 || unchanged.Load() != 4 { // the two pages of files are not asked for again
 		t.Fatalf("%d full answers, %d unchanged", full.Load(), unchanged.Load())
 	}
 }
@@ -370,6 +372,19 @@ func TestGitNeverUsesAPersonsLogin(t *testing.T) {
 }
 
 // GitHub counts calls to repositories apart from the App's own, so events are read after the first run out.
+// What GitHub did not confirm for an hour was sent for a token that is gone, and would pile up.
+func TestOldAnswersAreForgotten(t *testing.T) {
+	t.Parallel()
+	a := &answers{at: map[string]answer{"old": {raw: []byte("x"), used: time.Now().Add(-61 * time.Minute)}, "used": {raw: []byte("y"), used: time.Now().Add(-time.Minute)}}}
+	a.Set("new", []byte("z"))
+	if _, old := a.Get("old"); old || len(a.at) != 2 {
+		t.Fatal(a.at)
+	}
+	if a.Delete("new"); len(a.at) != 1 {
+		t.Fatal(a.at)
+	}
+}
+
 func TestEventsAreReadWhenRepositoriesAreNot(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

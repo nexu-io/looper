@@ -1,9 +1,12 @@
 package github
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -57,26 +60,91 @@ type Client struct {
 	runIn          string
 	runPoll        time.Duration
 	logWait        time.Duration // for the log of a failed check
-	known          sync.Map      // owner/repo#number -> filesAt
+	known          sync.Map      // what once read, such as "files of owner/repo#7" -> reading
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// cached reads through a cache, and refuses everything else. GitHub marks answers fresh for a
-// minute. Ask every time instead (free when nothing changed), or new commits show up late.
-func cached(next http.RoundTripper) http.RoundTripper {
-	cache := httpcache.NewMemoryCacheTransport()
-	cache.Transport = next
+// readOnly refuses everything that could change something.
+func readOnly(next http.RoundTripper) http.RoundTripper {
 	return roundTrip(func(req *http.Request) (*http.Response, error) {
 		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			return nil, fmt.Errorf("%w: %s %s", ErrWriteBlocked, req.Method, req.URL.Path)
 		}
+		return next.RoundTrip(req)
+	})
+}
+
+// cached reads through a cache. GitHub marks answers fresh for a minute. Ask every time instead
+// (free when nothing changed), or new commits show up late.
+func cached(next http.RoundTripper) http.RoundTripper {
+	cache := httpcache.NewTransport(&answers{at: map[string]answer{}})
+	cache.Transport = next
+	return roundTrip(func(req *http.Request) (*http.Response, error) {
 		req = req.Clone(req.Context())
 		req.Header.Set("Cache-Control", "max-age=0")
-		return cache.RoundTrip(req)
+		resp, err := cache.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		// The cache keeps only what was read to its very end, and a JSON decoder stops before that.
+		body, err := io.ReadAll(resp.Body)
+		if err = errors.Join(err, resp.Body.Close()); err != nil {
+			return nil, err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		return resp, nil
 	})
+}
+
+// answers keeps what GitHub said for as long as it helps: with a new token, which comes every hour,
+// GitHub sends everything again.
+type answers struct {
+	mu sync.Mutex
+	at map[string]answer
+}
+
+type answer struct {
+	raw  []byte
+	used time.Time // when GitHub last sent or confirmed it
+}
+
+func (a *answers) Get(key string) ([]byte, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	got, ok := a.at[key]
+	return got.raw, ok
+}
+
+func (a *answers) Set(key string, raw []byte) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
+	maps.DeleteFunc(a.at, func(_ string, old answer) bool { return now.Sub(old.used) > time.Hour })
+	a.at[key] = answer{raw, now}
+}
+
+func (a *answers) Delete(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.at, key)
+}
+
+type reading struct{ at, got any }
+
+// once reads what only changes together with at, and then remembers it. The cache does not do that,
+// as it starts anew with each token.
+func once[T any](c *Client, what string, at any, read func() (T, error)) (T, error) {
+	if known, ok := c.known.Load(what); ok && known.(reading).at == at {
+		return known.(reading).got.(T), nil
+	}
+	got, err := read()
+	if err == nil {
+		c.known.Store(what, reading{at, got})
+	}
+	return got, err
 }
 
 func given(in []string) (out []string) {
@@ -138,8 +206,8 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		out.BaseURL = base
 		return out
 	}
-	c.gh = client(cached(login))
-	c.eventsGH = client(cached(login))
+	c.gh = client(readOnly(cached(login)))
+	c.eventsGH = client(readOnly(login)) // each event is read once, so there is nothing to keep
 	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, approve: c.approveInto, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
 }

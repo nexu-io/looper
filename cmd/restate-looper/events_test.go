@@ -506,6 +506,13 @@ func TestCatchUp(t *testing.T) {
 	if !src.since[0].IsZero() || time.Since(src.since[1]) > 2*time.Hour {
 		t.Fatal(src.since)
 	}
+	if at, _, err := c.caughtUpAt(slug); err != nil || time.Since(at) > time.Minute {
+		t.Fatal("a restart would read it all again", at, err)
+	}
+	c.repos[slug] = "next"
+	if at, _, err := c.caughtUpAt(slug); err != nil || !at.IsZero() {
+		t.Fatal("the history of another branch was never read", at, err)
+	}
 }
 
 // What reviewers said before Looper came is history too: it must know it, and wake nobody.
