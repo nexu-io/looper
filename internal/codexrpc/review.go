@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -122,102 +121,135 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 		return nil, 0, err
 	}
 	defer s.close()
-	var open []ReviewFinding // what held the merge so far
 	previous := &Opinion{}
-	if req.Previous != "" && json.Unmarshal([]byte(req.Previous), previous) == nil {
-		for _, f := range previous.Findings {
-			if f.Blocking && f.ID != "" {
-				open = append(open, f)
-			}
+	if req.Previous != "" && json.Unmarshal([]byte(req.Previous), previous) != nil {
+		previous = &Opinion{} // not readable, so nothing to go on from
+	}
+	held := register{given: map[string]bool{}}
+	for _, s := range previous.Settled {
+		held.given[s.ID] = true
+	}
+	for _, f := range previous.Findings {
+		if f.ID != "" {
+			held.given[f.ID] = true
 		}
-		if open = holding(open, previous); len(open) > 0 {
-			raw, err := json.MarshalIndent(previous, "", " ")
-			if err != nil {
-				return nil, 0, err
-			}
-			req.Previous = string(raw)
+	}
+	held.add(previous)
+	if len(held.open) > 0 {
+		raw, err := json.MarshalIndent(previous, "", " ") // with the numbers
+		if err != nil {
+			return nil, 0, err
 		}
+		req.Previous = string(raw)
 	}
 	first := &Opinion{}
 	tokens, err := s.ask(ctx, reviewPrompt(req), reviewSchema, first)
 	// The code is a stranger's, so it is read first and runs only if that found it safe.
 	if err == nil && req.Run != nil && first.SafeToRun {
+		held.add(first)
 		s.runs = maxRuns
 		first = &Opinion{}
-		tokens, err = s.ask(ctx, policies[3], reviewSchema, first)
+		tokens, err = s.ask(ctx, policies[3]+held.list(), reviewSchema, first)
 		s.runs = 0
 	}
-	first.Settled = previous.Settled // kept, and their numbers stay taken
-	if err != nil || len(first.Findings)+len(open) == 0 {
+	if err != nil {
 		return first, tokens, err
 	}
-	// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
-	// model looks again as the maintainer and decides what is worth holding the merge for.
-	open = holding(open, first)
-	ask := policies[2]
-	if len(open) > 0 {
-		raw, err := json.MarshalIndent(open, "", " ")
-		if err != nil {
-			return nil, tokens, err
+	held.add(first)
+	last := first
+	if len(first.Findings)+len(held.open) > 0 {
+		// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
+		// model looks again as the maintainer and decides what is worth holding the merge for.
+		last = &Opinion{}
+		if tokens, err = s.ask(ctx, policies[2]+held.list(), reviewSchema, last); err != nil {
+			return last, tokens, err
 		}
-		ask += "\n\nHeld the merge until now:\n" + string(raw)
 	}
-	last := &Opinion{}
-	tokens, err = s.ask(ctx, ask, reviewSchema, last)
-	if err == nil {
-		last.keepOpen(open)
-		last.Settled = slices.Concat(previous.Settled, last.Settled)
-		holding(open, last) // numbers what the last look added
-	}
-	return last, tokens, err
+	held.close(last, previous.Settled)
+	return last, tokens, nil
 }
 
-// holding adds what o would hold the merge for to open, and numbers what is new.
-func holding(open []ReviewFinding, o *Opinion) []ReviewFinding {
-	next := 1
-	taken := func(id string) {
-		if n, err := strconv.Atoi(strings.TrimPrefix(id, "F")); err == nil {
-			next = max(next, n+1)
-		}
-	}
-	for _, f := range slices.Concat(open, o.Findings) {
-		taken(f.ID)
-	}
-	for _, s := range o.Settled {
-		taken(s.ID)
-	}
+// register holds what stood in the way of a merge, until a review says what became of it.
+type register struct {
+	given map[string]bool // every number so far
+	open  []ReviewFinding
+}
+
+// add numbers what o holds the merge for, and keeps it open. A number that was given before stays,
+// but stands for one finding only.
+func (r *register) add(o *Opinion) {
+	used := map[string]bool{}
 	for i := range o.Findings {
 		f := &o.Findings[i]
-		if !f.Blocking || slices.ContainsFunc(open, func(b ReviewFinding) bool { return b.ID == f.ID }) {
+		if !f.Blocking {
 			continue
 		}
-		f.ID = fmt.Sprintf("F%d", next)
-		next++
-		open = append(open, *f)
+		if !r.given[f.ID] || used[f.ID] {
+			n := 1
+			for r.given[fmt.Sprintf("F%d", n)] {
+				n++
+			}
+			f.ID = fmt.Sprintf("F%d", n)
+			r.given[f.ID] = true
+		}
+		used[f.ID] = true
+		if i := slices.IndexFunc(r.open, func(b ReviewFinding) bool { return b.ID == f.ID }); i >= 0 {
+			r.open[i] = *f
+		} else {
+			r.open = append(r.open, *f)
+		}
 	}
-	return open
 }
 
-// keepOpen puts back what held the merge and was neither found again nor settled. That something
-// worked and now fails each time is a fact, which no gain elsewhere settles.
-func (o *Opinion) keepOpen(open []ReviewFinding) {
+func (r *register) list() string {
+	if len(r.open) == 0 {
+		return ""
+	}
+	raw, _ := json.MarshalIndent(r.open, "", " ") // strings and numbers only
+	return "\n\nHeld the merge until now. Whoever finds one again keeps its `id`:\n" + string(raw)
+}
+
+// close puts back what the last answer neither found again nor settled. That something worked and
+// now fails each time is a fact, which no gain elsewhere settles.
+func (r *register) close(o *Opinion, before []Settled) {
 	answers := o.Settled
+	r.add(o)
 	o.Settled = nil
-	for _, was := range open {
+	for _, was := range r.open {
 		if slices.ContainsFunc(o.Findings, func(f ReviewFinding) bool { return f.ID == was.ID && f.Blocking }) {
 			continue
 		}
-		why := "nothing says what became of it"
-		if i := slices.IndexFunc(answers, func(s Settled) bool { return s.ID == was.ID }); i >= 0 {
-			if s := answers[i]; s.How != "acceptable" || !s.UsedToWork || !s.KeepsOn {
-				o.Settled = append(o.Settled, s)
-				continue
-			}
+		said := slices.DeleteFunc(slices.Clone(answers), func(s Settled) bool { return s.ID != was.ID || strings.TrimSpace(s.Why) == "" })
+		why := ""
+		switch {
+		case len(said) == 0:
+			why = "nothing says what became of it"
+		case len(said) > 1:
+			why = "there is more than one answer to what became of it"
+		case said[0].How == "acceptable" && said[0].UsedToWork && said[0].KeepsOn:
 			why = "it worked before and now fails each time"
+		default:
+			o.Settled = append(o.Settled, said[0])
+			continue
 		}
-		o.Findings = append(slices.DeleteFunc(o.Findings, func(f ReviewFinding) bool { return f.ID == was.ID }), was)
-		o.Verdict = "request_changes_advisory"
+		// The newest words for it, if it is still mentioned.
+		if i := slices.IndexFunc(o.Findings, func(f ReviewFinding) bool { return f.ID == was.ID }); i >= 0 {
+			o.Findings[i].Blocking = true
+		} else {
+			o.Findings = append(o.Findings, was)
+		}
 		o.Summary += fmt.Sprintf("\nNot approved after all: %s (%s) still holds the merge, because %s.", was.ID, was.Title, why)
+	}
+	blocks := func(id string) bool {
+		return slices.ContainsFunc(o.Findings, func(f ReviewFinding) bool { return f.Blocking && f.ID == id })
+	}
+	for _, s := range slices.Backward(before) {
+		if !blocks(s.ID) && !slices.ContainsFunc(o.Settled, func(n Settled) bool { return n.ID == s.ID }) {
+			o.Settled = slices.Insert(o.Settled, 0, s)
+		}
+	}
+	if o.Verdict == "approve_advisory" && slices.ContainsFunc(o.Findings, func(f ReviewFinding) bool { return f.Blocking }) {
+		o.Verdict = "request_changes_advisory"
 	}
 }
 
