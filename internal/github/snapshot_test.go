@@ -112,6 +112,12 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if got := []int{asked["/repos/o/r/pulls/8/files"], asked["/repos/o/r/pulls/9/files"], asked["/repos/o/r/pulls/10/files"]}; !slices.Equal(got, []int{2, 2, 1}) {
 		t.Errorf("read the files of the others %v times", got)
 	}
+	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"base":{"ref":"main"`, `"base":{"sha":"moved","ref":"main"`, 1)
+	replies["/repos/o/r/pulls/10/files"] = `[{"filename":"a.go"}]`
+	c.known.Delete("open in o/r")
+	if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || !slices.Equal(v.Neighbours[2].SharedFiles, []string{"a.go"}) {
+		t.Errorf("only the base commit moved: %v %+v", err, v)
+	}
 }
 
 func TestViewIssueStatesWhatClosesIt(t *testing.T) {

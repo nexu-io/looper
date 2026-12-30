@@ -52,6 +52,8 @@ type PR struct {
 	AllFiles []string
 	Setup    Setup
 	AskedFor string // of a fix by Looper: the issue, and what its writer reported last
+
+	version version
 }
 
 // CheckRunSummary is one check on the current commit.
@@ -282,7 +284,7 @@ func (c *Client) FetchPR(ctx context.Context, owner, repo string, number int) (*
 	if err != nil {
 		return nil, fmt.Errorf("get pull request #%d: %w", number, err)
 	}
-	p := &PR{Body: pr.GetBody(), State: pr.GetState(), HeadRepo: pr.GetHead().GetRepo().GetFullName()}
+	p := &PR{Body: pr.GetBody(), State: pr.GetState(), HeadRepo: pr.GetHead().GetRepo().GetFullName(), version: versionOf(pr)}
 	if pr.GetMerged() {
 		p.State = "merged"
 	}
@@ -320,11 +322,12 @@ func (c *Client) files(ctx context.Context, owner, repo string, number int) (out
 	return out, nil
 }
 
-// version is the code of a pull request. While it stays, so do its files and commits.
-type version struct{ head, base string }
+// version is what GitHub compares for a pull request. While it stays, so do its files and commits.
+// The base commit is not the tip of the target branch, and moves much less often.
+type version struct{ head, base, baseSHA string }
 
 func versionOf(pr *gh.PullRequest) version {
-	return version{pr.GetHead().GetSHA(), pr.GetBase().GetRef()}
+	return version{pr.GetHead().GetSHA(), pr.GetBase().GetRef(), pr.GetBase().GetSHA()}
 }
 
 func filesKey(owner, repo string, number int) string {
@@ -407,7 +410,7 @@ func (c *Client) ViewPR(ctx context.Context, owner, repo string, number int) (*P
 		return nil, err
 	}
 	v := &PRView{PRState: m.PRState, State: m.State, Setup: m.Setup, Neighbours: []PRNeighbour{}}
-	commits, err := once(c, fmt.Sprintf("commits of %s/%s#%d", owner, repo, number), version{v.HeadSHA, v.Base}, func() ([]*gh.RepositoryCommit, error) {
+	commits, err := once(c, fmt.Sprintf("commits of %s/%s#%d", owner, repo, number), m.version, func() ([]*gh.RepositoryCommit, error) {
 		all, err := pages(math.MaxInt, func(at gh.ListOptions) ([]*gh.RepositoryCommit, *gh.Response, error) {
 			return c.gh.PullRequests.ListCommits(ctx, owner, repo, number, &at)
 		})
