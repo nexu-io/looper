@@ -171,6 +171,16 @@ func TestBranchIssue(t *testing.T) {
 		defer func() { cancel(); l.Wait() }()
 		f.add(l, pr, "first", "comment", "")
 		pass(time.Hour)
+		if len(f.prompts(pr)) != 0 {
+			t.Fatal("judged before all that was said is there")
+		}
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "opened", Kind: kindOpened, Quiet: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Wake(pr); err != nil {
+			t.Fatal(err)
+		}
+		pass(time.Hour)
 		if len(f.prompts(pr)) == 0 || fixes != 1 {
 			t.Fatal(fixes, f.kinds(pr))
 		}

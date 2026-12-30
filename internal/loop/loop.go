@@ -406,6 +406,8 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 			return again, err
 		} else if now.Pull && l.outside(m, now.Base) { // no model until it comes back, which an event says at once
 			return time.Now().Add(24 * time.Hour), nil
+		} else if !now.Pull && !st.has(kindOpened) { // what was said on it is still being read
+			return time.Now().Add(24 * time.Hour), nil
 		}
 	}
 	if err := l.reviewNewCode(m, st); err != nil {

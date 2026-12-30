@@ -314,54 +314,25 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 }
 
 // past records what was said on an issue before we first hear of it, as the first catch-up for a branch
-// leaves the issues out. Nobody should judge one by its last word, so all of it is kept before anybody is
-// woken, and only by the newest of what is not older than at. That it was opened is kept after the
-// comments and says that they are complete.
+// leaves the issues out. What came since the last catch-up, or since at if there was none, is news. That
+// it was opened is kept after the comments: without it they may not be complete, and the loop waits.
 func (c *channel) past(m ledger.Matter, at time.Time) error {
 	if known, err := c.latest(m, "opened"); err != nil || known.ID != "" {
 		return err
 	}
-	quiet := true
-	_, err := c.changes(context.Background(), nil, m.Repo, at, func(ledger.Fact) bool { return quiet }, func(each func(string, json.RawMessage) error) error {
-		type said struct {
-			what string
-			raw  json.RawMessage
-			at   time.Time
-		}
-		var all, newest []said
-		err := c.issue(m.Repo, m.Number, func(what string, raw json.RawMessage) error {
-			var it eventItem
-			if err := json.Unmarshal(raw, &it); err != nil {
-				return err
-			}
-			s := said{what, raw, it.CreatedAt}
-			if what == "comment" && it.UpdatedAt.After(s.at) {
-				s.at = it.UpdatedAt
-			}
-			if s.at.Before(at) || it.User.Login == c.self || newest != nil && s.at.Before(newest[0].at) {
-				all = append(all, s)
-				return nil
-			}
-			all, newest = append(all, newest...), []said{s}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		for _, s := range all {
-			if err := each(s.what, s.raw); err != nil {
-				return err
-			}
-		}
-		quiet = false
-		for _, s := range newest {
-			if err := each(s.what, s.raw); err != nil {
-				return err
-			}
-		}
-		return nil
+	if last, _, err := c.caughtUpAt(m.Repo); err != nil {
+		return err
+	} else if !last.IsZero() {
+		at = last
+	}
+	silent := &channel{ledger: c.ledger, repos: c.repos, self: c.self}
+	_, err := silent.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
+		return c.issue(m.Repo, m.Number, each)
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return c.rouse(m, true) // whether or not there is news, which may have been kept before a restart
 }
 
 func issuesOf(ctx context.Context, client *ghclient.Client) func(string, int, func(string, json.RawMessage) error) error {
@@ -453,9 +424,8 @@ func (c *channel) rouse(m ledger.Matter, isNew bool) error {
 }
 
 const (
-	catchUpEvery   = 24 * time.Hour
-	catchUpOverlap = time.Hour
-	caughtUp       = "caught-up"
+	catchUpEvery = 24 * time.Hour
+	caughtUp     = "caught-up"
 )
 
 type changeSource interface {
@@ -490,7 +460,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	}
 	whole := since.IsZero()
 	if !whole {
-		since = since.Add(-catchUpOverlap)
+		since = since.Add(-time.Hour)
 	}
 	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
 		return source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
@@ -503,7 +473,7 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 				if err != nil {
 					return err
 				}
-				if err := c.past(ledger.Matter{Repo: repo, Number: n}, since.Add(catchUpOverlap)); err != nil {
+				if err := c.past(ledger.Matter{Repo: repo, Number: n}, since); err != nil {
 					return err
 				}
 			}
