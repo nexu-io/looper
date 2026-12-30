@@ -240,9 +240,14 @@ func runServe(args []string) (err error) {
 	if puller.cursor.Before(boundary.Add(deliveryOverlap)) {
 		boundary = puller.cursor.Add(-deliveryOverlap).Truncate(time.Second)
 	}
+	// Events go on where they stopped, so a restart alone is no reason to read everything again.
 	catchUp := func() (err error) {
 		for _, slug := range l.Repos {
-			err = errors.Join(err, ch.CatchUp(ctx, client, slug, boundary))
+			last, _, failed := ch.caughtUpAt(slug)
+			if failed == nil && time.Since(last) >= catchUpEvery {
+				failed = ch.CatchUp(ctx, client, slug, boundary)
+			}
+			err = errors.Join(err, failed)
 		}
 		return err
 	}
@@ -257,13 +262,13 @@ func runServe(args []string) (err error) {
 	defer stop()
 	fmt.Printf("[serve] looking after %s as %s, reading events every %s, policy %s\n", strings.Join(l.Repos, ", "), app, *pollEvery, l.Review.PolicyHash())
 	go func() {
-		for tick := time.NewTicker(catchUpEvery); ; {
+		for tick := time.NewTicker(time.Hour); ; {
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 				if err := catchUp(); err != nil && ctx.Err() == nil {
-					ch.report(fmt.Errorf("daily catch-up, will retry tomorrow: %w", err))
+					ch.report(fmt.Errorf("daily catch-up, will retry in an hour: %w", err))
 				}
 			}
 		}
