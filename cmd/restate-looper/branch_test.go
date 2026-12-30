@@ -222,6 +222,43 @@ func TestBranchIssueBrokeOff(t *testing.T) {
 	}
 }
 
+// An edit can be the first thing heard of an issue. It says no more than that it was opened does.
+func TestBranchIssueEditedFirst(t *testing.T) {
+	c, wake := newTestChannel(t)
+	c.repos[slug] = "next"
+	const old = `"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"`
+	reads := 0
+	c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
+		reads++
+		return errors.Join(each("comment", json.RawMessage(`{"id":1,"issue_url":"issues/9","body":"not now",`+old+`}`)), each("issue", json.RawMessage(`{"number":9,"title":"T","body":"new","state":"open",`+old+`}`)))
+	}
+	hear := func(event, id, body string) {
+		t.Helper()
+		raw := fmt.Appendf(nil, `{"repository":{"full_name":%q},%s}`, slug, body)
+		if ok, err := c.Receive(event, id, raw, time.Now()); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	ids := func() (out []string) {
+		for _, f := range factsOf(t, c, 9) {
+			out = append(out, fmt.Sprint(f.ID, f.Quiet))
+		}
+		return out
+	}
+	hear("issues", "e", `"action":"edited","issue":{"number":9,"title":"T","body":"new"}`)
+	if want := []string{"efalse", "comment-1true", "openedtrue"}; !slices.Equal(ids(), want) || len(*wake) == 0 {
+		t.Fatal(ids(), *wake)
+	}
+	// What was kept as old is news when it is delivered after all, once.
+	*wake = nil
+	for range 2 {
+		hear("issue_comment", "c", `"action":"created","issue":{"number":9},"comment":{"id":1,"body":"not now",`+old+`}`)
+	}
+	if want := []string{"efalse", "comment-1true", "openedtrue", "comment-1-heardfalse"}; !slices.Equal(ids(), want) || len(*wake) != 1 || reads != 1 {
+		t.Fatal(ids(), *wake, reads)
+	}
+}
+
 // GitHub refuses the second page of the comments, where somebody says no. Neither way in may go on without it.
 func TestBranchIssuePastIsWhole(t *testing.T) {
 	c, wake := newTestChannel(t)

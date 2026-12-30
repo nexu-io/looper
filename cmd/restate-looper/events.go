@@ -302,6 +302,13 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	issue := base != "" && p.Issue != nil && p.Issue.PullRequest == nil
 	if issue && f.Kind == "opened" { // past keeps that itself, after what was said since
 		numbers = nil
+	} else if issue {
+		// The past may have kept as old what is only delivered now.
+		if known, err := c.version(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.ID); err != nil {
+			return false, err
+		} else if known.ID == f.ID && known.Quiet && f.By != c.self {
+			f.ID += "-heard"
+		}
 	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
@@ -586,7 +593,12 @@ func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err
 	changed := func(kind, text string) ledger.Fact {
 		return ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.UpdatedAt.Unix()), Kind: kind, At: it.UpdatedAt, Link: it.Link, Text: text}
 	}
-	if now := it.opened(); words.ID == "" {
+	first, err := c.latest(m, "opened")
+	if err != nil {
+		return nil, err
+	}
+	issue := it.PullRequest == nil && it.Base.Ref == ""
+	if now := it.opened(); words.ID == "" || issue && first.ID == "" { // an edit can be heard first
 		out = append(out, now)
 	} else if ledger.HideSecrets(now.Text) != words.Text {
 		out = append(out, changed("edited", now.Text))
