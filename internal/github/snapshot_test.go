@@ -11,6 +11,28 @@ import (
 	"time"
 )
 
+func TestClip(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		s    string
+		n    int
+		want string
+	}{
+		{"empty input", "", 0, ""},
+		{"zero limit", "a", 0, " …[truncated]"},
+		{"below limit", "ab", 3, "ab"},
+		{"at rune limit", "a字", 2, "a字"},
+		{"clip after multibyte rune", "a字b", 2, "a字 …[truncated]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := clip(tc.s, tc.n); got != tc.want {
+				t.Errorf("clip(%q, %d) = %q, want %q", tc.s, tc.n, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	t.Parallel()
 	pr := func(number, head, headRepo, base string) string {
