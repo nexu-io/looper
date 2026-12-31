@@ -54,6 +54,8 @@ type fake struct {
 	approve        func() // while a merge approves, before it is submitted
 	down           bool   // GitHub does not answer
 	policy         string
+	trials         []Policy
+	read           []string // the policy of each review that was run
 	goals          string
 	cut            func() error
 }
@@ -172,7 +174,7 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, PolicyHash: func() string { return "p" + f.policy }, Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Policies: func() ([]Policy, error) { return append([]Policy{{Hash: "p" + f.policy}}, f.trials...), nil }, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
 			if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
 				f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
 			}
@@ -181,6 +183,7 @@ func (f *fake) loop() *Loop {
 			}
 			f.mu.Lock()
 			f.paid++
+			f.read = append(f.read, policy)
 			f.readers++
 			f.most = max(f.most, f.readers)
 			f.mu.Unlock()
@@ -599,7 +602,7 @@ func TestReviewsStopAfterTooManyPaidFailures(t *testing.T) {
 		defer stop()
 		for i := range maxAttempts - 3 { // it failed this often before
 			for _, r := range []ledger.Fact{{ID: "", Kind: kindReviewAsked}, {ID: ".run1", Kind: kindReviewRun}, {ID: ".result", Kind: kindReviewFailed}} {
-				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), l.Review.covers("A", f.base), true
+				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), "A@p@"+f.base, true
 				if _, err := f.l.Add(pr, r); err != nil {
 					t.Fatal(err)
 				}

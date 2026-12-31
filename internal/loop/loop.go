@@ -179,10 +179,7 @@ func (l *Loop) alarm(m ledger.Matter, at time.Time) {
 	if at.IsZero() || l.ctx.Err() != nil {
 		return
 	}
-	if l.busy[m] == nil {
-		l.busy[m] = make(lock, 1)
-	}
-	busy := l.busy[m]
+	busy := l.lockOf(m)
 	l.alarms[m] = time.AfterFunc(time.Until(at), func() {
 		l.goDo(func() {
 			if !busy.take(l.ctx) {
@@ -202,6 +199,14 @@ func (l *Loop) alarm(m ledger.Matter, at time.Time) {
 			}
 		})
 	})
+}
+
+// lockOf is held by whoever looks at the matter. The caller holds l.mu.
+func (l *Loop) lockOf(m ledger.Matter) lock {
+	if l.busy[m] == nil {
+		l.busy[m] = make(lock, 1)
+	}
+	return l.busy[m]
 }
 
 func (l *Loop) goDo(f func()) {

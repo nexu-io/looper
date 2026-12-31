@@ -205,8 +205,8 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
 		Review: loop.Reviewer{
-			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, PolicyHash: func() string { return computePolicyHash(policiesDir) },
-			Run: func(ctx context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]loop.Policy, error) { return reviewPolicies(policiesDir) },
+			Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
 				owner, repo, _ := strings.Cut(req.Repo, "/")
 				// On an error the role stays empty and the reviewer treats the author as unknown.
 				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
@@ -217,7 +217,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 						return out, err
 					}
 				}
-				return codex.Review(ctx, req, policiesDir, model)
+				return codex.Review(ctx, req, policy, model)
 			},
 		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {

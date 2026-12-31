@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -212,6 +214,10 @@ func runServe(args []string) (err error) {
 		}
 		return why, err
 	}
+	policies, err := reviewPolicies(*policiesDir)
+	if err != nil {
+		return err
+	}
 	l := newLoop(ch, client, codex, facts, *policiesDir, *model, folder, *runIn != "", fixIn, fixer, people)
 	l.Report = ch.report
 	if *tell != "" {
@@ -260,7 +266,7 @@ func runServe(args []string) (err error) {
 	}
 	defer l.Wait()
 	defer stop()
-	fmt.Printf("[serve] looking after %s as %s, reading events every %s, policy %s\n", strings.Join(l.Repos, ", "), app, *pollEvery, l.Review.PolicyHash())
+	fmt.Printf("[serve] looking after %s as %s, reading events every %s, policy %s\n", strings.Join(l.Repos, ", "), app, *pollEvery, policies[0].Hash)
 	go func() {
 		for tick := time.NewTicker(time.Hour); ; {
 			select {
@@ -269,6 +275,9 @@ func runServe(args []string) (err error) {
 			case <-tick.C:
 				if err := catchUp(); err != nil && ctx.Err() == nil {
 					ch.report(fmt.Errorf("daily catch-up, will retry in an hour: %w", err))
+				}
+				if err := l.TakeBack(); err != nil && ctx.Err() == nil {
+					ch.report(fmt.Errorf("take back a policy, will retry in an hour: %w", err))
 				}
 			}
 		}
@@ -298,14 +307,61 @@ func tellLark(owner string) func(context.Context, string, string) error {
 	}
 }
 
-func computePolicyHash(policiesDir string) string {
-	h := sha256.New()
-	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
-		data, err := os.ReadFile(filepath.Join(policiesDir, name))
-		if err == nil {
-			_, _ = h.Write([]byte(name + "\n"))
-			_, _ = h.Write(data)
+// reviewPolicies reads the policy that reviews go by, and those on trial beside it: the file "trials"
+// in the same folder has a line "<folder> <percent>" for each.
+func reviewPolicies(dir string) ([]loop.Policy, error) {
+	all := []loop.Policy{{Dir: dir}}
+	table, err := os.ReadFile(filepath.Join(dir, "trials"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	total := 0
+	for line := range strings.Lines(string(table)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		share := -1
+		if len(fields) == 2 {
+			if n, err := strconv.Atoi(fields[1]); err == nil {
+				share = n
+			}
+		}
+		if share < 0 || share > 100-total {
+			return nil, fmt.Errorf("trials: %q is not a folder and its percent, or all are more than 100", strings.TrimSpace(line))
+		}
+		total += share
+		all = append(all, loop.Policy{Dir: filepath.Join(dir, fields[0]), Share: share})
+	}
+	for i := range all {
+		if all[i].Hash, err = policyHash(all[i].Dir); err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(all[i].Dir, "run.md")); err != nil { // before it costs a review
+			return nil, err
+		}
+		if slices.ContainsFunc(all[1:i], func(p loop.Policy) bool { return p.Hash == all[i].Hash }) {
+			return nil, fmt.Errorf("trials: %s is the same policy as another line", all[i].Dir)
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	return all, nil
+}
+
+func policyHash(dir string) (string, error) {
+	h := sha256.New()
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if name == "run.md" && errors.Is(err, os.ErrNotExist) { // only needed with --run-in
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, _ = h.Write([]byte(name + "\n"))
+		_, _ = h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
