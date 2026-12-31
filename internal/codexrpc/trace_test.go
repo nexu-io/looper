@@ -75,12 +75,35 @@ func TestAReviewLeavesATrace(t *testing.T) {
 	// What is left of a disk belongs to the ledger, or the answer could not be saved.
 	defer func(was uint64) { keepFree = was }(keepFree)
 	keepFree = math.MaxUint64
-	path = filepath.Join(t.TempDir(), "1.jsonl.gz")
+	path = filepath.Join(t.TempDir(), "traces", "1.jsonl.gz")
 	if got := review(path); got != "draft II" {
 		t.Error(got)
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
 		t.Error("a trace was begun on a disk that is nearly full", err)
+	}
+}
+
+// Others can fill the disk while a session works. Its trace ends there and stays readable.
+func TestATraceEndsWhenTheDiskFillsUp(t *testing.T) {
+	defer func(was uint64) { keepFree = was }(keepFree)
+	path := filepath.Join(t.TempDir(), "1.jsonl.gz")
+	tr := openTrace(Traced(t.Context(), path))
+	tr.add(message{Method: "before"})
+	keepFree = math.MaxUint64
+	tr.add(message{Method: "after"})
+	tr.close()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	z, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := io.ReadAll(z); err != nil || string(raw) != `{"method":"before"}`+"\n" {
+		t.Errorf("%s %v", raw, err)
 	}
 }
 

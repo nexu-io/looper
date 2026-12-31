@@ -32,18 +32,26 @@ type trace struct {
 // keepFree is the disk space that is left to the ledger, in bytes: far more than all sessions of a moment write.
 var keepFree uint64 = 1 << 30
 
+// room is an error if the disk that path is on, or will be, has no more than that.
+func room(path string) error {
+	var disk syscall.Statfs_t
+	for syscall.Statfs(path, &disk) != nil && path != filepath.Dir(path) {
+		path = filepath.Dir(path)
+	}
+	if disk.Bavail*uint64(disk.Bsize) < keepFree {
+		return errors.New("the disk is nearly full")
+	}
+	return nil
+}
+
 func openTrace(ctx context.Context) *trace {
 	path, _ := ctx.Value(traceKey{}).(string)
 	if path == "" {
 		return nil
 	}
-	err := os.MkdirAll(filepath.Dir(path), 0o700)
-	var disk syscall.Statfs_t
+	err := room(path)
 	if err == nil {
-		err = syscall.Statfs(filepath.Dir(path), &disk)
-	}
-	if err == nil && disk.Bavail*uint64(disk.Bsize) < keepFree {
-		err = errors.New("the disk is nearly full")
+		err = os.MkdirAll(filepath.Dir(path), 0o700)
 	}
 	if err == nil {
 		var file *os.File
@@ -65,6 +73,9 @@ func (t *trace) add(m message) {
 		return
 	}
 	raw, err := json.Marshal(m)
+	if err == nil {
+		err = room(t.file.Name())
+	}
 	if err == nil {
 		_, err = t.zip.Write([]byte(ledger.HideSecrets(string(raw)) + "\n"))
 	}
