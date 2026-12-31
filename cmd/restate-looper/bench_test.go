@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
+	"restate-looper/internal/review"
 )
 
 // Each file in testdata/bench is one situation Looper really got into: what happened and what a good
@@ -141,13 +143,15 @@ func situation(t *testing.T, file, goals string) (about, prompt, dir string) {
 		defer cancel()
 		l := &loop.Loop{
 			Ledger: facts, World: c, Batch: time.Second, Retry: time.Minute, CallsPerHour: 1000, AtOnce: 1,
-			Report: func(err error) { t.Error(err) },
+			Abilities: map[string]loop.Ability{"fix": fixing},
+			Report:    func(err error) { t.Error(err) },
 			Judge: func(_ context.Context, _ ledger.Matter, p string) (loop.Judgment, int64, error) {
 				prompt = p
 				cancel() // the answer comes later, outside
 				return loop.Judgment{}, 0, nil
 			},
 		}
+		l.Reviews = &review.Reviews{Loop: l, Ledger: facts, Policies: func() ([]review.Policy, error) { return []review.Policy{{}}, nil }}
 		if err := l.Start(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -177,9 +181,31 @@ type benchCase struct {
 
 func (c benchCase) Present(context.Context, ledger.Matter, []string) (loop.Present, error) {
 	_, pull := c.GitHub["files"]
-	return loop.Present{Goals: c.goals, You: "looper-rsi[bot]", People: c.People, Now: c.GitHub, MayFix: c.MayFix, Requests: ghclient.Requests(c.Matter, pull, c.MayMerge, false)}, nil
+	var can []string
+	if c.MayFix {
+		can = []string{"fix"}
+	}
+	return loop.Present{Goals: c.goals, You: "looper-rsi[bot]", People: c.People, Now: c.GitHub, Can: can, Requests: ghclient.Requests(c.Matter, pull, c.MayMerge, false)}, nil
 }
 
 func (c benchCase) State(context.Context, ledger.Matter) (loop.State, error) {
 	return loop.State{Status: ghclient.Status{Open: true}}, nil // code that needs a review has had it
+}
+
+// A case shows the model no more than it would really see.
+func TestACaseHidesWhatIsOnlyForPeople(t *testing.T) {
+	raw, err := os.ReadFile("testdata/bench/a-contributor-has-it-in-hand.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const about = "-- 980/20261227T000938.000000000Z_"
+	raw = fmt.Appendf(raw, "\n%scause_j.0.cause.md --\n{\"source\":\"looper\",\"by\":\"looper\",\"at\":\"2026-12-27T00:09:38Z\",\"quiet\":true}\nonly for people\n", about)
+	raw = fmt.Appendf(raw, "%scomment_c.md --\n{\"source\":\"github\",\"by\":\"ann\",\"at\":\"2026-12-27T00:09:38Z\",\"quiet\":true}\nfor everybody\n", about)
+	file := filepath.Join(t.TempDir(), "case.md")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, prompt, _ := situation(t, file, ""); strings.Contains(prompt, "only for people") || !strings.Contains(prompt, "for everybody") {
+		t.Error(prompt)
+	}
 }

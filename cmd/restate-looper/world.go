@@ -16,6 +16,8 @@ import (
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
+	"restate-looper/internal/patrol"
+	"restate-looper/internal/review"
 )
 
 // world is GitHub as the loop sees it.
@@ -73,7 +75,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		}
 		p.Now, who = v, append(who, v.Author)
 	}
-	p.MayFix = w.mayFix(m.Repo, now)
+	p.Can = w.can(m.Repo, now)
 	if w.CanAct(m.Repo) {
 		p.Requests = w.Requests(m.Repo, m.Number, now.Pull, mayMerge)
 	}
@@ -92,7 +94,7 @@ func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err er
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
 	s.Shared = s.Shared && w.fixer.Issue(m.Repo, s.Status) == 0 // nobody has to be told about its own
-	s.MayMerge, s.MayFix = s.Pull && w.MayApprove(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
+	s.MayMerge, s.Can = s.Pull && w.MayApprove(m.Repo, s.Base), w.can(m.Repo, s.Status)
 	return s, final(err)
 }
 
@@ -170,23 +172,6 @@ func answers(actions ...string) json.RawMessage {
 	return raw
 }
 
-var patrolSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["notes"],"properties":{"notes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["to","text"],"properties":{"to":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}}}}}}`)
-
-func patrol(ctx context.Context, codex *codexrpc.Client, policiesDir, model, dir, list string) ([]loop.PatrolNote, int64, error) {
-	policy, err := os.ReadFile(filepath.Join(policiesDir, "patrol.md"))
-	if err != nil {
-		return nil, 0, err
-	}
-	if dir, err = filepath.Abs(dir); err != nil {
-		return nil, 0, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	var out struct{ Notes []loop.PatrolNote }
-	tokens, err := codex.Ask(ctx, codexrpc.Question{Instructions: string(policy), Prompt: list, Dir: dir, Model: model, Schema: patrolSchema}, &out)
-	return out.Notes, tokens, err
-}
-
 // instructed is what the model is told and may answer. Without private messages it reads nothing about them.
 func instructed(policiesDir string, tell bool) (string, json.RawMessage, error) {
 	policy, err := os.ReadFile(filepath.Join(policiesDir, "looper.md"))
@@ -204,22 +189,6 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	l = &loop.Loop{
 		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
-		Review: loop.Reviewer{
-			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]loop.Policy, error) { return reviewPolicies(policiesDir) },
-			Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
-				owner, repo, _ := strings.Cut(req.Repo, "/")
-				// On an error the role stays empty and the reviewer treats the author as unknown.
-				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
-				if runCode {
-					req.Run = func(ctx context.Context, script string) (string, error) {
-						out, err := client.RunCode(ctx, req.Repo, req.PRNumber, req.HeadSHA, req.BaseRef, script)
-						fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
-						return out, err
-					}
-				}
-				return codex.Review(ctx, req, policy, model)
-			},
-		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {
 			// Read each time, so editing the policy takes effect without a restart.
 			instructions, schema, err := instructed(policiesDir, l.Tell != nil)
@@ -242,23 +211,38 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			return j, tokens, nil
 		},
 	}
-	l.Patrol = func(ctx context.Context, m ledger.Matter, list string) ([]loop.PatrolNote, int64, error) {
-		return patrol(ctx, codex, policiesDir, model, facts.RepoDir(m.Repo), list)
-	}
-	if len(fixIn) > 0 {
-		l.Fix = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
-			if !req.Pull && req.Diff == "" { // the first change for an issue
-				if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
-					ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-					defer cancel()
-					q.Dir, q.Model = req.Dir, model
-					return codex.Ask(ctx, q, out)
-				}); err != nil && ctx.Err() == nil {
-					l.Report(fmt.Errorf("%s#%d: its cause was not compared: %w", req.Repo, req.Number, err))
+	l.Reviews = &review.Reviews{
+		Loop: l, Ledger: facts, Report: func(err error) { l.Report(err) }, Observer: w, Agreed: w.Agreed,
+		Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]review.Policy, error) { return reviewPolicies(policiesDir) },
+		Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
+			owner, repo, _ := strings.Cut(req.Repo, "/")
+			// On an error the role stays empty and the reviewer treats the author as unknown.
+			req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
+			if runCode {
+				req.Run = func(ctx context.Context, script string) (string, error) {
+					out, err := client.RunCode(ctx, req.Repo, req.PRNumber, req.HeadSHA, req.BaseRef, script)
+					fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
+					return out, err
 				}
 			}
-			return codex.Fix(ctx, req, policiesDir, model)
-		})
+			return codex.Review(ctx, req, policy, model)
+		},
 	}
+	l.After = append(l.After, patrol.Patrol{Ledger: facts, Pay: l.Pay, Wake: l.Wake, Ask: patrol.Asker(codex, facts, policiesDir, model)}.After)
+	fix := fixing
+	fix.Do = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+		if !req.Pull && req.Diff == "" { // the first change for an issue
+			if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
+				ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				defer cancel()
+				q.Dir, q.Model = req.Dir, model
+				return codex.Ask(ctx, q, out)
+			}); err != nil && ctx.Err() == nil {
+				l.Report(fmt.Errorf("%s#%d: its cause was not compared: %w", req.Repo, req.Number, err))
+			}
+		}
+		return codex.Fix(ctx, req, policiesDir, model)
+	})
+	l.Abilities = map[string]loop.Ability{"fix": fix}
 	return l
 }

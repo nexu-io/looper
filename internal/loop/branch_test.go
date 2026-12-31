@@ -31,14 +31,14 @@ func TestBranchGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { cancel(); l.Wait() }()
-		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+		l.Abilities["fix"] = fixing(func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 			t.Error("started a fix")
 			return true, "", nil
-		}
+		})
 		f.add(l, pr, "first", "comment", "")
 		pass(time.Hour)
-		out, err := l.facts(pr, kindNotDone)
-		if err != nil || len(out) != 3 || len(f.prompts(pr)) != 1 || len(f.did())+f.reviews()+f.count(pr, kindFixRun)+f.count(pr, kindReviewAsked) != 0 {
+		out, err := l.Ledger.Facts(pr, kindNotDone)
+		if err != nil || len(out) != 3 || len(f.prompts(pr)) != 1 || len(f.did())+f.reviews()+f.count(pr, "fix-run")+f.count(pr, kindReviewAsked) != 0 {
 			t.Fatal(f.kinds(pr), f.did(), err)
 		}
 		for _, fact := range out {

@@ -36,6 +36,9 @@ func graphQLRepo(ctx context.Context) string {
 	return slug
 }
 
+// ErrFinal marks what trying again cannot fix.
+var ErrFinal = errors.New("cannot succeed")
+
 // ErrRefused is an answer that asking again will not change.
 var ErrRefused = errors.New("refused")
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"restate-looper/internal/ledger"
+	"restate-looper/internal/patrol"
 )
 
 // A patrol rides on a look at the repository. It leaves notes that are read at once, says nothing twice
@@ -21,14 +22,15 @@ func TestPatrol(t *testing.T) {
 		defer stop()
 		var lists []string
 		var during func()
-		notes, fails := []PatrolNote{{To: []int{8, 7, 99, 7}, Text: "both wait for the same person"}, {To: []int{99}, Text: "nobody there"}}, error(nil)
-		l.Patrol = func(_ context.Context, _ ledger.Matter, list string) ([]PatrolNote, int64, error) {
+		notes, fails := []patrol.Note{{To: []int{8, 7, 99, 7}, Text: "both wait for the same person"}, {To: []int{99}, Text: "nobody there"}}, error(nil)
+		ask := func(_ context.Context, _ ledger.Matter, list string) ([]patrol.Note, int64, error) {
 			lists = append(lists, list)
 			if during != nil {
 				during()
 			}
 			return notes, 5, fails
 		}
+		l.After = append(l.After, patrol.Patrol{Ledger: f.l, Pay: l.Pay, Wake: l.Wake, Ask: ask}.After)
 		other := ledger.Matter{Repo: "o/r", Number: 8}
 		look := func(id string) { f.add(l, home, id, "push", "a push"); pass(time.Minute) }
 
@@ -45,7 +47,7 @@ func TestPatrol(t *testing.T) {
 		if len(lists) != 1 || !strings.Contains(lists[0], "#7 ") || !strings.Contains(lists[0], "#8 ") {
 			t.Fatalf("%d lists: %q", len(lists), lists)
 		}
-		if f.count(pr, kindNote) != 1 || f.count(other, kindNote) != 1 || f.count(ledger.Matter{Repo: "o/r", Number: 99}, kindNote) != 0 || f.count(home, kindPatrol) != 1 {
+		if f.count(pr, kindNote) != 1 || f.count(other, kindNote) != 1 || f.count(ledger.Matter{Repo: "o/r", Number: 99}, kindNote) != 0 || f.count(home, patrol.Kind) != 1 {
 			t.Fatal(f.kinds(pr), f.kinds(other), f.kinds(home))
 		}
 		pass(time.Minute)
@@ -61,7 +63,7 @@ func TestPatrol(t *testing.T) {
 		if len(lists) != 1 {
 			t.Fatal("too soon")
 		}
-		pass(patrolEvery)
+		pass(patrol.Every)
 		fails = errors.New("no answer")
 		look("p4")
 		fails = nil
@@ -69,10 +71,10 @@ func TestPatrol(t *testing.T) {
 		if len(lists) != 3 || !strings.Contains(lists[2], "at #7, #8: both wait for the same person") {
 			t.Fatalf("%d lists, or it does not know what it said: %q", len(lists), lists[len(lists)-1])
 		}
-		pass(patrolEvery)
+		pass(patrol.Every)
 		notes = nil
 		look("p6") // reads what became of its notes, and has nothing to add
-		pass(patrolEvery)
+		pass(patrol.Every)
 		look("p7")
 		if len(lists) != 4 {
 			t.Fatalf("%d lists: nothing was concluded since", len(lists))
@@ -84,7 +86,7 @@ func TestPatrol(t *testing.T) {
 		look("p8")
 		pass(time.Minute)
 		during = nil
-		pass(patrolEvery)
+		pass(patrol.Every)
 		look("p9")
 		if len(lists) != 6 {
 			t.Fatalf("%d lists: what was concluded during a patrol is news for the next", len(lists))
@@ -100,9 +102,10 @@ func TestAPatrolTakesNoCallFromTheLook(t *testing.T) {
 		l, stop := f.run()
 		defer stop()
 		l.CallsPerHour = 3
-		l.Patrol = func(context.Context, ledger.Matter, string) ([]PatrolNote, int64, error) {
+		ask := func(context.Context, ledger.Matter, string) ([]patrol.Note, int64, error) {
 			return nil, 0, errors.New("no policy")
 		}
+		l.After = append(l.After, patrol.Patrol{Ledger: f.l, Pay: l.Pay, Wake: l.Wake, Ask: ask}.After)
 		f.add(l, pr, "c1", "comment", "hello")
 		f.add(l, ledger.Matter{Repo: "o/r", Number: 8}, "c2", "comment", "hello")
 		pass(time.Minute)

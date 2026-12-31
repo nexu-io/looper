@@ -159,7 +159,7 @@ func TestAChangeReachesTheBranchOfAnother(t *testing.T) {
 			w := world{Client: c, fixIn: into, fixer: fixer}
 			m := ledger.Matter{Repo: "o/r", Number: 9}
 			now, err := w.State(t.Context(), m)
-			if err != nil || now.MayFix == x.trunk || now.Shared == (x.trunk || x.author != "") {
+			if err != nil || slices.Contains(now.Can, "fix") == x.trunk || now.Shared == (x.trunk || x.author != "") {
 				t.Fatal(now, err)
 			}
 			if !now.Shared {
@@ -265,7 +265,7 @@ func TestFixesWithTheSameCause(t *testing.T) {
 			for _, e := range entries {
 				if f, err := facts.Read(m, e); err != nil || !f.Quiet {
 					t.Error(f, err)
-				} else if e.Kind == loop.KindCause {
+				} else if e.Kind == kindCause {
 					out = append(out, f.Text)
 				}
 			}
@@ -273,7 +273,7 @@ func TestFixesWithTheSameCause(t *testing.T) {
 		}
 		fix := func(n int, cause string, ask func(codexrpc.Question, any) (int64, error)) error {
 			m := ledger.Matter{Repo: "o/r", Number: n}
-			run := ledger.Fact{ID: fmt.Sprintf("%d-j-%d.0.run", n, time.Now().Unix()), Kind: "fix-run", Quiet: true}
+			run := ledger.Fact{ID: fmt.Sprintf("%d-j-%d.0.run", n, time.Now().Unix()), Kind: kindFixRun, Quiet: true}
 			if _, err := facts.Add(m, run); err != nil {
 				t.Fatal(err)
 			}

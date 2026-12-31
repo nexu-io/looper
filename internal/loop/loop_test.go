@@ -17,6 +17,15 @@ import (
 	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
+	"restate-looper/internal/review"
+)
+
+// What a review writes, as the tests call it.
+const (
+	kindReviewAsked  = review.Asked
+	kindReviewRun    = review.Paid
+	kindReview       = review.Done
+	kindReviewFailed = review.Failed
 )
 
 var (
@@ -54,7 +63,7 @@ type fake struct {
 	approve        func() // while a merge approves, before it is submitted
 	down           bool   // GitHub does not answer
 	policy         string
-	trials         []Policy
+	trials         []review.Policy
 	read           []string // the policy of each review that was run
 	goals          string
 	cut            func() error
@@ -94,7 +103,11 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared, Conflict: f.conflict}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
+	var can []string
+	if f.mayFix {
+		can = []string{"fix"}
+	}
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared, Conflict: f.conflict}, MayMerge: !f.noMerge, Can: can}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -156,10 +169,15 @@ func (f *fake) FetchPR(context.Context, string, string, int) (*ghclient.PR, erro
 	return &ghclient.PR{State: state, AskedFor: "why " + f.head, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
 }
 
+// fixing is an ability like the one that writes fixes.
+func fixing(do func(context.Context, ledger.Matter, State, string, string) (bool, string, error)) Ability {
+	return Ability{Paid: "fix-run", Calls: 3, Hidden: []string{"cause"}, Do: do}
+}
+
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
 
 func (f *fake) loop() *Loop {
-	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 3 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
+	l := &Loop{Ledger: f.l, Abilities: map[string]Ability{"fix": fixing(nil)}, Repos: []string{"o/r"}, World: f, Batch: 3 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
 		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
 			if err := f.cut(); err != nil {
 				return Judgment{}, 0, err
@@ -174,36 +192,39 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Policies: func() ([]Policy, error) { return append([]Policy{{Hash: "p" + f.policy}}, f.trials...), nil }, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
-			if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
-				f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
-			}
-			if err := f.cut(); err != nil {
-				return nil, 0, err
-			}
-			f.mu.Lock()
-			f.paid++
-			f.read = append(f.read, policy)
-			f.readers++
-			f.most = max(f.most, f.readers)
-			f.mu.Unlock()
-			select {
-			case <-time.After(f.reading):
-			case <-ctx.Done():
-			}
-			f.mu.Lock()
-			f.readers--
-			f.mu.Unlock()
-			if ctx.Err() != nil {
-				return nil, 0, ctx.Err()
-			}
-			if f.review == nil {
-				return &codexrpc.Opinion{Verdict: "approve"}, 123, nil
-			}
-			o, err := f.review()
-			return o, 0, err
-		}},
 	}
+	l.Reviews = &review.Reviews{Loop: l, Ledger: f.l, Report: func(err error) { l.Report(err) }, Observer: f, Agreed: f.Agreed, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Policies: func() ([]review.Policy, error) {
+		return append([]review.Policy{{Hash: "p" + f.policy}}, f.trials...), nil
+	}, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
+		if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
+			f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
+		}
+		if err := f.cut(); err != nil {
+			return nil, 0, err
+		}
+		f.mu.Lock()
+		f.paid++
+		f.read = append(f.read, policy)
+		f.readers++
+		f.most = max(f.most, f.readers)
+		f.mu.Unlock()
+		select {
+		case <-time.After(f.reading):
+		case <-ctx.Done():
+		}
+		f.mu.Lock()
+		f.readers--
+		f.mu.Unlock()
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		if f.review == nil {
+			return &codexrpc.Opinion{Verdict: "approve"}, 123, nil
+		}
+		o, err := f.review()
+		return o, 0, err
+	}}
+	return l
 }
 
 func (f *fake) add(l *Loop, m ledger.Matter, id, kind, text string) {
@@ -270,7 +291,7 @@ func say(text string) Step {
 	return Step{Action: "github", Text: text, Request: &ghclient.Request{Path: "comments"}}
 }
 
-func review(text string) Judgment { return Judgment{Steps: []Step{{Action: "review", Text: text}}} }
+func askFor(text string) Judgment { return Judgment{Steps: []Step{{Action: "review", Text: text}}} }
 
 func (f *fake) prompts(m ledger.Matter) []string {
 	f.mu.Lock()
@@ -573,7 +594,7 @@ func TestACommitIsReviewedOnce(t *testing.T) {
 		quietRepo(f)
 		f.judge = func(_ ledger.Matter, _ int, prompt string) (Judgment, error) {
 			if i := strings.LastIndex(prompt, "## NEW"); strings.Contains(prompt[i:], "push") {
-				return review(""), nil
+				return askFor(""), nil
 			}
 			return Judgment{}, nil
 		}
@@ -597,10 +618,10 @@ func TestReviewsStopAfterTooManyPaidFailures(t *testing.T) {
 		f := newFake(t)
 		quietRepo(f)
 		f.review = func() (*codexrpc.Opinion, error) { return nil, errors.New("model process ended") }
-		f.judge = func(ledger.Matter, int, string) (Judgment, error) { return review(""), nil }
+		f.judge = func(ledger.Matter, int, string) (Judgment, error) { return askFor(""), nil }
 		l, stop := f.run()
 		defer stop()
-		for i := range maxAttempts - 3 { // it failed this often before
+		for i := range review.MaxAttempts - 3 { // it failed this often before
 			for _, r := range []ledger.Fact{{ID: "", Kind: kindReviewAsked}, {ID: ".run1", Kind: kindReviewRun}, {ID: ".result", Kind: kindReviewFailed}} {
 				r.ID, r.Commit, r.Quiet = fmt.Sprintf("old.%d%s", i, r.ID), "A@p@"+f.base, true
 				if _, err := f.l.Add(pr, r); err != nil {
@@ -629,7 +650,7 @@ func TestNoReviewForWhatHasMovedOn(t *testing.T) {
 				f.during = func() { f.mu.Lock(); defer f.mu.Unlock(); change(f) }
 				f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 					if n == 1 {
-						return review(""), nil
+						return askFor(""), nil
 					}
 					return Judgment{}, nil
 				}
@@ -724,12 +745,12 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				}
 				l, runs := f.loop(), 0
 				l.CallsPerHour = tc.calls
-				l.Fix = func(_ context.Context, m ledger.Matter, now State, brief, review string) (bool, string, error) {
+				l.Abilities["fix"] = fixing(func(_ context.Context, m ledger.Matter, now State, brief, review string) (bool, string, error) {
 					if runs++; brief != "the brief" || m != pr || now.Pull != tc.pull || strings.Contains(review, "verdict") != tc.pull {
 						t.Errorf("%s: %q %q", m, brief, review)
 					}
 					return tc.result()
-				}
+				})
 				quietRepo(f)
 				ctx, cancel := context.WithCancel(t.Context())
 				if err := l.Start(ctx); err != nil {
@@ -757,10 +778,10 @@ func TestAFixThatKeepsFailing(t *testing.T) {
 			return Judgment{Steps: []Step{{Action: "fix"}}}, nil
 		}
 		l, runs := f.loop(), 0
-		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+		l.Abilities["fix"] = fixing(func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 			runs++
 			return false, "", fmt.Errorf("502 for request %d", runs)
-		}
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		if err := l.Start(ctx); err != nil {
 			t.Fatal(err)
@@ -817,10 +838,10 @@ func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
 					l.World = &unsure{fake: f}
 				}
 				l.PublicPerDay = tc.perDay
-				l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+				l.Abilities["fix"] = fixing(func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 					runs++
 					return true, "added", nil
-				}
+				})
 				for i := range 2 { // a restart in between changes nothing
 					ctx, cancel := context.WithCancel(t.Context())
 					if err := l.Start(ctx); err != nil {
@@ -877,7 +898,7 @@ func TestModelCallsPerHour(t *testing.T) {
 			if strings.Contains(prompt, "verdict") {
 				return Judgment{}, nil
 			}
-			return review(""), nil
+			return askFor(""), nil
 		}
 		l := f.loop()
 		l.CallsPerHour = 5
@@ -1027,7 +1048,7 @@ func TestALongOutageDoesNotUseUpTheAttempts(t *testing.T) {
 		quietRepo(f)
 		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 			if n == 1 {
-				return review(""), nil
+				return askFor(""), nil
 			}
 			return Judgment{}, nil
 		}
@@ -1100,7 +1121,7 @@ func TestJudgmentPolicy(t *testing.T) {
 			instructions, f.goals = tc.policy, tc.goals
 			f.add(l, pr, fmt.Sprint(i), "comment", "look")
 			pass(time.Minute)
-			facts, err := l.facts(pr, kindJudgment)
+			facts, err := l.Ledger.Facts(pr, kindJudgment)
 			if err != nil || len(facts) != i+1 || facts[i].Policy != tc.want || facts[i].Tokens != 0 {
 				t.Fatalf("judgment %d: %+v, %v", i, facts, err)
 			}
@@ -1124,7 +1145,7 @@ func TestANewPolicyStartsNoOldReview(t *testing.T) {
 		}
 		f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 			if n == 1 {
-				return review(""), nil
+				return askFor(""), nil
 			}
 			return Judgment{}, nil
 		}
@@ -1134,7 +1155,7 @@ func TestANewPolicyStartsNoOldReview(t *testing.T) {
 		if f.reviews() != 1 || f.count(pr, kindReviewFailed) != 1 || f.count(pr, kindReview) != 1 {
 			t.Fatal(f.reviews(), f.kinds(pr))
 		}
-		reviews, err := l.facts(pr, kindReview)
+		reviews, err := l.Ledger.Facts(pr, kindReview)
 		if err != nil || len(reviews) != 1 || reviews[0].Tokens != 123 || reviews[0].Policy != "" {
 			t.Fatalf("review: %+v, %v", reviews, err)
 		}
@@ -1166,7 +1187,7 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 			f.add(nil, pr, fmt.Sprint("ci", i), "ci-failed", strings.Repeat("x", 5000))
 			f.add(nil, pr, fmt.Sprint("c", i), "comment", fmt.Sprintf("word%d. %s", i, strings.Repeat("y", 5000)))
 		}
-		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0.cause", Kind: KindCause, Quiet: true, Text: "only for people"}); err != nil {
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0.cause", Kind: "cause", Quiet: true, Text: "only for people"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.l.Add(ledger.Matter{Repo: "o/r", Number: 3}, ledger.Fact{ID: "opened", Kind: "opened", Quiet: true, Text: "An old title\n\nbody"}); err != nil {
@@ -1204,7 +1225,7 @@ func TestARequestCanBeUndone(t *testing.T) {
 		defer stop()
 		f.add(l, pr, "c", "comment", "")
 		pass(time.Minute)
-		acting, err := l.facts(pr, kindActing)
+		acting, err := l.Ledger.Facts(pr, kindActing)
 		if err != nil || len(acting) != 1 || acting[0].Text != "as it was before new" {
 			t.Fatal(acting, err)
 		}
@@ -1221,7 +1242,7 @@ func TestFailuresAreReported(t *testing.T) {
 			case 1:
 				return Judgment{}, errors.New("EOF")
 			case 2:
-				return review(""), nil
+				return askFor(""), nil
 			}
 			return Judgment{}, nil
 		}
@@ -1258,7 +1279,7 @@ func TestAnUnansweredRequest(t *testing.T) {
 			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 				switch {
 				case n < want.first:
-					return review(""), nil
+					return askFor(""), nil
 				case n == want.first:
 					return Judgment{Steps: []Step{ask(path)}}, nil
 				}
@@ -1332,7 +1353,7 @@ func TestAnAcceptedRequestIsNotSentAgain(t *testing.T) {
 						case m != pr: // somebody else wants something too
 							return Judgment{Steps: []Step{say("new")}}, nil
 						case n == 1:
-							return review(""), nil
+							return askFor(""), nil
 						case n == 2:
 							return Judgment{Steps: []Step{ask(path)}}, nil
 						case !strings.Contains(prompt, "GitHub gave no answer") || !strings.Contains(prompt, path):
@@ -1481,13 +1502,13 @@ func TestTell(t *testing.T) {
 	if f, err := l.do(home, nil, "empty", Step{Action: "tell"}); err != nil || f.Kind != kindRefused {
 		t.Fatal(f, err)
 	}
-	if err := l.record(pr, ledger.Fact{Kind: kindJudgment, ID: "j", Text: `{"steps":[{"action":"tell","text":"private"},{"action":"tell","text":"next"}]}`}); err != nil {
+	if err := l.Ledger.Record(pr, ledger.Fact{Kind: kindJudgment, ID: "j", Text: `{"steps":[{"action":"tell","text":"private"},{"action":"tell","text":"next"}]}`}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.finish(pr); err != nil {
 		t.Fatal(err)
 	}
-	got, err := l.facts(pr, kindRefused, "did-tell")
+	got, err := l.Ledger.Facts(pr, kindRefused, "did-tell")
 	if err != nil || len(got) != 2 || got[0].Kind != kindRefused || strings.Contains(got[0].Text, "o/r#7") || got[1].Kind != "did-tell" {
 		t.Fatal(got, err)
 	}

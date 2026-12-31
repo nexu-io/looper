@@ -22,6 +22,21 @@ import (
 	"time"
 )
 
+// Kinds of facts that the loop writes and what is built around it reads or writes too.
+const (
+	Judging  = "judging" // written before paying for a judgment
+	Judgment = "judgment"
+	Note     = "note"
+	NotDone  = "not-done"
+	Refused  = "refused" // by the rules or by GitHub; judged again, once for each reason
+
+	// From channels: there is code to read.
+	Opened   = "opened"
+	Reopened = "reopened"
+	Pushed   = "pull-request.synchronize"
+	Ready    = "pull-request.ready-for-review"
+)
+
 // Matter is the address of one thing Looper looks after.
 type Matter struct {
 	Repo   string // lowercase owner/repo
@@ -216,6 +231,55 @@ func (l *Ledger) Read(m Matter, e Entry) (Fact, error) {
 	}
 	f.ID, f.Kind, f.Seen, f.Text = e.ID, e.Kind, e.Seen, strings.TrimSuffix(text, "\n")
 	return f, nil
+}
+
+// Line says what an issue or pull request is.
+func (l *Ledger) Line(m Matter, entries []Entry) (string, error) {
+	title, state := entries[0], "open"
+	for _, e := range entries {
+		switch e.Kind {
+		case "opened":
+			title = e
+		case "closed", "merged":
+			state = e.Kind
+		case "reopened":
+			state = "open"
+		}
+	}
+	f, err := l.Read(m, title)
+	if err != nil {
+		return "", err
+	}
+	first, _, _ := strings.Cut(f.Text, "\n")
+	return fmt.Sprintf("#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries)), nil
+}
+
+// Facts reads those of the given kinds, oldest first.
+func (l *Ledger) Facts(m Matter, kinds ...string) (out []Fact, err error) {
+	entries, err := l.Entries(m)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if slices.Contains(kinds, e.Kind) {
+			f, err := l.Read(m, e)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// Record adds a fact that Looper itself has to say.
+func (l *Ledger) Record(m Matter, f Fact) error {
+	f.Source, f.By = "looper", "looper"
+	if f.At.IsZero() {
+		f.At = time.Now().UTC()
+	}
+	_, err := l.Add(m, f)
+	return err
 }
 
 // Matters lists everything a repository has facts about, the repository itself first.
