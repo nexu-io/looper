@@ -2,6 +2,8 @@ package loop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,19 +30,102 @@ type PRObserver interface {
 type Reviewer struct {
 	Observer PRObserver
 	// Checkout puts one commit of a pull request into a folder.
-	Checkout   func(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error)
-	ForPeople  func(ctx context.Context, slug string, number int, sha string) (paths []string, err error) // where a checked-out commit changes what only a person may agree to
-	Shares     func(ctx context.Context, slug string, number int, sha, other string) (bool, error)        // whether a reviewed commit and another one have new commits in common
-	Run        func(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error)
-	PolicyHash func() string // a new review policy makes old commits reviewable again
+	Checkout  func(ctx context.Context, slug string, number int, sha, base string) (dir string, remove func(), err error)
+	ForPeople func(ctx context.Context, slug string, number int, sha string) (paths []string, err error) // where a checked-out commit changes what only a person may agree to
+	Shares    func(ctx context.Context, slug string, number int, sha, other string) (bool, error)        // whether a reviewed commit and another one have new commits in common
+	Run       func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (o *codexrpc.Opinion, tokens int64, err error)
+	Policies  func() ([]Policy, error) // the ordinary one first, then those on trial
+}
+
+// Policy is one version of what reviews go by.
+type Policy struct {
+	Dir   string
+	Hash  string // a new one makes old commits reviewable again
+	Share int    // on trial: percent of the new pull requests that get it; 0 takes it back from those that have it
 }
 
 // maxAttempts bounds the reviews of one commit that may fail, paid or not.
 const maxAttempts = 100
 
+// policy is what the reviews of a pull request go by. The first one draws it and the later ones keep
+// it, because each goes on from the one before.
+func (l *Loop) policy(m ledger.Matter) (Policy, error) {
+	all, err := l.Review.Policies()
+	if err != nil {
+		return Policy{}, err
+	}
+	last, err := l.lastPolicy(m)
+	if err != nil {
+		return Policy{}, err
+	}
+	sum := sha256.Sum256([]byte(m.String()))
+	draw := int(binary.BigEndian.Uint32(sum[:]) % 100)
+	for _, p := range all[1:] {
+		if last == p.Hash && p.Share > 0 || last == "" && 0 <= draw && draw < p.Share {
+			return p, nil
+		}
+		draw -= p.Share
+	}
+	return all[0], nil
+}
+
+// lastPolicy is the hash that the latest review of a pull request was asked for with, if any was.
+func (l *Loop) lastPolicy(m ledger.Matter) (string, error) {
+	asked, err := l.facts(m, kindReviewAsked)
+	if err != nil || len(asked) == 0 {
+		return "", err
+	}
+	_, rest, _ := strings.Cut(asked[len(asked)-1].Commit, "@")
+	hash, _, _ := strings.Cut(rest, "@")
+	return hash, nil
+}
+
 // covers names what a review was about: a commit and the branch it goes into, which together make
 // the diff, read under one version of the policy.
-func (r Reviewer) covers(head, base string) string { return head + "@" + r.PolicyHash() + "@" + base }
+func (l *Loop) covers(m ledger.Matter, head, base string) (string, error) {
+	p, err := l.policy(m)
+	return head + "@" + p.Hash + "@" + base, err
+}
+
+// TakeBack reviews open pull requests again whose policy was on trial and is no longer wanted.
+func (l *Loop) TakeBack() error {
+	all, err := l.Review.Policies()
+	if err != nil {
+		return err
+	}
+	stopped := map[string]bool{}
+	for _, p := range all[1:] {
+		if p.Share == 0 && p.Hash != all[0].Hash {
+			stopped[p.Hash] = true
+		}
+	}
+	if len(stopped) == 0 {
+		return nil
+	}
+	for _, repo := range l.Repos {
+		matters, err := l.Ledger.Matters(repo)
+		if err != nil {
+			return err
+		}
+		for _, m := range matters {
+			last, err := l.lastPolicy(m)
+			if err == nil && stopped[last] {
+				l.mu.Lock()
+				busy := l.lockOf(m) // a look can ask for the same review
+				l.mu.Unlock()
+				if !busy.take(l.ctx) {
+					return l.ctx.Err()
+				}
+				err = l.reviewNow(m)
+				busy.free()
+			}
+			if err != nil { // one that cannot be read must not stop the rest
+				l.Report(fmt.Errorf("take back the policy of %s: %w", m, err))
+			}
+		}
+	}
+	return nil
+}
 
 // openReviews lists requests without a result.
 func (st *state) openReviews() (out []ledger.Entry) {
@@ -74,7 +159,10 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 	if !now.Pull {
 		return notDone("only a pull request has code to review"), nil
 	}
-	subject := l.Review.covers(now.Head, now.Base)
+	subject, err := l.covers(m, now.Head, now.Base)
+	if err != nil {
+		return ledger.Fact{}, err
+	}
 	earlier, err := l.facts(m, kindReviewAsked, kindReviewRun)
 	if err != nil {
 		return ledger.Fact{}, err
@@ -103,9 +191,13 @@ func (l *Loop) askReview(m ledger.Matter, now State) (ledger.Fact, error) {
 
 // reviewOf finds the last independent review of this commit, or nil.
 func (l *Loop) reviewOf(m ledger.Matter, now State) (f ledger.Fact, o *codexrpc.Opinion, err error) {
+	subject, err := l.covers(m, now.Head, now.Base)
+	if err != nil {
+		return f, nil, err
+	}
 	reviews, err := l.facts(m, kindReview)
 	for _, f := range slices.Backward(reviews) {
-		if f.Commit == l.Review.covers(now.Head, now.Base) {
+		if f.Commit == subject {
 			err := json.Unmarshal([]byte(f.Text), &o)
 			return f, o, err
 		}
@@ -244,6 +336,11 @@ func (l *Loop) askAgain(m ledger.Matter, approval, commit string, holds ...strin
 	if err != nil || len(st.openReviews()) > 0 {
 		return err
 	}
+	// A policy that was taken back since is not gone by again. The new one has the commit reviewed anyway.
+	policy, err := l.policy(m)
+	if err != nil || !strings.Contains(commit, "@"+policy.Hash+"@") {
+		return err
+	}
 	last, asked := "", 0
 	for _, e := range st.entries {
 		if e.Kind == kindReview {
@@ -291,7 +388,11 @@ func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opi
 			continue
 		}
 		now, err := try(l, func() (State, error) { return l.World.State(l.ctx, other) })
-		if err == nil && now.Open && its.Commit == l.Review.covers(now.Head, now.Base) {
+		subject := ""
+		if err == nil && now.Open {
+			subject, err = l.covers(other, now.Head, now.Base)
+		}
+		if err == nil && its.Commit == subject {
 			if err = l.askAgain(other, its.ID, its.Commit, hold(m, review)); err == nil {
 				err = l.Wake(other)
 			}
@@ -317,22 +418,39 @@ func (l *Loop) reviewNewCode(m ledger.Matter, st *state) error {
 	}) {
 		return nil
 	}
+	return l.reviewNow(m)
+}
+
+// reviewNow has the current commit reviewed, unless it was or is a draft.
+func (l *Loop) reviewNow(m ledger.Matter) error {
 	now, err := l.World.State(l.ctx, m)
-	if err != nil || !now.Open || !now.Pull || now.Draft {
+	if err != nil || !now.Open || !now.Pull || now.Draft || l.outside(m, now.Base) {
 		return err
 	}
-	f, err := l.askReview(m, now)
-	if err != nil || f.Kind != kindReviewAsked {
+	if asked, err := l.askNow(m, now); err != nil || !asked {
 		return err
 	}
-	f.ID, f.Quiet = fmt.Sprintf("%d-new-code-%d", m.Number, len(st.entries)), true
-	if err := l.record(m, f); err != nil {
-		return err
-	}
-	if st, err = l.load(m); err != nil {
+	st, err := l.load(m)
+	if err != nil {
 		return err
 	}
 	return l.runReviews(m, st)
+}
+
+// askNow does not overlap with askAgain, which could otherwise have the last word under a policy just taken back.
+func (l *Loop) askNow(m ledger.Matter, now State) (bool, error) {
+	l.asking.Lock()
+	defer l.asking.Unlock()
+	f, err := l.askReview(m, now)
+	if err != nil || f.Kind != kindReviewAsked {
+		return false, err
+	}
+	st, err := l.load(m)
+	if err != nil {
+		return false, err
+	}
+	f.ID, f.Quiet = fmt.Sprintf("%d-new-code-%d", m.Number, len(st.entries)), true
+	return true, l.record(m, f)
 }
 
 // runReviews starts the reviews that were asked for and stops those of code that was replaced.
@@ -342,6 +460,10 @@ func (l *Loop) runReviews(m ledger.Matter, st *state) error {
 		return nil
 	}
 	pushes, err := l.facts(m, kindPushed)
+	if err != nil {
+		return err
+	}
+	last, err := l.Ledger.Read(m, open[len(open)-1])
 	if err != nil {
 		return err
 	}
@@ -358,7 +480,9 @@ func (l *Loop) runReviews(m ledger.Matter, st *state) error {
 			last := slices.MaxFunc(pushes, func(a, b ledger.Fact) int { return a.At.Compare(b.At) })
 			replaced = last.Seen.After(e.Seen) && last.Commit != head
 		}
-		l.startReview(m, e, replaced)
+		// The same commit is being reviewed under another policy, whose result must be the last word.
+		again := strings.HasPrefix(last.Commit, head+"@") && last.Commit != asked.Commit
+		l.startReview(m, e, replaced || again)
 	}
 	return nil
 }
@@ -391,7 +515,7 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry, replaced bool) {
 		}
 		if err != nil && ctx.Err() != nil && l.ctx.Err() == nil {
 			// Quiet: the push that replaced the code wakes the matter.
-			err = l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: "stopped: new commits arrived"})
+			err = l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: "stopped: new commits arrived, or the policy or target branch changed"})
 			if err != nil {
 				l.Report(fmt.Errorf("review of %s: %w", m, err))
 			}
@@ -469,7 +593,11 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err
 	}
-	if l.outside(m, req.BaseRef) || l.Review.covers(head, req.BaseRef) != asked.Commit {
+	policy, err := l.policy(m)
+	if err != nil {
+		return err
+	}
+	if l.outside(m, req.BaseRef) || head+"@"+policy.Hash+"@"+req.BaseRef != asked.Commit {
 		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
 	}
 	if ctx.Err() != nil {
@@ -497,7 +625,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if !ok {
 		return errNoCalls
 	}
-	opinion, tokens, err := l.Review.run(ctx, req)
+	opinion, tokens, err := l.Review.run(ctx, req, policy.Dir)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}
@@ -590,11 +718,11 @@ func (r Reviewer) prepare(ctx context.Context, m ledger.Matter, head string, req
 }
 
 // run turns a panic into an error, like judge.
-func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest) (o *codexrpc.Opinion, tokens int64, err error) {
+func (r Reviewer) run(ctx context.Context, req codexrpc.ReviewRequest, policy string) (o *codexrpc.Opinion, tokens int64, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("panic: %v", p)
 		}
 	}()
-	return r.Run(ctx, req)
+	return r.Run(ctx, req, policy)
 }

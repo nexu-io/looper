@@ -44,7 +44,7 @@ func TestSharedCommitsAreHeldTogether(t *testing.T) {
 				l, stop := f.run()
 				defer stop()
 				var asked []codexrpc.ReviewRequest
-				l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+				l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 					f.mu.Lock()
 					asked = append(asked, req)
 					first := len(asked) == 1
@@ -98,7 +98,7 @@ func TestSecondLooksComeOneByOne(t *testing.T) {
 				l, stop := f.run()
 				defer stop()
 				running, most, looks := 0, 0, 0
-				l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+				l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 					if !req.Again {
 						return clean(), 0, nil
 					}
@@ -118,7 +118,7 @@ func TestSecondLooksComeOneByOne(t *testing.T) {
 				f.add(l, pr, "opened", kindOpened, "a change")
 				pass(time.Minute)
 				now, _ := f.State(t.Context(), pr)
-				commit := l.Review.covers(now.Head, now.Base)
+				commit, _ := l.covers(pr, now.Head, now.Base)
 				for i, title := range []string{"eight", "nine"} {
 					m := ledger.Matter{Repo: "o/r", Number: 8 + i}
 					o := &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: title, Blocking: true}}}
@@ -150,7 +150,7 @@ func TestAHoldIsNotLookedAtAgain(t *testing.T) {
 		l, stop := f.run()
 		defer stop()
 		looks := 0
-		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 			if looks++; looks == 2 {
 				return &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: "here too", Blocking: true}}}, 0, nil
 			}
@@ -189,7 +189,7 @@ func TestAHoldIsPaidForOnce(t *testing.T) {
 		f.add(l, pr, "opened", kindOpened, "a change")
 		pass(time.Minute)
 		now, _ := f.State(t.Context(), pr)
-		commit := l.Review.covers(now.Head, now.Base)
+		commit, _ := l.covers(pr, now.Head, now.Base)
 		held := ledger.Matter{Repo: "o/r", Number: 8}
 		text := `{"verdict":"request_changes_advisory","findings":[{"title":"x","blocking":true}]}`
 		o := &codexrpc.Opinion{}
@@ -244,7 +244,7 @@ func TestNothingNewIsNotPaidFor(t *testing.T) {
 		var asked []codexrpc.ReviewRequest
 		l, stop := f.run()
 		defer stop()
-		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 			asked = append(asked, req)
 			return clean(), 0, nil
 		}
@@ -254,7 +254,7 @@ func TestNothingNewIsNotPaidFor(t *testing.T) {
 		f.add(l, pr, "opened", kindOpened, "a change") // told of #9 from the start
 		pass(time.Minute)
 		now, _ := f.State(t.Context(), pr)
-		commit := l.Review.covers(now.Head, now.Base)
+		commit, _ := l.covers(pr, now.Head, now.Base)
 		look := func(id string, attempts, failed int) {
 			t.Helper()
 			if _, err := f.l.Add(pr, ledger.Fact{ID: id, Kind: kindReviewAsked, Commit: commit, Quiet: true}); err != nil {
@@ -293,7 +293,7 @@ func TestASecondLookLeavesThePersonsDecision(t *testing.T) {
 		f.shares = true
 		l, stop := f.run()
 		defer stop()
-		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+		l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 			o := clean()
 			if !req.Again {
 				o.Decider, o.DeciderWhy = "human", "Is this wanted?"
@@ -323,7 +323,7 @@ func TestASecondLookOnlyAddsDoubts(t *testing.T) {
 			f.shares = true
 			l, stop := f.run()
 			defer stop()
-			l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest) (*codexrpc.Opinion, int64, error) {
+			l.Review.Run = func(_ context.Context, req codexrpc.ReviewRequest, _ string) (*codexrpc.Opinion, int64, error) {
 				o := clean()
 				o.Decider, o.DeciderWhy, o.SafeToRun, o.SafeWhy = "human", "First?", c.first, "first why"
 				if req.Again {
@@ -363,6 +363,79 @@ func TestADamagedReviewStopsNobodyElse(t *testing.T) {
 			if f.count(pr, kindReview) != 1 {
 				t.Fatalf("%q: %v", text, f.kinds(pr))
 			}
+		})
+	}
+}
+
+// Another pull request is held while a trial of a policy stops. Whichever comes first, this one is reviewed
+// once more under the ordinary policy, and what it got under the trial counts for nothing.
+func TestAHoldWhileATrialStops(t *testing.T) {
+	for name, tc := range map[string]struct {
+		order string // h: the hold is looked for elsewhere, s: the share becomes 0, t: it is taken back
+		read  []string
+	}{
+		"held first":       {"hst", []string{"try", "try", ""}},
+		"held in between":  {"sht", []string{"try", ""}},
+		"taken back first": {"sth", []string{"try", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFake(t)
+				quietRepo(f)
+				f.shares, f.reading = true, 5*time.Minute
+				f.trials = []Policy{{Dir: "try", Hash: "t", Share: 100}}
+				f.review = func() (*codexrpc.Opinion, error) { return clean(), nil }
+				l, stop := f.run()
+				defer stop()
+				f.add(l, pr, "o", kindOpened, "")
+				pass(10 * time.Minute)
+				held := ledger.Matter{Repo: "o/r", Number: 8} // it goes by the ordinary policy
+				text := `{"verdict":"request_changes_advisory","findings":[{"title":"x","blocking":true}]}`
+				if _, err := f.l.Add(held, ledger.Fact{ID: "8-r", Kind: kindReview, Commit: "B@p@" + f.base, Text: text}); err != nil {
+					t.Fatal(err)
+				}
+				o := &codexrpc.Opinion{}
+				if err := json.Unmarshal([]byte(text), o); err != nil {
+					t.Fatal(err)
+				}
+				now, _ := f.State(t.Context(), pr)
+				for _, step := range tc.order {
+					var err error
+					switch step {
+					case 'h':
+						err = l.lookAgain(held, "8-r", "B@p@"+f.base, o)
+					case 's':
+						f.trials[0].Share = 0
+						if missing, err := l.reviewMissing(pr, now); err != nil || missing == "" {
+							t.Fatal("the approval under the trial still counts", err)
+						}
+					case 't':
+						err = l.TakeBack()
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					pass(time.Minute)
+				}
+				if missing, err := l.reviewMissing(pr, now); err != nil || missing == "" {
+					t.Fatal("approved before the ordinary review ended", err)
+				}
+				pass(time.Hour)
+				if err := l.TakeBack(); err != nil {
+					t.Fatal(err)
+				}
+				pass(time.Hour)
+				if !slices.Equal(f.read, tc.read) {
+					t.Fatalf("reviewed under %q, want %q", f.read, tc.read)
+				}
+				last, _, err := l.reviewOf(pr, now)
+				if err != nil || last.Commit != "A@p@"+f.base {
+					t.Fatal(last, err)
+				}
+				if missing, err := l.reviewMissing(pr, now); err != nil || missing != "" {
+					t.Fatal(missing, err)
+				}
+			})
 		})
 	}
 }

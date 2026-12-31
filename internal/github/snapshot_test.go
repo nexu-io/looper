@@ -66,14 +66,21 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	if len(v.Commits) != snapshotCommits || v.Commits[9].SHA != "s7" || v.Commits[9].CommittedAt.Year() != 2026 || !strings.HasSuffix(v.Commits[9].Message, "Writers may publish.") {
 		t.Errorf("the latest commits: %+v", v.Commits)
 	}
-	for _, other := range []string{`[{"sha":"s6"}]`, ""} { // not up to the head, or not to be read
+	replies["/repos/o/r/pulls/7"] = strings.Replace(merged, `"sha":"s7"`, `"sha":"s77"`, 1)
+	for i, other := range []string{`[{"sha":"s7"}]`, "", `[{"sha":"s77"}]`, ""} { // not up to the head, not to be read, right, and known by now
 		replies["/repos/o/r/pulls/7/commits"] = other
 		if other == "" {
 			delete(replies, "/repos/o/r/pulls/7/commits")
 		}
-		if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || len(v.Commits) != 0 {
+		if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || len(v.Commits) != i/2 {
 			t.Errorf("commits %q: %v %+v", other, err, v)
 		}
+	}
+	if asked["/repos/o/r/pulls"] > 2 || asked["/repos/o/r/pulls/7/files"] != 2 {
+		t.Errorf("read the open pull requests %d times and the files of this one %d times", asked["/repos/o/r/pulls"], asked["/repos/o/r/pulls/7/files"])
+	}
+	if s, err := c.Status(t.Context(), "o", "r", 7); err != nil || !s.Pull || asked["/repos/o/r/issues/7"] != 0 {
+		t.Errorf("asked whether a known pull request is one: %v %+v", err, s)
 	}
 	if len(v.Checks) != 5 || v.Checks[4].Conclusion != "action_required" || !strings.HasSuffix(v.Checks[4].HTMLURL, "/runs/5") {
 		t.Errorf("a run that waits to be allowed is not shown: %+v", v.Checks)
@@ -98,11 +105,18 @@ func TestViewPRStatesHowPullRequestsRelate(t *testing.T) {
 	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"sha":"s8"`, `"sha":"new"`, 1)
 	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"base":{"ref":"main"`, `"base":{"ref":"next"`, 1)
 	replies["/repos/o/r/pulls/8/files"] = `[]`
+	c.known.Delete("open in o/r") // a minute later
 	if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || len(v.Neighbours[0].SharedFiles) != 0 {
 		t.Errorf("new code: %v %+v", err, v)
 	}
 	if got := []int{asked["/repos/o/r/pulls/8/files"], asked["/repos/o/r/pulls/9/files"], asked["/repos/o/r/pulls/10/files"]}; !slices.Equal(got, []int{2, 2, 1}) {
 		t.Errorf("read the files of the others %v times", got)
+	}
+	replies["/repos/o/r/pulls"] = strings.Replace(replies["/repos/o/r/pulls"], `"base":{"ref":"main"`, `"base":{"sha":"moved","ref":"main"`, 1)
+	replies["/repos/o/r/pulls/10/files"] = `[{"filename":"a.go"}]`
+	c.known.Delete("open in o/r")
+	if v, err := c.ViewPR(t.Context(), "o", "r", 7); err != nil || !slices.Equal(v.Neighbours[2].SharedFiles, []string{"a.go"}) {
+		t.Errorf("only the base commit moved: %v %+v", err, v)
 	}
 }
 

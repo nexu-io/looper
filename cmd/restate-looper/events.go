@@ -380,23 +380,33 @@ type changeSource interface {
 	Reviews(ctx context.Context, slug string, number int, each func(raw json.RawMessage) error) error
 }
 
+// caughtUpAt is when CatchUp was last done for the branch we look after now, or zero. The fact it left
+// ends with scope.
+func (c *channel) caughtUpAt(repo string) (at time.Time, scope string, err error) {
+	scope = " facts were missing"
+	if base := c.repos[repo]; base != "" {
+		// Its name could look like a secret, which the ledger would not keep.
+		scope += fmt.Sprintf(" into branch %x", sha256.Sum256([]byte(base)))[:21]
+	}
+	last, err := c.latest(ledger.Matter{Repo: repo}, caughtUp)
+	if strings.HasSuffix(last.Text, scope) {
+		at = last.At
+	}
+	return at, scope, err
+}
+
 // CatchUp reads what changed since the last time, in case an event was missed. The first time, and when
 // it was last done for another branch, it reads the whole history; what happened before the boundary then
 // wakes nobody.
 func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string, boundary time.Time) error {
 	home, start := ledger.Matter{Repo: repo}, time.Now().UTC()
-	last, err := c.latest(home, caughtUp)
+	since, scope, err := c.caughtUpAt(repo)
 	if err != nil {
 		return err
 	}
-	scope := " facts were missing"
-	if base := c.repos[repo]; base != "" {
-		// Its name could look like a secret, which the ledger would not keep.
-		scope += fmt.Sprintf(" into branch %x", sha256.Sum256([]byte(base)))[:21]
-	}
-	since, whole := time.Time{}, !strings.HasSuffix(last.Text, scope)
+	whole := since.IsZero()
 	if !whole {
-		since = last.At.Add(-time.Hour)
+		since = since.Add(-time.Hour)
 	}
 	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
 		return source.Changed(ctx, repo, since, each)
