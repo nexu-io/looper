@@ -77,6 +77,14 @@ Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<ba
 
 `LOOPER_REPLAY_RUNS` is the `--run-in` repository. When the reviewer wants to run something, it gets the scripts and output recorded during the original review, read from the old logs with `gh`; a review without them is skipped. Leave it out and nearly everything passes. Those logs already hold the answer, so this shows whether the new text still holds a merge for what was found, not whether a review would find it. It neither runs PR code nor measures what happened after merge.
 
+**Trying a review policy on some pull requests.** Put `charter.md`, `review.md`, `settle.md` and `run.md` in a folder inside `--policies-dir`, and a line `<folder> <percent>` in the file `trials` there. That share of the pull requests that get their first review from then on is reviewed under it, and each keeps the policy it got: the hash in the `review-asked` facts says which. The file is read each time, so no restart is needed. Several lines get different pull requests.
+
+- To give it to more, raise the number. Pull requests that already have a policy keep it.
+- To stop, set it to 0. No new pull request gets it, and within an hour those that have it are reviewed again under the ordinary policy. Leave the line until that is done. This counts for what Looper approves or merges from then on: an approval already on GitHub and a merge already in the queue stay, so check those yourself.
+- To adopt it, copy its files over the ordinary ones, then remove the line. Pull requests still under the older policy get the new one with their next commit.
+
+`looper.md`, `fix.md` and `patrol.md` cannot be tried this way: whoever decides about one pull request reads what was decided about the others.
+
 **How events arrive.** GitHub records every webhook event for the App, even when the App's webhook URL is unreachable. `serve` pulls those records every 5s (`--poll-deliveries`) with the App's own key, so it needs no public URL, tunnel, or `gh` extension. The position is saved in `<work-dir>/delivery-cursor`; after downtime it catches up on whatever GitHub still keeps (3 days). The App webhook must stay **active** with a URL set, otherwise GitHub records nothing.
 
 **Goals.** A `LOOPER.md` on the repository's default branch sets the goals (until then, `<work-dir>/goals/<owner>__<repo>.md`). Every judgment reads it, so rules that must always hold belong there.
