@@ -17,6 +17,7 @@ import (
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
 	"restate-looper/internal/patrol"
+	"restate-looper/internal/review"
 )
 
 // world is GitHub as the loop sees it.
@@ -188,22 +189,6 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	l = &loop.Loop{
 		Ledger: facts, World: w, Bases: ch.repos,
 		Batch: 3 * time.Second, Retry: 10 * time.Minute, PublicPerDay: 1000,
-		Review: loop.Reviewer{
-			Observer: w, Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]loop.Policy, error) { return reviewPolicies(policiesDir) },
-			Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
-				owner, repo, _ := strings.Cut(req.Repo, "/")
-				// On an error the role stays empty and the reviewer treats the author as unknown.
-				req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
-				if runCode {
-					req.Run = func(ctx context.Context, script string) (string, error) {
-						out, err := client.RunCode(ctx, req.Repo, req.PRNumber, req.HeadSHA, req.BaseRef, script)
-						fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
-						return out, err
-					}
-				}
-				return codex.Review(ctx, req, policy, model)
-			},
-		},
 		Judge: func(ctx context.Context, m ledger.Matter, prompt string) (j loop.Judgment, tokens int64, err error) {
 			// Read each time, so editing the policy takes effect without a restart.
 			instructions, schema, err := instructed(policiesDir, l.Tell != nil)
@@ -224,6 +209,23 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			}
 			j.Instructions = instructions
 			return j, tokens, nil
+		},
+	}
+	l.Reviews = &review.Reviews{
+		Loop: l, Ledger: facts, Report: func(err error) { l.Report(err) }, Observer: w, Agreed: w.Agreed,
+		Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]review.Policy, error) { return reviewPolicies(policiesDir) },
+		Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
+			owner, repo, _ := strings.Cut(req.Repo, "/")
+			// On an error the role stays empty and the reviewer treats the author as unknown.
+			req.AuthorRole, _ = client.Permission(ctx, owner, repo, req.Author)
+			if runCode {
+				req.Run = func(ctx context.Context, script string) (string, error) {
+					out, err := client.RunCode(ctx, req.Repo, req.PRNumber, req.HeadSHA, req.BaseRef, script)
+					fmt.Printf("[review] %s#%d ran %d bytes of script: %v\n", req.Repo, req.PRNumber, len(script), err)
+					return out, err
+				}
+			}
+			return codex.Review(ctx, req, policy, model)
 		},
 	}
 	l.After = append(l.After, patrol.Patrol{Ledger: facts, Pay: l.Pay, Wake: l.Wake, Ask: patrol.Asker(codex, facts, policiesDir, model)}.After)

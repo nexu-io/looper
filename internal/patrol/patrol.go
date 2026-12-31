@@ -128,7 +128,7 @@ func (p Patrol) After(ctx context.Context, repo ledger.Matter) error {
 				continue
 			}
 			m := ledger.Matter{Repo: repo.Repo, Number: number}
-			if failed := p.record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: ledger.Note,
+			if failed := p.Ledger.Record(m, ledger.Fact{ID: fmt.Sprintf("note-%s.%d", id, i), Kind: ledger.Note,
 				Text: "From a look at what all matters concluded, which knows no more than that:\n" + n.Text}); failed != nil {
 				err = errors.Join(err, failed)
 				continue
@@ -141,7 +141,7 @@ func (p Patrol) After(ctx context.Context, repo ledger.Matter) error {
 		}
 	}
 	fmt.Printf("[loop] %s: patrol of %d matters -> %d findings, %d tokens\n", repo, len(listed), left, tokens)
-	return errors.Join(err, p.record(repo, ledger.Fact{ID: id, Kind: Kind, At: now.UTC(), Quiet: true, Text: fmt.Sprintf("%d matters, %d tokens\n%s", len(listed), tokens, &found)}))
+	return errors.Join(err, p.Ledger.Record(repo, ledger.Fact{ID: id, Kind: Kind, At: now.UTC(), Quiet: true, Text: fmt.Sprintf("%d matters, %d tokens\n%s", len(listed), tokens, &found)}))
 }
 
 // concluded is what the last judgment of a matter says, shortened, and the last thing that went wrong.
@@ -189,15 +189,6 @@ func (p Patrol) concluded(m ledger.Matter, entries []ledger.Entry, since time.Ti
 		return "", at, nil
 	}
 	return about + wrong, at, nil
-}
-
-func (p Patrol) record(m ledger.Matter, f ledger.Fact) error {
-	f.Source, f.By = "looper", "looper"
-	if f.At.IsZero() {
-		f.At = time.Now().UTC()
-	}
-	_, err := p.Ledger.Add(m, f)
-	return err
 }
 
 // short puts the beginning of a text on one line.

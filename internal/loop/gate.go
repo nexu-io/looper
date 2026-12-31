@@ -25,8 +25,6 @@ type World interface {
 	State(ctx context.Context, m ledger.Matter) (State, error)
 	// CanAct says where public steps are allowed.
 	CanAct(repo string) bool
-	// Agreed says whether a person approves merging this commit, after a review left it to one.
-	Agreed(ctx context.Context, m ledger.Matter, head string, since time.Time) (bool, error)
 	// Needs says what a public step needs, or that it is not allowed at all.
 	Needs(m ledger.Matter, step Step) (ghclient.Needs, error)
 	// Before describes what the step will change and GitHub will not remember, so it can be undone.
@@ -89,7 +87,7 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 		// The model can often put it right once it reads why. The same answer again changes nothing, and
 		// neither does another failed try of an ability: its errors differ in names and times, and each is paid for.
 		_, ability := l.Abilities[step.Action]
-		before, err := l.facts(m, kindRefused)
+		before, err := l.Ledger.Facts(m, kindRefused)
 		if err != nil {
 			return err
 		}
@@ -97,7 +95,7 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 			return b.Text == ledger.HideSecrets(f.Text) || ability && strings.HasPrefix(b.Text, step.Action+": ")
 		})
 	}
-	return l.record(m, f)
+	return l.Ledger.Record(m, f)
 }
 
 func notDone(format string, a ...any) ledger.Fact {
@@ -165,14 +163,14 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("could not read the current state: %v", err), nil
 	case err != nil:
 		return ledger.Fact{}, err
-	case l.outside(m, now.Base):
+	case l.Outside(m, now.Base):
 		return notDone("it goes into %q, and Looper only looks after %q here", now.Base, l.Bases[m.Repo]), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
 	case !now.Open && (step.Action == "review" || isAbility):
 		return notDone("it is no longer open"), nil
 	case step.Action == "review":
-		return l.askReview(m, now)
+		return l.Reviews.Ask(m, now.Status)
 	case isAbility:
 		if now.Shared && slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
 			if e.Kind == kindNotDone || e.Kind == kindRefused {
@@ -193,11 +191,9 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 	case needs >= ghclient.Branch && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
 	case needs == ghclient.Harmless:
-		_, o, err := l.reviewOf(m, now)
-		if err != nil {
+		if safe, err := l.Reviews.SafeToRun(m, now.Status); err != nil {
 			return ledger.Fact{}, err
-		}
-		if o == nil || !o.SafeToRun {
+		} else if !safe {
 			return notDone("no independent review of this commit says it is safe to run"), nil
 		}
 	case needs == ghclient.Reviewed && now.Draft:
@@ -243,7 +239,7 @@ func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 	if slices.ContainsFunc(st.news, st.wakes) { // which wakes the model already
 		return fmt.Errorf("%w: something else happened since this was decided", ErrFinal)
 	}
-	missing, err := l.reviewMissing(m, now)
+	missing, err := l.Reviews.Missing(l.ctx, m, now.Status)
 	if err == nil && missing != "" {
 		err = fmt.Errorf("%w: %s", ErrFinal, missing)
 	}
@@ -266,11 +262,11 @@ func (l *Loop) use(a Ability, m ledger.Matter, id string, now State, step Step) 
 	} else if !ok {
 		return notDone("%v", errNoCalls), nil
 	}
-	review, _, err := l.reviewOf(m, now)
+	review, err := l.Reviews.Of(m, now.Status)
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	done, result, err := a.Do(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, now, step.Text, review.Text)
+	done, result, err := a.Do(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, now, step.Text, review)
 	switch {
 	case l.ctx.Err() != nil:
 		return ledger.Fact{}, l.ctx.Err()
@@ -312,7 +308,7 @@ func (l *Loop) leaveNote(m ledger.Matter, id string, step Step) (ledger.Fact, er
 	if to == m {
 		return notDone("a note goes to another matter"), nil
 	}
-	if err := l.record(to, ledger.Fact{ID: "note-" + id, Kind: kindNote, Text: fmt.Sprintf("From the one looking after %s:\n%s", m, step.Text)}); err != nil {
+	if err := l.Ledger.Record(to, ledger.Fact{ID: "note-" + id, Kind: kindNote, Text: fmt.Sprintf("From the one looking after %s:\n%s", m, step.Text)}); err != nil {
 		return ledger.Fact{}, err
 	}
 	return ledger.Fact{Kind: "note-left", Text: "left at " + to.String()}, l.Wake(to)
@@ -371,4 +367,6 @@ func try[T any](l *Loop, f func() (T, error)) (out T, err error) {
 }
 
 // ErrFinal marks failures of the World that trying again cannot fix.
-var ErrFinal = errors.New("cannot succeed")
+var ErrFinal = ghclient.ErrFinal
+
+var errNoCalls = errors.New("no model calls left this hour")

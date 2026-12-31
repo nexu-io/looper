@@ -29,6 +29,12 @@ const (
 	Note     = "note"
 	NotDone  = "not-done"
 	Refused  = "refused" // by the rules or by GitHub; judged again, once for each reason
+
+	// From channels: there is code to read.
+	Opened   = "opened"
+	Reopened = "reopened"
+	Pushed   = "pull-request.synchronize"
+	Ready    = "pull-request.ready-for-review"
 )
 
 // Matter is the address of one thing Looper looks after.
@@ -246,6 +252,34 @@ func (l *Ledger) Line(m Matter, entries []Entry) (string, error) {
 	}
 	first, _, _ := strings.Cut(f.Text, "\n")
 	return fmt.Sprintf("#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries)), nil
+}
+
+// Facts reads those of the given kinds, oldest first.
+func (l *Ledger) Facts(m Matter, kinds ...string) (out []Fact, err error) {
+	entries, err := l.Entries(m)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if slices.Contains(kinds, e.Kind) {
+			f, err := l.Read(m, e)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// Record adds a fact that Looper itself has to say.
+func (l *Ledger) Record(m Matter, f Fact) error {
+	f.Source, f.By = "looper", "looper"
+	if f.At.IsZero() {
+		f.At = time.Now().UTC()
+	}
+	_, err := l.Add(m, f)
+	return err
 }
 
 // Matters lists everything a repository has facts about, the repository itself first.

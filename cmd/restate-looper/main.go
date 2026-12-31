@@ -21,6 +21,7 @@ import (
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
+	"restate-looper/internal/review"
 )
 
 func main() {
@@ -276,7 +277,7 @@ func runServe(args []string) (err error) {
 				if err := catchUp(); err != nil && ctx.Err() == nil {
 					ch.report(fmt.Errorf("daily catch-up, will retry in an hour: %w", err))
 				}
-				if err := l.TakeBack(); err != nil && ctx.Err() == nil {
+				if err := l.Reviews.(*review.Reviews).TakeBack(ctx, l.Repos); err != nil && ctx.Err() == nil {
 					ch.report(fmt.Errorf("take back a policy, will retry in an hour: %w", err))
 				}
 			}
@@ -309,8 +310,8 @@ func tellLark(owner string) func(context.Context, string, string) error {
 
 // reviewPolicies reads the policy that reviews go by, and those on trial beside it: the file "trials"
 // in the same folder has a line "<folder> <percent>" for each.
-func reviewPolicies(dir string) ([]loop.Policy, error) {
-	all := []loop.Policy{{Dir: dir}}
+func reviewPolicies(dir string) ([]review.Policy, error) {
+	all := []review.Policy{{Dir: dir}}
 	table, err := os.ReadFile(filepath.Join(dir, "trials"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -331,7 +332,7 @@ func reviewPolicies(dir string) ([]loop.Policy, error) {
 			return nil, fmt.Errorf("trials: %q is not a folder and its percent, or all are more than 100", strings.TrimSpace(line))
 		}
 		total += share
-		all = append(all, loop.Policy{Dir: filepath.Join(dir, fields[0]), Share: share})
+		all = append(all, review.Policy{Dir: filepath.Join(dir, fields[0]), Share: share})
 	}
 	for i := range all {
 		if all[i].Hash, err = policyHash(all[i].Dir); err != nil {
@@ -343,7 +344,7 @@ func reviewPolicies(dir string) ([]loop.Policy, error) {
 		if _, err := os.Stat(filepath.Join(all[i].Dir, "run.md")); err != nil { // before it costs a review
 			return nil, err
 		}
-		if slices.ContainsFunc(all[1:i], func(p loop.Policy) bool { return p.Hash == all[i].Hash }) {
+		if slices.ContainsFunc(all[1:i], func(p review.Policy) bool { return p.Hash == all[i].Hash }) {
 			return nil, fmt.Errorf("trials: %s is the same policy as another line", all[i].Dir)
 		}
 	}

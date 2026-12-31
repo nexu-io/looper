@@ -37,7 +37,7 @@ func TestBranchGate(t *testing.T) {
 		})
 		f.add(l, pr, "first", "comment", "")
 		pass(time.Hour)
-		out, err := l.facts(pr, kindNotDone)
+		out, err := l.Ledger.Facts(pr, kindNotDone)
 		if err != nil || len(out) != 3 || len(f.prompts(pr)) != 1 || len(f.did())+f.reviews()+f.count(pr, "fix-run")+f.count(pr, kindReviewAsked) != 0 {
 			t.Fatal(f.kinds(pr), f.did(), err)
 		}

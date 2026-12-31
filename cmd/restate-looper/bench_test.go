@@ -18,6 +18,7 @@ import (
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
+	"restate-looper/internal/review"
 )
 
 // Each file in testdata/bench is one situation Looper really got into: what happened and what a good
@@ -150,6 +151,7 @@ func situation(t *testing.T, file, goals string) (about, prompt, dir string) {
 				return loop.Judgment{}, 0, nil
 			},
 		}
+		l.Reviews = &review.Reviews{Loop: l, Ledger: facts, Policies: func() ([]review.Policy, error) { return []review.Policy{{}}, nil }}
 		if err := l.Start(ctx); err != nil {
 			t.Fatal(err)
 		}

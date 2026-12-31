@@ -143,7 +143,7 @@ func TestNoMergeOverNews(t *testing.T) {
 			f.judge = func(_ ledger.Matter, n int, _ string) (Judgment, error) {
 				switch n {
 				case 1:
-					return review(""), nil
+					return askFor(""), nil
 				case 2:
 					switch name {
 					case "while deciding":
