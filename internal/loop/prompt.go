@@ -21,7 +21,7 @@ type Present struct {
 	Head   string            // the current commit of a pull request
 
 	Requests []string // what may be done to it on GitHub
-	MayFix   bool     // whether a change can be written for it
+	Can      []string // the abilities that can be used on it
 }
 
 const (
@@ -38,12 +38,15 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	for _, f := range st.news {
 		isNew[f.ID] = true
 	}
-	var shown, who []string
+	var shown, who, hidden []string
+	for _, a := range l.Abilities {
+		hidden = append(hidden, a.Hidden...)
+	}
 	room, left := promptFacts, 0
 	for _, e := range slices.Backward(st.entries) {
 		// New words and the last judgment are never dropped. CI results are, because the present shows them.
 		must := isNew[e.ID] && !isCI(e.Kind) || st.last != nil && e.ID == st.lastAt.ID
-		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || e.Kind == KindCause || (room <= 0 && !must) {
+		if e.Kind == "ci-progress" || e.Kind == kindJudging || e.Kind == kindActing || slices.Contains(hidden, e.Kind) || (room <= 0 && !must) {
 			left++
 			continue
 		}
@@ -78,9 +81,7 @@ func (l *Loop) prompt(m ledger.Matter, st *state) (text string, present Present,
 	if m.Number != 0 {
 		acts = append(acts, "review")
 	}
-	if present.MayFix {
-		acts = append(acts, "fix")
-	}
+	acts = append(acts, present.Can...)
 	if len(present.Requests) > 0 {
 		acts = append(acts, "github")
 	}
@@ -170,7 +171,7 @@ func (l *Loop) writeIndex(repo string) error {
 		if m.Number == 0 || len(entries) == 0 {
 			continue
 		}
-		line, err := l.line(m, entries)
+		line, err := l.Ledger.Line(m, entries)
 		if err != nil {
 			return err
 		}
@@ -184,25 +185,4 @@ func (l *Loop) writeIndex(repo string) error {
 		return err
 	}
 	return os.Rename(path+".tmp", path)
-}
-
-// line says what an issue or pull request is.
-func (l *Loop) line(m ledger.Matter, entries []ledger.Entry) (string, error) {
-	title, state := entries[0], "open"
-	for _, e := range entries {
-		switch e.Kind {
-		case "opened":
-			title = e
-		case "closed", "merged":
-			state = e.Kind
-		case "reopened":
-			state = "open"
-		}
-	}
-	f, err := l.Ledger.Read(m, title)
-	if err != nil {
-		return "", err
-	}
-	first, _, _ := strings.Cut(f.Text, "\n")
-	return fmt.Sprintf("#%d %s %s | %s | %d facts\n", m.Number, f.At.UTC().Format(time.DateOnly), state, first, len(entries)), nil
 }

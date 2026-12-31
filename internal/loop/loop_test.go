@@ -94,7 +94,11 @@ func (f *fake) State(context.Context, ledger.Matter) (State, error) {
 	if f.down {
 		return State{}, errors.New("502")
 	}
-	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared, Conflict: f.conflict}, MayMerge: !f.noMerge, MayFix: f.mayFix}, nil
+	var can []string
+	if f.mayFix {
+		can = []string{"fix"}
+	}
+	return State{Status: ghclient.Status{Open: f.open, Pull: !f.issue, Head: f.head, Base: f.base, Draft: f.draft, Shared: f.shared, Conflict: f.conflict}, MayMerge: !f.noMerge, Can: can}, nil
 }
 func (f *fake) checkout(_ context.Context, _ string, _ int, sha, _ string) (string, func(), error) {
 	dir := f.t.TempDir()
@@ -156,10 +160,15 @@ func (f *fake) FetchPR(context.Context, string, string, int) (*ghclient.PR, erro
 	return &ghclient.PR{State: state, AskedFor: "why " + f.head, PRState: ghclient.PRState{Number: 7, HeadSHA: f.head, Base: f.base}}, nil
 }
 
+// fixing is an ability like the one that writes fixes.
+func fixing(do func(context.Context, ledger.Matter, State, string, string) (bool, string, error)) Ability {
+	return Ability{Paid: "fix-run", Calls: 3, Hidden: []string{"cause"}, Do: do}
+}
+
 func (f *fake) setDown(down bool) { f.mu.Lock(); defer f.mu.Unlock(); f.down = down }
 
 func (f *fake) loop() *Loop {
-	return &Loop{Ledger: f.l, Repos: []string{"o/r"}, World: f, Batch: 3 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
+	return &Loop{Ledger: f.l, Abilities: map[string]Ability{"fix": fixing(nil)}, Repos: []string{"o/r"}, World: f, Batch: 3 * time.Second, Retry: 10 * time.Minute, CallsPerHour: 60, AtOnce: 4, PublicPerDay: 30, Report: func(error) {},
 		Judge: func(_ context.Context, m ledger.Matter, prompt string) (Judgment, int64, error) {
 			if err := f.cut(); err != nil {
 				return Judgment{}, 0, err
@@ -724,12 +733,12 @@ func TestAFixIsWrittenOnce(t *testing.T) {
 				}
 				l, runs := f.loop(), 0
 				l.CallsPerHour = tc.calls
-				l.Fix = func(_ context.Context, m ledger.Matter, now State, brief, review string) (bool, string, error) {
+				l.Abilities["fix"] = fixing(func(_ context.Context, m ledger.Matter, now State, brief, review string) (bool, string, error) {
 					if runs++; brief != "the brief" || m != pr || now.Pull != tc.pull || strings.Contains(review, "verdict") != tc.pull {
 						t.Errorf("%s: %q %q", m, brief, review)
 					}
 					return tc.result()
-				}
+				})
 				quietRepo(f)
 				ctx, cancel := context.WithCancel(t.Context())
 				if err := l.Start(ctx); err != nil {
@@ -757,10 +766,10 @@ func TestAFixThatKeepsFailing(t *testing.T) {
 			return Judgment{Steps: []Step{{Action: "fix"}}}, nil
 		}
 		l, runs := f.loop(), 0
-		l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+		l.Abilities["fix"] = fixing(func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 			runs++
 			return false, "", fmt.Errorf("502 for request %d", runs)
-		}
+		})
 		ctx, cancel := context.WithCancel(t.Context())
 		if err := l.Start(ctx); err != nil {
 			t.Fatal(err)
@@ -817,10 +826,10 @@ func TestTheAuthorIsToldBeforeAFix(t *testing.T) {
 					l.World = &unsure{fake: f}
 				}
 				l.PublicPerDay = tc.perDay
-				l.Fix = func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
+				l.Abilities["fix"] = fixing(func(context.Context, ledger.Matter, State, string, string) (bool, string, error) {
 					runs++
 					return true, "added", nil
-				}
+				})
 				for i := range 2 { // a restart in between changes nothing
 					ctx, cancel := context.WithCancel(t.Context())
 					if err := l.Start(ctx); err != nil {
@@ -1166,7 +1175,7 @@ func TestThePromptNeverDropsNewWords(t *testing.T) {
 			f.add(nil, pr, fmt.Sprint("ci", i), "ci-failed", strings.Repeat("x", 5000))
 			f.add(nil, pr, fmt.Sprint("c", i), "comment", fmt.Sprintf("word%d. %s", i, strings.Repeat("y", 5000)))
 		}
-		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0.cause", Kind: KindCause, Quiet: true, Text: "only for people"}); err != nil {
+		if _, err := f.l.Add(pr, ledger.Fact{ID: "j.0.cause", Kind: "cause", Quiet: true, Text: "only for people"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.l.Add(ledger.Matter{Repo: "o/r", Number: 3}, ledger.Fact{ID: "opened", Kind: "opened", Quiet: true, Text: "An old title\n\nbody"}); err != nil {

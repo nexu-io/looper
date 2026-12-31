@@ -177,7 +177,11 @@ type benchCase struct {
 
 func (c benchCase) Present(context.Context, ledger.Matter, []string) (loop.Present, error) {
 	_, pull := c.GitHub["files"]
-	return loop.Present{Goals: c.goals, You: "looper-rsi[bot]", People: c.People, Now: c.GitHub, MayFix: c.MayFix, Requests: ghclient.Requests(c.Matter, pull, c.MayMerge, false)}, nil
+	var can []string
+	if c.MayFix {
+		can = []string{"fix"}
+	}
+	return loop.Present{Goals: c.goals, You: "looper-rsi[bot]", People: c.People, Now: c.GitHub, Can: can, Requests: ghclient.Requests(c.Matter, pull, c.MayMerge, false)}, nil
 }
 
 func (c benchCase) State(context.Context, ledger.Matter) (loop.State, error) {

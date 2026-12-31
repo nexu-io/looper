@@ -380,7 +380,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if req.Instructions, err = l.instructions(m, asked.ID); err != nil {
 		return err
 	}
-	if used, err := l.spent(); err != nil || used+callCost(kindReviewRun) > l.CallsPerHour {
+	if used, err := l.spent(); err != nil || used+l.callCost(kindReviewRun) > l.CallsPerHour {
 		return errors.Join(err, errNoCalls) // cheaper to find out before preparing
 	}
 	if !l.slots.take(ctx) {
@@ -415,7 +415,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 		return ctx.Err()
 	}
 	run := fmt.Sprintf("%s.run%d", asked.ID, paid+1)
-	ok, err := l.payFor(m, ledger.Fact{ID: run, Kind: kindReviewRun, Commit: asked.Commit})
+	ok, err := l.Pay(m, ledger.Fact{ID: run, Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
 	}

@@ -20,6 +20,19 @@ import (
 	"restate-looper/internal/loop"
 )
 
+const (
+	kindFixRun = "fix-run" // written before paying for it
+	kindCause  = "cause"   // why something is broken, and which other fix has the same cause; only for people
+)
+
+// can lists the abilities that can be used on a matter as it is now.
+func (w world) can(slug string, now ghclient.Status) []string {
+	if w.mayFix(slug, now) {
+		return []string{"fix"}
+	}
+	return nil
+}
+
 // mayFix is about open issues, pull requests that the fixer opened itself, and those of others that
 // may be pushed to. When to touch somebody else's is for the model and the goals.
 func (w world) mayFix(slug string, now ghclient.Status) bool {
@@ -169,12 +182,12 @@ func sameCause(facts *ledger.Ledger, req codexrpc.FixRequest, ask func(q codexrp
 	}
 	var id string // of the step that asked for this fix
 	for _, e := range own {
-		if e.Kind == "fix-run" {
+		if e.Kind == kindFixRun {
 			id = strings.TrimSuffix(e.ID, ".run")
 		}
 	}
 	add := func(what, text string) error {
-		_, err := facts.Add(m, ledger.Fact{ID: id + what, Kind: loop.KindCause, Source: "looper", By: "looper", At: time.Now().UTC(), Quiet: true, Text: text})
+		_, err := facts.Add(m, ledger.Fact{ID: id + what, Kind: kindCause, Source: "looper", By: "looper", At: time.Now().UTC(), Quiet: true, Text: text})
 		return err
 	}
 	mine := fmt.Sprintf("#%d: %s\n%s", req.Number, req.Title, found.Cause)
@@ -192,7 +205,7 @@ func sameCause(facts *ledger.Ledger, req codexrpc.FixRequest, ask func(q codexrp
 			return err
 		}
 		for _, e := range entries {
-			if other == m || e.Kind != loop.KindCause || !strings.HasSuffix(e.ID, ".cause") || time.Since(e.Seen) > 24*time.Hour {
+			if other == m || e.Kind != kindCause || !strings.HasSuffix(e.ID, ".cause") || time.Since(e.Seen) > 24*time.Hour {
 				continue
 			}
 			f, err := facts.Read(other, e)

@@ -46,20 +46,18 @@ type Judgment struct {
 
 // Kinds of facts written here. The rest come from channels.
 const (
-	kindJudging      = "judging" // written before paying for a judgment
-	kindJudgment     = "judgment"
+	kindJudging      = ledger.Judging
+	kindJudgment     = ledger.Judgment
 	kindFailed       = "judgment-failed"
-	kindNote         = "note"
-	kindNotDone      = "not-done"
-	kindRefused      = "refused"  // by the rules or by GitHub; judged again, once for each reason
+	kindNote         = ledger.Note
+	kindNotDone      = ledger.NotDone
+	kindRefused      = ledger.Refused
 	kindMovedOn      = "moved-on" // overtaken by events, unanswered or declined; the matter is judged again
 	kindReviewAsked  = "review-asked"
 	kindReviewRun    = "review-run" // written before paying for it
 	kindReview       = "review"
 	kindReviewFailed = "review-failed"
-	kindFixRun       = "fix-run" // written before paying for it
-	kindActing       = "acting"  // written before a step the public can see
-	KindCause        = "cause"   // why something is broken, and which other fix has the same cause; only for people
+	kindActing       = "acting" // written before a step the public can see
 )
 
 // Kinds of facts from channels that say there is code to read.
@@ -79,16 +77,14 @@ type Loop struct {
 	Judge  func(ctx context.Context, m ledger.Matter, prompt string) (Judgment, int64, error)
 	Tell   func(ctx context.Context, key, text string) error
 	Review Reviewer
-	// Fix has a change written for an issue and offers it as a pull request, or goes on with such a
-	// pull request, given its review. done is false if there is no change; result says what came of it.
-	Fix func(ctx context.Context, m ledger.Matter, now State, brief, review string) (done bool, result string, err error)
-	// Patrol reads what all matters of a repository concluded and says what they share. Optional.
-	Patrol func(ctx context.Context, repo ledger.Matter, list string) ([]PatrolNote, int64, error)
-	Report func(error) // told about every failure of Looper itself
+	// What Looper can do beyond hearing, judging and acting on GitHub. The loop knows nothing else about it.
+	Abilities map[string]Ability                                 // by the action that a step asks for it with
+	After     []func(ctx context.Context, m ledger.Matter) error // each gets a turn after a look at a matter
+	Report    func(error)                                        // told about every failure of Looper itself
 
 	Batch        time.Duration // lets a burst of events become one judgment
 	Retry        time.Duration // wait after a failure
-	CallsPerHour int           // model calls for all matters together; a review or a fix counts three times
+	CallsPerHour int           // model calls for all matters together; a review counts three times, and an ability says for itself
 	AtOnce       int           // matters judged or reviewed at the same time
 	PublicPerDay int           // public steps per repository and UTC day
 
@@ -101,6 +97,17 @@ type Loop struct {
 	budget  sync.Mutex // counting and reserving are one step, for model calls and public steps
 	slots   lock
 	work    sync.WaitGroup
+}
+
+// Ability is a step the model can ask for that costs model calls. The gate checks the matter's current
+// state first, pays for it, does it once, whatever comes of it, and records the outcome.
+type Ability struct {
+	Paid   string   // the kind of fact that is written before paying for it
+	Calls  int      // how many model calls it counts as
+	Hidden []string // kinds of facts it writes that the model is not shown
+	// Do gets what the step asked for and the review of the current commit, if there is one. done is
+	// false if nothing changed; result says what came of it.
+	Do func(ctx context.Context, m ledger.Matter, now State, asked, review string) (done bool, result string, err error)
 }
 
 // lock lets as many in as it has room for. Waiting for it ends with ctx.
@@ -431,7 +438,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	// The number of facts only grows, so two judgments of a matter never share an ID, whatever the
 	// clock says. The matter is part of it because notes and comments carry the ID elsewhere.
 	id := fmt.Sprintf("%d-%s-%d", m.Number, strconv.FormatInt(time.Now().Unix(), 36), len(st.entries))
-	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
+	if ok, err := l.Pay(m, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
 		return time.Now().Add(l.Retry), err
 	}
 	j, tokens, err := l.judge(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, prompt)
@@ -456,8 +463,8 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	}
 	fmt.Printf("[loop] %s: %d new facts -> %d steps, %d tokens\n", m, len(st.news), len(j.Steps), tokens)
 	err = l.finish(m)
-	if m.Number == 0 && l.Patrol != nil { // last, so it takes nothing from the look itself
-		if err := l.patrol(m, st); err != nil && l.ctx.Err() == nil {
+	for _, after := range l.After { // last, so they take nothing from the look itself
+		if err := after(l.ctx, m); err != nil && l.ctx.Err() == nil {
 			l.Report(fmt.Errorf("%s: %w", m, err))
 		}
 	}
@@ -511,18 +518,23 @@ func (l *Loop) count(repos []string, since time.Time, weight func(kind string) i
 	return n, nil
 }
 
-func callCost(kind string) int {
-	return map[string]int{kindJudging: 1, kindReviewRun: 3, kindFixRun: 3}[kind]
+func (l *Loop) callCost(kind string) int {
+	for _, a := range l.Abilities {
+		if a.Paid == kind {
+			return a.Calls
+		}
+	}
+	return map[string]int{kindJudging: 1, kindReviewRun: 3}[kind]
 }
 
 // spent is the number of model calls in the last hour.
 func (l *Loop) spent() (int, error) {
-	return l.count(l.Repos, time.Now().Add(-time.Hour), callCost)
+	return l.count(l.Repos, time.Now().Add(-time.Hour), l.callCost)
 }
 
-// payFor records a model call before it is made, if the hourly budget has room for it.
-func (l *Loop) payFor(m ledger.Matter, f ledger.Fact) (bool, error) {
-	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, callCost)
+// Pay records a model call before it is made, if the hourly budget has room for it.
+func (l *Loop) Pay(m ledger.Matter, f ledger.Fact) (bool, error) {
+	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, l.callCost)
 }
 
 // reserve records f unless that would take the total since then above the limit.

@@ -16,6 +16,7 @@ import (
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 	"restate-looper/internal/loop"
+	"restate-looper/internal/patrol"
 )
 
 // world is GitHub as the loop sees it.
@@ -73,7 +74,7 @@ func (w world) Present(ctx context.Context, m ledger.Matter, who []string) (loop
 		}
 		p.Now, who = v, append(who, v.Author)
 	}
-	p.MayFix = w.mayFix(m.Repo, now)
+	p.Can = w.can(m.Repo, now)
 	if w.CanAct(m.Repo) {
 		p.Requests = w.Requests(m.Repo, m.Number, now.Pull, mayMerge)
 	}
@@ -92,7 +93,7 @@ func (w world) State(ctx context.Context, m ledger.Matter) (s loop.State, err er
 	owner, repo, _ := strings.Cut(m.Repo, "/")
 	s.Status, err = w.Status(ctx, owner, repo, m.Number)
 	s.Shared = s.Shared && w.fixer.Issue(m.Repo, s.Status) == 0 // nobody has to be told about its own
-	s.MayMerge, s.MayFix = s.Pull && w.MayApprove(m.Repo, s.Base), w.mayFix(m.Repo, s.Status)
+	s.MayMerge, s.Can = s.Pull && w.MayApprove(m.Repo, s.Base), w.can(m.Repo, s.Status)
 	return s, final(err)
 }
 
@@ -170,23 +171,6 @@ func answers(actions ...string) json.RawMessage {
 	return raw
 }
 
-var patrolSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["notes"],"properties":{"notes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["to","text"],"properties":{"to":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}}}}}}`)
-
-func patrol(ctx context.Context, codex *codexrpc.Client, policiesDir, model, dir, list string) ([]loop.PatrolNote, int64, error) {
-	policy, err := os.ReadFile(filepath.Join(policiesDir, "patrol.md"))
-	if err != nil {
-		return nil, 0, err
-	}
-	if dir, err = filepath.Abs(dir); err != nil {
-		return nil, 0, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	var out struct{ Notes []loop.PatrolNote }
-	tokens, err := codex.Ask(ctx, codexrpc.Question{Instructions: string(policy), Prompt: list, Dir: dir, Model: model, Schema: patrolSchema}, &out)
-	return out.Notes, tokens, err
-}
-
 // instructed is what the model is told and may answer. Without private messages it reads nothing about them.
 func instructed(policiesDir string, tell bool) (string, json.RawMessage, error) {
 	policy, err := os.ReadFile(filepath.Join(policiesDir, "looper.md"))
@@ -242,23 +226,19 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			return j, tokens, nil
 		},
 	}
-	l.Patrol = func(ctx context.Context, m ledger.Matter, list string) ([]loop.PatrolNote, int64, error) {
-		return patrol(ctx, codex, policiesDir, model, facts.RepoDir(m.Repo), list)
-	}
-	if len(fixIn) > 0 {
-		l.Fix = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
-			if !req.Pull && req.Diff == "" { // the first change for an issue
-				if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
-					ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-					defer cancel()
-					q.Dir, q.Model = req.Dir, model
-					return codex.Ask(ctx, q, out)
-				}); err != nil && ctx.Err() == nil {
-					l.Report(fmt.Errorf("%s#%d: its cause was not compared: %w", req.Repo, req.Number, err))
-				}
+	l.After = append(l.After, patrol.Patrol{Ledger: facts, Pay: l.Pay, Wake: l.Wake, Ask: patrol.Asker(codex, facts, policiesDir, model)}.After)
+	l.Abilities = map[string]loop.Ability{"fix": {Paid: kindFixRun, Calls: 3, Hidden: []string{kindCause}, Do: w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+		if !req.Pull && req.Diff == "" { // the first change for an issue
+			if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
+				ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				defer cancel()
+				q.Dir, q.Model = req.Dir, model
+				return codex.Ask(ctx, q, out)
+			}); err != nil && ctx.Err() == nil {
+				l.Report(fmt.Errorf("%s#%d: its cause was not compared: %w", req.Repo, req.Number, err))
 			}
-			return codex.Fix(ctx, req, policiesDir, model)
-		})
-	}
+		}
+		return codex.Fix(ctx, req, policiesDir, model)
+	})}}
 	return l
 }

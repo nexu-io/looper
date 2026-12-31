@@ -39,8 +39,8 @@ type World interface {
 // State is what a step depends on.
 type State struct {
 	ghclient.Status
-	MayMerge bool // Looper may approve and merge into this pull request's branch
-	MayFix   bool // a change can be written for it
+	MayMerge bool     // Looper may approve and merge into this pull request's branch
+	Can      []string // the abilities that can be used on it
 }
 
 // finish carries out the steps of the last judgment that have no outcome yet. This is the only
@@ -87,13 +87,14 @@ func (l *Loop) carryOut(m ledger.Matter, st *state, id string, step Step) error 
 	f.ID, f.Text = id, step.Action+": "+f.Text
 	if f.Kind == kindRefused {
 		// The model can often put it right once it reads why. The same answer again changes nothing, and
-		// neither does another failed fix: its errors differ in names and times, and each attempt is paid for.
+		// neither does another failed try of an ability: its errors differ in names and times, and each is paid for.
+		_, ability := l.Abilities[step.Action]
 		before, err := l.facts(m, kindRefused)
 		if err != nil {
 			return err
 		}
 		f.Quiet = slices.ContainsFunc(before, func(b ledger.Fact) bool {
-			return b.Text == ledger.HideSecrets(f.Text) || step.Action == "fix" && strings.HasPrefix(b.Text, "fix: ")
+			return b.Text == ledger.HideSecrets(f.Text) || ability && strings.HasPrefix(b.Text, step.Action+": ")
 		})
 	}
 	return l.record(m, f)
@@ -111,6 +112,7 @@ func refused(err error) ledger.Fact {
 // step stays open and is tried again later.
 func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact, error) {
 	needs := ghclient.Nothing
+	ability, isAbility := l.Abilities[step.Action]
 	switch step.Action {
 	case "tell":
 		if l.Tell == nil {
@@ -130,7 +132,6 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if m.Number == 0 {
 			return notDone("the repository itself has no code to review; leave a note at the pull request"), nil
 		}
-	case "fix":
 	case "github":
 		if !l.World.CanAct(m.Repo) {
 			return notDone("only recorded as a proposal"), nil
@@ -154,7 +155,9 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 			return l.actInPublic(m, id, State{}, step, l.PublicPerDay)
 		}
 	default:
-		return notDone("only recorded as a proposal"), nil
+		if !isAbility {
+			return notDone("only recorded as a proposal"), nil
+		}
 	}
 	now, err := l.World.State(l.ctx, m)
 	switch {
@@ -166,11 +169,11 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		return notDone("it goes into %q, and Looper only looks after %q here", now.Base, l.Bases[m.Repo]), nil
 	case now.Head != st.last.Head:
 		return ledger.Fact{Kind: kindMovedOn, Text: "not done: new commits arrived after this was decided"}, nil
-	case !now.Open && (step.Action == "review" || step.Action == "fix"):
+	case !now.Open && (step.Action == "review" || isAbility):
 		return notDone("it is no longer open"), nil
 	case step.Action == "review":
 		return l.askReview(m, now)
-	case step.Action == "fix":
+	case isAbility:
 		if now.Shared && slices.ContainsFunc(st.entries, func(e ledger.Entry) bool {
 			if e.Kind == kindNotDone || e.Kind == kindRefused {
 				for i, earlier := range st.last.Steps {
@@ -186,7 +189,7 @@ func (l *Loop) do(m ledger.Matter, st *state, id string, step Step) (ledger.Fact
 		if now.Shared && !now.Conflict && !st.told(m) {
 			return ledger.Fact{Kind: kindRefused, Text: "this is somebody else's work, and no comment posted in a step before told them"}, nil
 		}
-		return l.fix(m, id, now, step)
+		return l.use(ability, m, id, now, step)
 	case needs >= ghclient.Branch && !now.MayMerge:
 		return notDone("only recorded as a proposal: people merge into this branch"), nil
 	case needs == ghclient.Harmless:
@@ -247,18 +250,18 @@ func (l *Loop) mayStillMerge(m ledger.Matter, now State) error {
 	return err
 }
 
-// fix has a change written. Whatever goes wrong is an outcome: trying again by itself would pay again.
+// use does what an ability is for. Whatever goes wrong is an outcome: trying again by itself would pay again.
 // The model reads the first failure at once, and later ones at its next look.
-func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
-	if !now.MayFix {
+func (l *Loop) use(a Ability, m ledger.Matter, id string, now State, step Step) (ledger.Fact, error) {
+	if !slices.Contains(now.Can, step.Action) {
 		return notDone("only recorded as a proposal"), nil
 	}
 	if tried, err := l.Ledger.Has(m, id+".run"); err != nil {
 		return ledger.Fact{}, err
-	} else if tried { // a pull request may have been opened
+	} else if tried { // it may have changed something, such as opened a pull request
 		return ledger.Fact{Kind: kindMovedOn, Text: "Looper was interrupted while this was being written. See what is there, then decide again."}, nil
 	}
-	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".run", Kind: kindFixRun}); err != nil {
+	if ok, err := l.Pay(m, ledger.Fact{ID: id + ".run", Kind: a.Paid}); err != nil {
 		return ledger.Fact{}, err
 	} else if !ok {
 		return notDone("%v", errNoCalls), nil
@@ -267,7 +270,7 @@ func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fac
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	done, result, err := l.Fix(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, now, step.Text, review.Text)
+	done, result, err := a.Do(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, now, step.Text, review.Text)
 	switch {
 	case l.ctx.Err() != nil:
 		return ledger.Fact{}, l.ctx.Err()
@@ -276,7 +279,7 @@ func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fac
 	case !done: // what now is for the model to say
 		return ledger.Fact{Kind: kindMovedOn, Text: result}, nil
 	}
-	return ledger.Fact{Kind: "did-fix", Text: result}, nil
+	return ledger.Fact{Kind: "did-" + step.Action, Text: result}, nil
 }
 
 // before reports whether a public step was already sent, on whatever day, and whether another step
