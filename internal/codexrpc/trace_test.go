@@ -3,6 +3,7 @@ package codexrpc
 import (
 	"compress/gzip"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,6 +70,17 @@ func TestAReviewLeavesATrace(t *testing.T) {
 
 	if got := review("/dev/null/no/such/folder"); got != "draft II" {
 		t.Error(got)
+	}
+
+	// What is left of a disk belongs to the ledger, or the answer could not be saved.
+	defer func(was uint64) { keepFree = was }(keepFree)
+	keepFree = math.MaxUint64
+	path = filepath.Join(t.TempDir(), "1.jsonl.gz")
+	if got := review(path); got != "draft II" {
+		t.Error(got)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("a trace was begun on a disk that is nearly full", err)
 	}
 }
 

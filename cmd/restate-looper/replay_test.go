@@ -307,7 +307,9 @@ cases:
 				}
 				ctx := t.Context()
 				if out != "" {
-					ctx = codexrpc.Traced(ctx, strings.TrimSuffix(saved(k), "json")+"jsonl.gz")
+					trace := strings.TrimSuffix(saved(k), "json") + "jsonl.gz"
+					_ = os.Remove(trace) // of a try without a result
+					ctx = codexrpc.Traced(ctx, trace)
 				}
 				result.Opinion, result.Tokens, err = client.Review(ctx, req, policies[k], "")
 				remove()

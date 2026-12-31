@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"restate-looper/internal/ledger"
 )
@@ -28,12 +29,22 @@ type trace struct {
 	zip  *gzip.Writer
 }
 
+// keepFree is the disk space that is left to the ledger, in bytes: far more than all sessions of a moment write.
+var keepFree uint64 = 1 << 30
+
 func openTrace(ctx context.Context) *trace {
 	path, _ := ctx.Value(traceKey{}).(string)
 	if path == "" {
 		return nil
 	}
 	err := os.MkdirAll(filepath.Dir(path), 0o700)
+	var disk syscall.Statfs_t
+	if err == nil {
+		err = syscall.Statfs(filepath.Dir(path), &disk)
+	}
+	if err == nil && disk.Bavail*uint64(disk.Bsize) < keepFree {
+		err = errors.New("the disk is nearly full")
+	}
 	if err == nil {
 		var file *os.File
 		if file, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
