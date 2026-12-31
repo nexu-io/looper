@@ -305,7 +305,11 @@ cases:
 						return "Your script was not run. No machine is available for this review. These are scripts that did run against this commit and its base, with their real output:\n\n" + recorded, nil
 					}
 				}
-				result.Opinion, result.Tokens, err = client.Review(t.Context(), req, policies[k], "")
+				ctx := t.Context()
+				if out != "" {
+					ctx = codexrpc.Traced(ctx, strings.TrimSuffix(saved(k), "json")+"jsonl.gz")
+				}
+				result.Opinion, result.Tokens, err = client.Review(ctx, req, policies[k], "")
 				remove()
 				summary.Tokens += result.Tokens
 				if err != nil {

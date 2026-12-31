@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
@@ -428,7 +429,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
 		return time.Now().Add(l.Retry), err
 	}
-	j, tokens, err := l.judge(m, prompt)
+	j, tokens, err := l.judge(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, prompt)
 	if l.ctx.Err() != nil {
 		return again, l.ctx.Err() // shutting down is not a failure of the model
 	}
@@ -464,13 +465,13 @@ func fingerprint(text string) string {
 }
 
 // judge turns a panic into an error, so one bad answer cannot restart the process forever.
-func (l *Loop) judge(m ledger.Matter, prompt string) (j Judgment, tokens int64, err error) {
+func (l *Loop) judge(ctx context.Context, m ledger.Matter, prompt string) (j Judgment, tokens int64, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			err = fmt.Errorf("panic: %v", p)
 		}
 	}()
-	return l.Judge(l.ctx, m, prompt)
+	return l.Judge(ctx, m, prompt)
 }
 
 func (l *Loop) record(m ledger.Matter, f ledger.Fact) error {

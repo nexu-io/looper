@@ -94,6 +94,7 @@ type Client struct {
 	turns  map[string]*turn        // by thread
 	used   map[string]int64        // tokens by thread, without cached ones
 	team   map[string]string       // the session each sub-agent works for
+	traces map[string]*trace       // by session
 
 	gone chan struct{} // closed when codex stops talking, after why is set
 	why  error
@@ -128,7 +129,7 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 }
 
 func connect(ctx context.Context, cmd *exec.Cmd, stdout io.Reader, stdin io.WriteCloser) (*Client, error) {
-	c := &Client{cmd: cmd, stdin: stdin, calls: map[string]chan message{}, turns: map[string]*turn{}, used: map[string]int64{}, team: map[string]string{}, gone: make(chan struct{})}
+	c := &Client{cmd: cmd, stdin: stdin, calls: map[string]chan message{}, turns: map[string]*turn{}, used: map[string]int64{}, team: map[string]string{}, traces: map[string]*trace{}, gone: make(chan struct{})}
 	go c.read(stdout)
 	var hello struct{ UserAgent string }
 	err := c.call(ctx, "initialize", map[string]any{
@@ -320,7 +321,12 @@ func (c *Client) receive(m message) {
 	if m.Method == "turn/completed" {
 		delete(c.turns, n.ThreadID)
 	}
+	trace := c.traces[session]
 	c.mu.Unlock()
+	switch m.Method {
+	case "item/completed", "model/rerouted", "error", "turn/completed": // the rest is only progress
+		trace.add(m)
+	}
 	if t == nil {
 		return
 	}
@@ -359,15 +365,29 @@ func (c *Client) open(ctx context.Context, may, instructions, dir, model string,
 	if run != nil {
 		tools = runTool
 	}
-	var got struct{ Thread struct{ ID string } }
-	err := c.call(ctx, "thread/start", map[string]any{
+	params := map[string]any{
 		"cwd": dir, "permissions": may, "approvalPolicy": "never", "approvalsReviewer": "user",
 		"developerInstructions": instructions, "ephemeral": true, "model": orNull(model), "dynamicTools": tools,
 		// Codex trusts a folder it may write to, unless told otherwise, and then follows the configuration in it.
 		"config": map[string]any{"projects": map[string]any{dir: map[string]string{"trust_level": "untrusted"}}},
-	}, &got)
+	}
+	var raw json.RawMessage
+	var got struct{ Thread struct{ ID string } }
+	err := c.call(ctx, "thread/start", params, &raw)
+	if err == nil {
+		err = json.Unmarshal(raw, &got)
+	}
 	if err == nil && got.Thread.ID == "" {
 		err = errors.New("codex started no thread")
+	}
+	if err == nil {
+		if trace := openTrace(ctx); trace != nil {
+			told, _ := json.Marshal(params)
+			trace.add(message{Method: "thread/start", Params: told, Result: raw}) // the policy as it was, and the model
+			c.mu.Lock()
+			c.traces[got.Thread.ID] = trace
+			c.mu.Unlock()
+		}
 	}
 	return &session{Client: c, id: got.Thread.ID, dir: dir, model: model, may: may, run: run}, err
 }
@@ -404,7 +424,10 @@ func (s *session) close() {
 		}
 	}
 	delete(s.used, s.id)
+	trace := s.traces[s.id]
+	delete(s.traces, s.id)
 	s.mu.Unlock()
+	trace.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, agent := range agents {
