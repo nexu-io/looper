@@ -80,7 +80,7 @@ Code comes from the local mirror (`LOOPER_REPLAY_BASE` overrides `refs/heads/<ba
 **Trying a review policy on some pull requests.** Put `charter.md`, `review.md`, `settle.md` and `run.md` in a folder inside `--policies-dir`, and a line `<folder> <percent>` in the file `trials` there. That share of the pull requests that get their first review from then on is reviewed under it, and each keeps the policy it got: the hash in the `review-asked` facts says which. The file is read each time, so no restart is needed. Several lines get different pull requests.
 
 - To give it to more, raise the number. Pull requests that already have a policy keep it.
-- To stop, set it to 0. No new pull request gets it, and within an hour those that have it are reviewed again under the ordinary policy. Leave the line until that is done.
+- To stop, set it to 0. No new pull request gets it, and within an hour those that have it are reviewed again under the ordinary policy. Leave the line until that is done. This counts for what Looper approves or merges from then on: an approval already on GitHub and a merge already in the queue stay, so check those yourself.
 - To adopt it, copy its files over the ordinary ones, then remove the line. Pull requests still under the older policy get the new one with their next commit.
 
 `looper.md`, `fix.md` and `patrol.md` cannot be tried this way: whoever decides about one pull request reads what was decided about the others.

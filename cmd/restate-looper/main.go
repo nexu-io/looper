@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -326,14 +327,24 @@ func reviewPolicies(dir string) ([]loop.Policy, error) {
 				share = n
 			}
 		}
-		if total += share; share < 0 || total > 100 {
+		if share < 0 || share > 100-total {
 			return nil, fmt.Errorf("trials: %q is not a folder and its percent, or all are more than 100", strings.TrimSpace(line))
 		}
+		total += share
 		all = append(all, loop.Policy{Dir: filepath.Join(dir, fields[0]), Share: share})
 	}
 	for i := range all {
 		if all[i].Hash, err = policyHash(all[i].Dir); err != nil {
 			return nil, err
+		}
+		if i == 0 {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(all[i].Dir, "run.md")); err != nil { // before it costs a review
+			return nil, err
+		}
+		if slices.ContainsFunc(all[1:i], func(p loop.Policy) bool { return p.Hash == all[i].Hash }) {
+			return nil, fmt.Errorf("trials: %s is the same policy as another line", all[i].Dir)
 		}
 	}
 	return all, nil

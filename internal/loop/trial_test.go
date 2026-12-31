@@ -93,3 +93,38 @@ func TestDrawIsFairAndApart(t *testing.T) {
 		}
 	}
 }
+
+// Stopping a trial while the matter is being looked at, and while its review under the trial still runs.
+func TestTrialStoppedMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.reading = 20 * time.Minute
+		f.trials = []Policy{{Dir: "try", Hash: "t", Share: 100}}
+		l, stop := f.run()
+		defer stop()
+		f.add(l, pr, "o", kindOpened, "")
+		pass(time.Minute) // the review under the trial is running
+		f.trials[0].Share = 0
+		f.judge = func(m ledger.Matter, _ int, _ string) (Judgment, error) {
+			if m != pr {
+				return Judgment{}, nil
+			}
+			time.Sleep(time.Minute)
+			return review(""), nil // the look asks for the same review
+		}
+		f.add(l, pr, "c", "comment", "")
+		time.Sleep(10 * time.Second) // it is thinking
+		if err := l.TakeBack(); err != nil {
+			t.Fatal(err)
+		}
+		pass(2 * time.Hour)
+		if !slices.Equal(f.read, []string{"try", ""}) {
+			t.Fatalf("reviewed under %q", f.read)
+		}
+		done, err := l.facts(pr, kindReview)
+		if err != nil || len(done) != 1 || done[0].Commit != "A@p@"+f.base {
+			t.Fatal(done, err)
+		}
+	})
+}

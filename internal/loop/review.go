@@ -93,7 +93,12 @@ func (l *Loop) TakeBack() error {
 	}
 	stopped := map[string]bool{}
 	for _, p := range all[1:] {
-		stopped[p.Hash] = p.Share == 0 && p.Hash != all[0].Hash
+		if p.Share == 0 && p.Hash != all[0].Hash {
+			stopped[p.Hash] = true
+		}
+	}
+	if len(stopped) == 0 {
+		return nil
 	}
 	for _, repo := range l.Repos {
 		matters, err := l.Ledger.Matters(repo)
@@ -103,7 +108,14 @@ func (l *Loop) TakeBack() error {
 		for _, m := range matters {
 			last, err := l.lastPolicy(m)
 			if err == nil && stopped[last] {
+				l.mu.Lock()
+				busy := l.lockOf(m) // a look can ask for the same review
+				l.mu.Unlock()
+				if !busy.take(l.ctx) {
+					return l.ctx.Err()
+				}
 				err = l.reviewNow(m)
+				busy.free()
 			}
 			if err != nil { // one that cannot be read must not stop the rest
 				l.Report(fmt.Errorf("take back the policy of %s: %w", m, err))
@@ -262,6 +274,10 @@ func (l *Loop) runReviews(m ledger.Matter, st *state) error {
 	if err != nil {
 		return err
 	}
+	last, err := l.Ledger.Read(m, open[len(open)-1])
+	if err != nil {
+		return err
+	}
 	for _, e := range open {
 		asked, err := l.Ledger.Read(m, e)
 		if err != nil {
@@ -275,7 +291,9 @@ func (l *Loop) runReviews(m ledger.Matter, st *state) error {
 			last := slices.MaxFunc(pushes, func(a, b ledger.Fact) int { return a.At.Compare(b.At) })
 			replaced = last.Seen.After(e.Seen) && last.Commit != head
 		}
-		l.startReview(m, e, replaced)
+		// The same commit is being reviewed under another policy, whose result must be the last word.
+		again := strings.HasPrefix(last.Commit, head+"@") && last.Commit != asked.Commit
+		l.startReview(m, e, replaced || again)
 	}
 	return nil
 }
@@ -308,7 +326,7 @@ func (l *Loop) startReview(m ledger.Matter, asked ledger.Entry, replaced bool) {
 		}
 		if err != nil && ctx.Err() != nil && l.ctx.Err() == nil {
 			// Quiet: the push that replaced the code wakes the matter.
-			err = l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: "stopped: new commits arrived"})
+			err = l.record(m, ledger.Fact{ID: asked.ID + ".result", Kind: kindReviewFailed, Quiet: true, Text: "stopped: new commits arrived, or the policy or target branch changed"})
 			if err != nil {
 				l.Report(fmt.Errorf("review of %s: %w", m, err))
 			}
