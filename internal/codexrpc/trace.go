@@ -99,7 +99,12 @@ func (t *trace) close() {
 }
 
 func (t *trace) end(err error) {
-	if err = errors.Join(err, t.zip.Close(), t.file.Close()); err != nil {
+	if full := room(t.file.Name()); full != nil {
+		err = full // even what is still in memory would take the ledger's space
+	} else {
+		err = errors.Join(err, t.zip.Close())
+	}
+	if err = errors.Join(err, t.file.Close()); err != nil {
 		fmt.Printf("[codex] trace cut short: %v\n", err)
 	}
 	t.file = nil

@@ -84,15 +84,20 @@ func TestAReviewLeavesATrace(t *testing.T) {
 	}
 }
 
-// Others can fill the disk while a session works. Its trace ends there and stays readable.
+// Others can fill the disk while a session works. Its trace takes no more
+// space from then on, not even to end, and stays readable up to the last turn that ended.
 func TestATraceEndsWhenTheDiskFillsUp(t *testing.T) {
 	defer func(was uint64) { keepFree = was }(keepFree)
 	path := filepath.Join(t.TempDir(), "1.jsonl.gz")
 	tr := openTrace(Traced(t.Context(), path))
-	tr.add(message{Method: "before"})
+	tr.add(message{Method: "turn/completed"})
+	tr.add(message{Method: "in memory"})
+	before, _ := os.Stat(path)
 	keepFree = math.MaxUint64
-	tr.add(message{Method: "after"})
 	tr.close()
+	if after, _ := os.Stat(path); before.Size() == 0 || after.Size() != before.Size() {
+		t.Errorf("it had %d bytes and then %d", before.Size(), after.Size())
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +107,7 @@ func TestATraceEndsWhenTheDiskFillsUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw, err := io.ReadAll(z); err != nil || string(raw) != `{"method":"before"}`+"\n" {
+	if raw, err := io.ReadAll(z); err != io.ErrUnexpectedEOF || string(raw) != `{"method":"turn/completed"}`+"\n" {
 		t.Errorf("%s %v", raw, err)
 	}
 }
