@@ -414,14 +414,15 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit})
+	run := fmt.Sprintf("%s.run%d", asked.ID, paid+1)
+	ok, err := l.payFor(m, ledger.Fact{ID: run, Kind: kindReviewRun, Commit: asked.Commit})
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errNoCalls
 	}
-	opinion, tokens, err := l.Review.run(ctx, req, policy.Dir)
+	opinion, tokens, err := l.Review.run(codexrpc.Traced(ctx, l.Ledger.Trace(m, run)), req, policy.Dir)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}

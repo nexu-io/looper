@@ -101,6 +101,11 @@ func (l *Ledger) RepoDir(repo string) string {
 
 func (l *Ledger) matterDir(m Matter) string { return filepath.Join(l.RepoDir(m.Repo), m.folder()) }
 
+// Trace is where the model's work on the call with this ID is kept: beside the ledger, so that no model reads it.
+func (l *Ledger) Trace(m Matter, id string) string {
+	return filepath.Join(filepath.Dir(l.dir), "traces", filepath.Base(l.RepoDir(m.Repo)), m.folder(), url.PathEscape(id)+".jsonl.gz")
+}
+
 // Add records a fact and reports whether it is new. Once it returns nil the fact survives a power cut.
 func (l *Ledger) Add(m Matter, f Fact) (bool, error) {
 	if m.Repo == "" || f.ID == "" || !kindPattern.MatchString(f.Kind) {
