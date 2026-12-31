@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -141,7 +142,8 @@ func situation(t *testing.T, file, goals string) (about, prompt, dir string) {
 		defer cancel()
 		l := &loop.Loop{
 			Ledger: facts, World: c, Batch: time.Second, Retry: time.Minute, CallsPerHour: 1000, AtOnce: 1,
-			Report: func(err error) { t.Error(err) },
+			Abilities: map[string]loop.Ability{"fix": fixing},
+			Report:    func(err error) { t.Error(err) },
 			Judge: func(_ context.Context, _ ledger.Matter, p string) (loop.Judgment, int64, error) {
 				prompt = p
 				cancel() // the answer comes later, outside
@@ -186,4 +188,22 @@ func (c benchCase) Present(context.Context, ledger.Matter, []string) (loop.Prese
 
 func (c benchCase) State(context.Context, ledger.Matter) (loop.State, error) {
 	return loop.State{Status: ghclient.Status{Open: true}}, nil // code that needs a review has had it
+}
+
+// A case shows the model no more than it would really see.
+func TestACaseHidesWhatIsOnlyForPeople(t *testing.T) {
+	raw, err := os.ReadFile("testdata/bench/a-contributor-has-it-in-hand.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const about = "-- 980/20261227T000938.000000000Z_"
+	raw = fmt.Appendf(raw, "\n%scause_j.0.cause.md --\n{\"source\":\"looper\",\"by\":\"looper\",\"at\":\"2026-12-27T00:09:38Z\",\"quiet\":true}\nonly for people\n", about)
+	raw = fmt.Appendf(raw, "%scomment_c.md --\n{\"source\":\"github\",\"by\":\"ann\",\"at\":\"2026-12-27T00:09:38Z\",\"quiet\":true}\nfor everybody\n", about)
+	file := filepath.Join(t.TempDir(), "case.md")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, prompt, _ := situation(t, file, ""); strings.Contains(prompt, "only for people") || !strings.Contains(prompt, "for everybody") {
+		t.Error(prompt)
+	}
 }

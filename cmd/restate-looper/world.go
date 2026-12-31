@@ -227,7 +227,8 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 		},
 	}
 	l.After = append(l.After, patrol.Patrol{Ledger: facts, Pay: l.Pay, Wake: l.Wake, Ask: patrol.Asker(codex, facts, policiesDir, model)}.After)
-	l.Abilities = map[string]loop.Ability{"fix": {Paid: kindFixRun, Calls: 3, Hidden: []string{kindCause}, Do: w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
+	fix := fixing
+	fix.Do = w.fix(checkouts, func(ctx context.Context, req codexrpc.FixRequest) (*codexrpc.Fix, int64, error) {
 		if !req.Pull && req.Diff == "" { // the first change for an issue
 			if err := sameCause(facts, req, func(q codexrpc.Question, out any) (int64, error) {
 				ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -239,6 +240,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 			}
 		}
 		return codex.Fix(ctx, req, policiesDir, model)
-	})}}
+	})
+	l.Abilities = map[string]loop.Ability{"fix": fix}
 	return l
 }

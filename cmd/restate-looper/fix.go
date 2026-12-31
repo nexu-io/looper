@@ -25,6 +25,9 @@ const (
 	kindCause  = "cause"   // why something is broken, and which other fix has the same cause; only for people
 )
 
+// fixing is what the loop has to know about fixes, but for how they are written.
+var fixing = loop.Ability{Paid: kindFixRun, Calls: 3, Hidden: []string{kindCause}}
+
 // can lists the abilities that can be used on a matter as it is now.
 func (w world) can(slug string, now ghclient.Status) []string {
 	if w.mayFix(slug, now) {
