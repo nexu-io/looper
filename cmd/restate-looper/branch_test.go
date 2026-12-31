@@ -44,8 +44,8 @@ func TestBranchEvents(t *testing.T) {
 		{"check_run", `"check_run":{"check_suite":{"head_branch":"BASE"},"status":"completed","conclusion":"failure"}`, 0},
 		{"check_suite", `"check_suite":{"head_branch":"BASE","pull_requests":[]}`, 0},
 		{"push", `"ref":"refs/heads/BASE"`, 0},
-		{"issues", `"action":"opened","issue":{"number":9}`, -1},
-		{"issue_comment", `"comment":{"id":4},"issue":{"number":9}`, -1},
+		{"issues", `"action":"opened","issue":{"number":9}`, 9}, // issues belong to no branch
+		{"issue_comment", `"comment":{"id":4},"issue":{"number":9}`, 9},
 		{"label", `"label":{"name":"bug"}`, -1},
 		{"pull_request", `"pull_request":{"number":7}`, -1},
 		{"create", `"ref":"next","ref_type":"branch"`, -1},
@@ -64,11 +64,14 @@ func TestBranchEvents(t *testing.T) {
 					lookups++
 					return base, nil
 				}
+				c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
+					return each("issue", json.RawMessage(`{"number":9,"state":"open"}`))
+				}
 				c.why = func(string, int64) (string, error) { logs++; return "log", nil }
 				c.pushed = func(string, string, string, string) error { pushes++; return nil }
 				raw := fmt.Appendf(nil, `{"repository":{"full_name":%q,"default_branch":"main"},%s}`, slug, strings.ReplaceAll(tc.body, "BASE", base))
 				ok, err := c.Receive(tc.event, "id", raw, time.Now())
-				want := tc.number >= 0 && base == "next"
+				want := tc.number == 9 || tc.number >= 0 && base == "next"
 				if err != nil || ok != want {
 					t.Errorf("accepted=%v want=%v err=%v", ok, want, err)
 				}
@@ -81,8 +84,12 @@ func TestBranchEvents(t *testing.T) {
 					}
 					return
 				}
+				facts := 1
+				if tc.event == "issue_comment" && tc.number == 9 { // and that it was opened
+					facts = 2
+				}
 				m := ledger.Matter{Repo: slug, Number: tc.number}
-				if !slices.Equal(*wake, []string{m.String()}) || len(factsOf(t, c, tc.number)) != 1 || (logs == 1) != (tc.event == "check_run") || (pushes == 1) != (tc.event == "push") {
+				if !slices.Equal(slices.Compact(*wake), []string{m.String()}) || len(factsOf(t, c, tc.number)) != facts || (logs == 1) != (tc.event == "check_run") || (pushes == 1) != (tc.event == "push") {
 					t.Fatal(*wake, logs, pushes)
 				}
 			})
@@ -99,6 +106,208 @@ func TestBranchSharedCheck(t *testing.T) {
 	ok, err := c.Receive("check_run", "mixed", raw, time.Now())
 	if !ok || err != nil || logs != 1 || !slices.Equal(*wake, []string{slug + "#7"}) || len(factsOf(t, c, 6))+len(factsOf(t, c, 0)) != 0 || len(factsOf(t, c, 7)) != 1 {
 		t.Fatal(ok, err, logs, *wake)
+	}
+}
+
+// An issue from before Looper came is not judged by its last word alone.
+func TestBranchIssueHasAPast(t *testing.T) {
+	c, wake := newTestChannel(t)
+	c.repos[slug] = "next"
+	reads, broken := 0, true
+	c.issue = func(_ string, n int, each func(string, json.RawMessage) error) error {
+		if reads++; broken {
+			return errors.New("GitHub went away")
+		}
+		return errors.Join(
+			each("comment", fmt.Appendf(nil, `{"id":1,"issue_url":"x/%d","body":"not now","created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}`, n)),
+			each("comment", fmt.Appendf(nil, `{"id":2,"issue_url":"x/%d","body":"any news?","created_at":"2026-01-05T00:00:00Z","updated_at":"2026-01-05T00:00:00Z"}`, n)),
+			each("issue", fmt.Appendf(nil, `{"number":%d,"title":"T","state":"open","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-05T00:00:00Z"}`, n)))
+	}
+	raw := fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":{"id":2,"body":"any news?","created_at":"2026-01-05T00:00:00Z"}}`, slug)
+	if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); ok || err == nil || len(factsOf(t, c, 9)) != 1 {
+		t.Fatal(ok, err, *wake)
+	}
+	broken = false
+	for range 2 {
+		if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	quiet := map[string]bool{}
+	for _, f := range factsOf(t, c, 9) {
+		quiet[f.ID] = f.Quiet
+	}
+	if want := map[string]bool{"opened": true, "comment-1": true, "comment-2": false}; !maps.Equal(quiet, want) || len(*wake) == 0 || reads != 2 {
+		t.Fatal(quiet, *wake, reads)
+	}
+}
+
+// Keeping a long discussion can break off, which "opened" shows by coming last. Whatever is heard next
+// reads the rest before that, and leaves everything since the last catch-up, or just before it, as news.
+func TestBranchIssueBrokeOff(t *testing.T) {
+	for _, way := range []string{"comment", "label", "opened", "catch-up"} {
+		t.Run(way, func(t *testing.T) {
+			c, wake := newTestChannel(t)
+			c.repos[slug] = "next"
+			m, now := ledger.Matter{Repo: slug, Number: 9}, time.Now().UTC().Add(time.Minute)
+			comment := func(id int, at time.Time) string {
+				return fmt.Sprintf(`{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at.Format(time.RFC3339))
+			}
+			const opened = `{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`
+			old := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+			c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
+				for _, raw := range []string{comment(1, old), comment(2, now.Add(-2*time.Minute)), comment(3, now)} {
+					if err := each("comment", json.RawMessage(raw)); err != nil {
+						return err
+					}
+				}
+				return each("issue", json.RawMessage(opened))
+			}
+			src := &fakeChanges{}
+			if err := c.CatchUp(t.Context(), src, slug, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			write, writes := c.ledger.Write, 0
+			c.ledger.Write = func(path string, raw []byte) error {
+				if writes++; writes == 3 {
+					return errors.New("the plug was pulled")
+				}
+				return write(path, raw)
+			}
+			hear := func(way string) (err error) {
+				switch way {
+				case "catch-up":
+					src.items = [][2]string{{"comment", comment(3, now)}}
+					return c.CatchUp(t.Context(), src, slug, time.Now())
+				case "label":
+					_, err = c.Receive("issues", "label", fmt.Appendf(nil, `{"action":"labeled","label":{"name":"bug"},"repository":{"full_name":%q},"issue":{"number":9}}`, slug), now.Add(time.Hour))
+				case "opened":
+					_, err = c.Receive("issues", "o", fmt.Appendf(nil, `{"action":"opened","repository":{"full_name":%q},"issue":%s}`, slug, opened), now)
+				case "comment":
+					_, err = c.Receive("issue_comment", "a", fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(3, now)), time.Now())
+				}
+				return err
+			}
+			complete := func() bool {
+				has, err := c.ledger.Has(m, "opened")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return has
+			}
+			if err := hear("catch-up"); err == nil || complete() {
+				t.Fatal("it did not break off", err)
+			}
+			c.wake = func(ledger.Matter) error {
+				if complete() {
+					*wake = append(*wake, "")
+				}
+				return nil
+			}
+			if err := hear(way); err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, f := range factsOf(t, c, 9) {
+				ids = append(ids, fmt.Sprint(f.ID, f.Quiet))
+			}
+			want := []string{"comment-1true", "comment-2false", "comment-3false", "openedtrue"}
+			if way == "label" {
+				want = slices.Insert(want, 2, "labelfalse")
+			}
+			if !slices.Equal(ids, want) || len(*wake) != 1 {
+				t.Fatal(ids, *wake)
+			}
+		})
+	}
+}
+
+// An edit can be the first thing heard of an issue. It says no more than that it was opened does.
+func TestBranchIssueEditedFirst(t *testing.T) {
+	c, wake := newTestChannel(t)
+	c.repos[slug] = "next"
+	const old = `"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"`
+	reads := 0
+	c.issue = func(_ string, _ int, each func(string, json.RawMessage) error) error {
+		reads++
+		return errors.Join(each("comment", json.RawMessage(`{"id":1,"issue_url":"issues/9","body":"not now",`+old+`}`)), each("issue", json.RawMessage(`{"number":9,"title":"T","body":"new","state":"open",`+old+`}`)))
+	}
+	hear := func(event, id, body string) {
+		t.Helper()
+		raw := fmt.Appendf(nil, `{"repository":{"full_name":%q},%s}`, slug, body)
+		if ok, err := c.Receive(event, id, raw, time.Now()); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	ids := func() (out []string) {
+		for _, f := range factsOf(t, c, 9) {
+			out = append(out, fmt.Sprint(f.ID, f.Quiet))
+		}
+		return out
+	}
+	hear("issues", "e", `"action":"edited","issue":{"number":9,"title":"T","body":"new"}`)
+	if want := []string{"efalse", "comment-1true", "openedtrue"}; !slices.Equal(ids(), want) || len(*wake) == 0 {
+		t.Fatal(ids(), *wake)
+	}
+	// What was kept as old is news when it is delivered after all, once.
+	*wake = nil
+	for range 2 {
+		hear("issue_comment", "c", `"action":"created","issue":{"number":9},"comment":{"id":1,"body":"not now",`+old+`}`)
+	}
+	if want := []string{"efalse", "comment-1true", "openedtrue", "comment-1-heardfalse"}; !slices.Equal(ids(), want) || len(*wake) != 1 || reads != 1 {
+		t.Fatal(ids(), *wake, reads)
+	}
+}
+
+// GitHub refuses the second page of the comments, where somebody says no. Neither way in may go on without it.
+func TestBranchIssuePastIsWhole(t *testing.T) {
+	c, wake := newTestChannel(t)
+	c.repos[slug] = "next"
+	now := time.Now().UTC().Format(time.RFC3339)
+	comment := func(id int, at string) string {
+		return fmt.Sprintf(`{"id":%d,"html_url":"https://x/%s/issues/9#c","issue_url":"issues/9","created_at":%q,"updated_at":%[3]q}`, id, slug, at)
+	}
+	var refuses atomic.Bool
+	refuses.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/"); {
+		case path == "issues/9":
+			fmt.Fprint(w, `{"number":9,"state":"open","created_at":"2026-01-01T00:00:00Z"}`)
+		case path == "issues/9/comments" && r.URL.Query().Get("page") == "1":
+			w.Header().Set("Link", `<https://x/?page=2>; rel="next"`)
+			fmt.Fprintf(w, "[%s]", comment(1, "2026-01-02T00:00:00Z"))
+		case path == "issues/9/comments" && refuses.Load():
+			w.WriteHeader(403)
+		case path == "issues/9/comments":
+			fmt.Fprintf(w, "[%s,%s]", comment(2, "2026-01-03T00:00:00Z"), comment(3, now))
+		case path == "issues/comments":
+			fmt.Fprintf(w, "[%s]", comment(3, now))
+		default:
+			fmt.Fprint(w, "[]")
+		}
+	}))
+	defer srv.Close()
+	client, err := ghclient.NewClient(ghclient.ClientConfig{BaseURL: srv.URL, Bases: c.repos})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.issue = issuesOf(t.Context(), client)
+	if err := c.CatchUp(t.Context(), client, slug, time.Now()); err != nil { // the first time, without issues
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, `{"action":"created","repository":{"full_name":%q},"issue":{"number":9},"comment":%s}`, slug, comment(3, now))
+	if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); ok || !errors.Is(err, errBadEvent) {
+		t.Fatal(ok, err)
+	}
+	if err := c.CatchUp(t.Context(), client, slug, time.Now()); err == nil {
+		t.Fatal("caught up without the second page")
+	}
+	if has, err := c.ledger.Has(ledger.Matter{Repo: slug, Number: 9}, "opened"); has || err != nil {
+		t.Fatal("it looks complete", err)
+	}
+	refuses.Store(false)
+	if ok, err := c.Receive("issue_comment", "a", raw, time.Now()); !ok || err != nil || len(*wake) == 0 || len(factsOf(t, c, 9)) != 4 {
+		t.Fatal(ok, err, *wake, factsOf(t, c, 9))
 	}
 }
 
@@ -163,6 +372,12 @@ func TestBranchCatchUp(t *testing.T) {
 	var hearing atomic.Bool
 	var body atomic.Value
 	body.Store("does this")
+	issue := func(n int, at string) string {
+		return fmt.Sprintf(`{"number":%d,"html_url":"https://x/%s/issues/%[1]d","state":"open","created_at":%[3]s,"updated_at":%[3]s}`, n, slug, at)
+	}
+	comment := func(n int, at string) string {
+		return fmt.Sprintf(`{"id":%d,"html_url":"https://x/%s/issues/%[1]d#c","issue_url":"issues/%[1]d","created_at":%[3]s,"updated_at":%[3]s}`, n, slug, at)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/repos/"+slug+"/")
 		q := r.URL.Query()
@@ -191,6 +406,25 @@ func TestBranchCatchUp(t *testing.T) {
 				}
 				fmt.Fprint(w, "[]")
 			}
+		case "issues", "issues/comments":
+			if round.Load() == 0 || hearing.Load() || q.Get("since") == "" {
+				t.Error("only news of issues is read", r.URL)
+			}
+			// 20 is older than Looper, 22 was missed, and the pull request goes into another branch.
+			new := now.Add(time.Minute).Format(time.RFC3339)
+			if path == "issues" {
+				fmt.Fprintf(w, `[%s,%s,{"number":21,"html_url":"https://x/%s/pull/21","pull_request":{},"updated_at":%q}]`, issue(20, old), issue(22, `"`+new+`"`), slug, new)
+			} else {
+				fmt.Fprintf(w, `[%s,{"id":14,"html_url":"https://x/%s/pull/21#c","issue_url":"issues/21","created_at":%q}]`, comment(22, `"`+new+`"`), slug, new)
+			}
+		case "issues/20":
+			fmt.Fprint(w, issue(20, old))
+		case "issues/22":
+			fmt.Fprint(w, issue(22, `"`+now.Add(time.Minute).Format(time.RFC3339)+`"`))
+		case "issues/20/comments":
+			fmt.Fprintf(w, "[%s]", comment(20, old))
+		case "issues/22/comments":
+			fmt.Fprintf(w, "[%s]", comment(22, `"`+now.Add(time.Minute).Format(time.RFC3339)+`"`))
 		case "pulls/9":
 			fmt.Fprintf(w, `{"number":9,"body":%q,"state":"open","base":{"ref":"release/Next"},"created_at":%s,"updated_at":%q}`, body.Load(), old, now.Format(time.RFC3339))
 		case "issues/7/comments", "issues/9/comments":
@@ -209,6 +443,9 @@ func TestBranchCatchUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.issue = func(repo string, n int, each func(string, json.RawMessage) error) error {
+		return client.Issue(t.Context(), repo, n, each)
+	}
 	catchUp := func() {
 		t.Helper()
 		if err := c.CatchUp(t.Context(), client, slug, now); err != nil {
@@ -221,7 +458,7 @@ func TestBranchCatchUp(t *testing.T) {
 		t.Fatal(*wake)
 	}
 	catchUp()
-	if len(*wake) != 4 {
+	if !slices.Contains(*wake, slug+"#22") || len(factsOf(t, c, 21)) != 0 {
 		t.Fatal(*wake)
 	}
 	*wake = nil
@@ -238,7 +475,12 @@ func TestBranchCatchUp(t *testing.T) {
 	if err := c.Hear(t.Context(), client, ledger.Matter{Repo: slug, Number: 9}, now.Add(-time.Hour)); err != nil || len(*wake) != 1 {
 		t.Fatal(err, *wake)
 	}
-	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment"}, 9: {"opened", "review-submitted", "comment", "line-comment", "edited"}} {
+	for _, f := range factsOf(t, c, 20) {
+		if !f.Quiet {
+			t.Fatal("old words are no news", f)
+		}
+	}
+	for n, want := range map[int][]string{7: {"opened", "merged", "comment", "line-comment"}, 9: {"opened", "review-submitted", "comment", "line-comment", "edited"}, 20: {"comment", "opened"}, 22: {"comment", "opened"}} {
 		var kinds []string
 		for _, f := range factsOf(t, c, n) {
 			kinds = append(kinds, f.Kind)

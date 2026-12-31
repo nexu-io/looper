@@ -34,7 +34,9 @@ type channel struct {
 	wake   func(ledger.Matter) error
 	pushed func(repo, ref, sha, by string) error          // told about every push
 	why    func(repo string, check int64) (string, error) // what GitHub says about a failed check
-	asleep sync.Map                                       // matters that could not be woken, until an event is delivered again
+	// what GitHub has on an issue, its comments first
+	issue  func(repo string, number int, each func(what string, raw json.RawMessage) error) error
+	asleep sync.Map // matters that could not be woken, until an event is delivered again
 }
 
 // eventItem is an issue, pull request, comment or review. Webhooks and the REST API agree on its shape.
@@ -110,6 +112,19 @@ type eventPayload struct {
 		ID      string `json:"id"`
 		Message string `json:"message"`
 	} `json:"commits"`
+}
+
+// number is that of the issue or pull request, which a comment says only in an address.
+func (it *eventItem) number() (int, error) {
+	if it.Number != 0 {
+		return it.Number, nil
+	}
+	url := cmp.Or(it.IssueURL, it.PullURL)
+	n, err := strconv.Atoi(url[strings.LastIndex(url, "/")+1:])
+	if err != nil {
+		return 0, fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
+	}
+	return n, nil
 }
 
 func (it *eventItem) opened() ledger.Fact {
@@ -224,7 +239,7 @@ func ciKind(event string, c *checkItem) string {
 	}
 }
 
-// into says whether an event is about this branch or a pull request into it, and takes the other
+// into says whether an event is about this branch, a pull request into it or an issue, and takes the other
 // pull requests out of a check they share.
 func (c *channel) into(base, repo string, p *eventPayload) (bool, error) {
 	check := cmp.Or(p.CheckRun, p.CheckSuite)
@@ -234,6 +249,8 @@ func (c *channel) into(base, repo string, p *eventPayload) (bool, error) {
 	case p.Issue != nil && p.Issue.PullRequest != nil: // a comment, which does not say it
 		now, err := c.base(repo, p.Issue.Number)
 		return now == base, err
+	case p.Issue != nil: // it belongs to no branch
+		return true, nil
 	case check != nil && len(check.PullRequests) > 0:
 		check.PullRequests = slices.DeleteFunc(check.PullRequests, func(pr eventItem) bool { return pr.Base.Ref != base })
 		return len(check.PullRequests) > 0, nil
@@ -282,13 +299,62 @@ func (c *channel) Receive(event, guid string, body []byte, at time.Time) (bool, 
 	if len(numbers) == 0 {
 		numbers = []int{0}
 	}
+	issue := base != "" && p.Issue != nil && p.Issue.PullRequest == nil
+	if issue && f.Kind == "opened" { // past keeps that itself, after what was said since
+		numbers = nil
+	} else if issue {
+		// The past may have kept as old what is only delivered now.
+		if known, err := c.version(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.ID); err != nil {
+			return false, err
+		} else if known.ID == f.ID && known.Quiet && f.By != c.self {
+			f.ID += "-heard"
+		}
+	}
 	for _, n := range numbers {
 		// If one fails, the whole delivery is tried again; the ID keeps the others from repeating.
 		if _, err := c.add(ledger.Matter{Repo: repo, Number: n}, f, event == "push" && p.Ref != "refs/heads/"+cmp.Or(base, p.Repository.DefaultBranch)); err != nil {
 			return false, err
 		}
 	}
+	if issue {
+		if err := c.past(ledger.Matter{Repo: repo, Number: p.Issue.Number}, f.At); err != nil {
+			return false, err
+		}
+	}
 	return true, nil
+}
+
+// past records what was said on an issue before we first hear of it, as the first catch-up for a branch
+// leaves the issues out. What the next catch-up would read, or came since at if there was none, is news.
+// That it was opened is kept after the comments and the event that brought us here: without it something may
+// be missing, and the loop waits.
+func (c *channel) past(m ledger.Matter, at time.Time) error {
+	if known, err := c.latest(m, "opened"); err != nil || known.ID != "" {
+		return err
+	}
+	if last, _, err := c.caughtUpAt(m.Repo); err != nil {
+		return err
+	} else if !last.IsZero() {
+		at = last.Add(-catchUpOverlap)
+	}
+	silent := &channel{ledger: c.ledger, repos: c.repos, self: c.self}
+	_, err := silent.changes(context.Background(), nil, m.Repo, at, func(f ledger.Fact) bool { return f.At.Before(at) }, func(each func(string, json.RawMessage) error) error {
+		return c.issue(m.Repo, m.Number, each)
+	})
+	if err != nil {
+		return err
+	}
+	return c.rouse(m, true) // whether or not there is news, which may have been kept before a restart
+}
+
+func issuesOf(ctx context.Context, client *ghclient.Client) func(string, int, func(string, json.RawMessage) error) error {
+	return func(repo string, number int, each func(string, json.RawMessage) error) error {
+		err := client.Issue(ctx, repo, number, each)
+		if ghclient.Final(err) { // without its past nobody may judge it, and asking again would hold up every other event
+			err = fmt.Errorf("%w: %w", errBadEvent, err)
+		}
+		return err
+	}
 }
 
 // closes finds the issues that a pull request says it closes, in the words GitHub knows: #2,
@@ -370,8 +436,9 @@ func (c *channel) rouse(m ledger.Matter, isNew bool) error {
 }
 
 const (
-	catchUpEvery = 24 * time.Hour
-	caughtUp     = "caught-up"
+	catchUpEvery   = 24 * time.Hour
+	catchUpOverlap = time.Hour
+	caughtUp       = "caught-up"
 )
 
 type changeSource interface {
@@ -406,10 +473,25 @@ func (c *channel) CatchUp(ctx context.Context, source changeSource, repo string,
 	}
 	whole := since.IsZero()
 	if !whole {
-		since = since.Add(-time.Hour)
+		since = since.Add(-catchUpOverlap)
 	}
 	added, err := c.changes(ctx, source, repo, since, func(f ledger.Fact) bool { return whole && f.At.Before(boundary) }, func(each func(string, json.RawMessage) error) error {
-		return source.Changed(ctx, repo, since, each)
+		return source.Changed(ctx, repo, since, func(what string, raw json.RawMessage) error {
+			var it eventItem
+			if err := json.Unmarshal(raw, &it); err != nil {
+				return err
+			}
+			if c.repos[repo] != "" && ghclient.OnIssue(repo, it.Link) {
+				n, err := it.number()
+				if err != nil {
+					return err
+				}
+				if err := c.past(ledger.Matter{Repo: repo, Number: n}, since); err != nil {
+					return err
+				}
+			}
+			return each(what, raw)
+		})
 	})
 	if err != nil {
 		return err
@@ -456,19 +538,16 @@ func (c *channel) changes(ctx context.Context, source changeSource, repo string,
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return err
 		}
-		m, facts := ledger.Matter{Repo: repo, Number: it.Number}, []ledger.Fact{}
+		n, err := it.number()
+		if err != nil {
+			return err
+		}
+		m, facts := ledger.Matter{Repo: repo, Number: n}, []ledger.Fact{}
 		if what == "issue" {
 			if facts, err = c.missed(m, &it); err != nil {
 				return err
 			}
 		} else {
-			url := it.IssueURL
-			if what == "line_comment" {
-				url = it.PullURL
-			}
-			if m.Number, err = strconv.Atoi(url[strings.LastIndex(url, "/")+1:]); err != nil {
-				return fmt.Errorf("comment %d belongs to %q: %w", it.ID, url, err)
-			}
 			kind := strings.ReplaceAll(what, "_", "-")
 			first := it.comment(kind, false)
 			known, err := c.version(m, first.ID)
@@ -514,7 +593,12 @@ func (c *channel) missed(m ledger.Matter, it *eventItem) (out []ledger.Fact, err
 	changed := func(kind, text string) ledger.Fact {
 		return ledger.Fact{ID: fmt.Sprintf("%s-%d", kind, it.UpdatedAt.Unix()), Kind: kind, At: it.UpdatedAt, Link: it.Link, Text: text}
 	}
-	if now := it.opened(); words.ID == "" {
+	first, err := c.latest(m, "opened")
+	if err != nil {
+		return nil, err
+	}
+	issue := it.PullRequest == nil && it.Base.Ref == ""
+	if now := it.opened(); words.ID == "" || issue && first.ID == "" { // an edit can be heard first
 		out = append(out, now)
 	} else if ledger.HideSecrets(now.Text) != words.Text {
 		out = append(out, changed("edited", now.Text))
