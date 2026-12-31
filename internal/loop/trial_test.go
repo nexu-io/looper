@@ -115,8 +115,12 @@ func TestTrialStoppedMeanwhile(t *testing.T) {
 		}
 		f.add(l, pr, "c", "comment", "")
 		time.Sleep(10 * time.Second) // it is thinking
+		start := time.Now()
 		if err := l.TakeBack(); err != nil {
 			t.Fatal(err)
+		}
+		if time.Since(start) < 45*time.Second {
+			t.Error("it did not wait for the look, which can ask in between")
 		}
 		pass(2 * time.Hour)
 		if !slices.Equal(f.read, []string{"try", ""}) {
