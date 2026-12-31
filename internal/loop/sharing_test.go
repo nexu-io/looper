@@ -439,3 +439,69 @@ func TestAHoldWhileATrialStops(t *testing.T) {
 		})
 	}
 }
+
+// What a trial finds after it was stopped costs no other pull request a review. The ordinary review of the
+// same commit does, once.
+func TestAStoppedTrialHoldsNothingElsewhere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		f.shares = true
+		other := ledger.Matter{Repo: "o/r", Number: 8}
+		l, stop := f.run()
+		defer stop()
+		runs := 0
+		l.Review.Run = func(context.Context, codexrpc.ReviewRequest, string) (*codexrpc.Opinion, int64, error) {
+			f.mu.Lock()
+			runs++
+			mine := runs == 2 || runs == 3 // of pr, first under the trial
+			f.mu.Unlock()
+			time.Sleep(5 * time.Minute)
+			if mine {
+				return &codexrpc.Opinion{Verdict: "request_changes_advisory", Findings: []codexrpc.ReviewFinding{{Title: "x", Blocking: true}}}, 0, nil
+			}
+			return clean(), 0, nil
+		}
+		check := func(here, there int) {
+			t.Helper()
+			pass(30 * time.Minute)
+			if a, b := f.count(pr, kindReviewRun), f.count(other, kindReviewRun); a != here || b != there {
+				t.Fatal(a, b, "want", here, there)
+			}
+		}
+		f.add(l, other, "o", kindOpened, "")
+		check(0, 1)
+		f.trials = []Policy{{Dir: "try", Hash: "t", Share: 100}}
+		f.add(l, pr, "o", kindOpened, "")
+		pass(time.Minute)
+		f.mu.Lock()
+		f.trials[0].Share = 0
+		f.mu.Unlock()
+		check(1, 1)
+		if held, err := l.held(other, "A@p@"+f.base); err != nil || len(held) != 0 {
+			t.Fatal(held, err)
+		}
+		if err := l.TakeBack(); err != nil {
+			t.Fatal(err)
+		}
+		check(2, 2)
+	})
+}
+
+// A review under a policy taken back that has not ended yet keeps no hold from being looked for.
+func TestAStoppedReviewStopsNoSecondLook(t *testing.T) {
+	f := newFake(t)
+	l, stop := f.run()
+	defer stop()
+	for _, r := range []ledger.Fact{{ID: "try", Kind: kindReviewAsked, Commit: "A@t@main"}, {ID: "x", Kind: kindReviewAsked, Commit: "A@p@main"}, {ID: "x.result", Kind: kindReview, Commit: "A@p@main", Text: `{"verdict":"approve_advisory"}`}} {
+		r.Quiet = true
+		if _, err := f.l.Add(pr, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 { // the second time one is open already
+		if err := l.askAgain(pr, "x.result", "A@p@main", "#8/8-r"); err != nil || f.count(pr, kindReviewAsked) != 3 {
+			t.Fatal(err, f.kinds(pr))
+		}
+	}
+}

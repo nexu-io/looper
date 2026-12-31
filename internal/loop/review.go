@@ -69,15 +69,25 @@ func (l *Loop) policy(m ledger.Matter) (Policy, error) {
 	return all[0], nil
 }
 
+// takenBack says whether a policy was on trial and is no longer wanted.
+func takenBack(all []Policy, hash string) bool {
+	return hash != all[0].Hash && slices.ContainsFunc(all[1:], func(p Policy) bool { return p.Hash == hash && p.Share == 0 })
+}
+
+// policyOf is the hash in what a review was about.
+func policyOf(commit string) string {
+	_, rest, _ := strings.Cut(commit, "@")
+	hash, _, _ := strings.Cut(rest, "@")
+	return hash
+}
+
 // lastPolicy is the hash that the latest review of a pull request was asked for with, if any was.
 func (l *Loop) lastPolicy(m ledger.Matter) (string, error) {
 	asked, err := l.facts(m, kindReviewAsked)
 	if err != nil || len(asked) == 0 {
 		return "", err
 	}
-	_, rest, _ := strings.Cut(asked[len(asked)-1].Commit, "@")
-	hash, _, _ := strings.Cut(rest, "@")
-	return hash, nil
+	return policyOf(asked[len(asked)-1].Commit), nil
 }
 
 // covers names what a review was about: a commit and the branch it goes into, which together make
@@ -93,13 +103,7 @@ func (l *Loop) TakeBack() error {
 	if err != nil {
 		return err
 	}
-	stopped := map[string]bool{}
-	for _, p := range all[1:] {
-		if p.Share == 0 && p.Hash != all[0].Hash {
-			stopped[p.Hash] = true
-		}
-	}
-	if len(stopped) == 0 {
+	if !slices.ContainsFunc(all[1:], func(p Policy) bool { return takenBack(all, p.Hash) }) {
 		return nil
 	}
 	for _, repo := range l.Repos {
@@ -109,7 +113,7 @@ func (l *Loop) TakeBack() error {
 		}
 		for _, m := range matters {
 			last, err := l.lastPolicy(m)
-			if err == nil && stopped[last] {
+			if err == nil && takenBack(all, last) {
 				l.mu.Lock()
 				busy := l.lockOf(m) // a look can ask for the same review
 				l.mu.Unlock()
@@ -244,9 +248,14 @@ type reviewed struct {
 }
 
 // lastReviews is the last review of every other pull request in the repository. One that cannot be
-// read is reported and left out: it must not stop the others.
+// read is reported and left out: it must not stop the others. One under a policy that was taken back
+// counts for nothing.
 func (l *Loop) lastReviews(m ledger.Matter) (map[ledger.Matter]reviewed, error) {
 	out := map[ledger.Matter]reviewed{}
+	policies, err := l.Review.Policies()
+	if err != nil {
+		return nil, err
+	}
 	matters, err := l.Ledger.Matters(m.Repo)
 	for _, other := range matters {
 		if other == m {
@@ -265,7 +274,9 @@ func (l *Loop) lastReviews(m ledger.Matter) (map[ledger.Matter]reviewed, error) 
 			l.Report(fmt.Errorf("the last review of %s: %w", other, err))
 			continue
 		}
-		out[other] = last
+		if !takenBack(policies, policyOf(last.Commit)) {
+			out[other] = last
+		}
 	}
 	return out, err
 }
@@ -333,12 +344,12 @@ func (l *Loop) askAgain(m ledger.Matter, approval, commit string, holds ...strin
 	l.asking.Lock()
 	defer l.asking.Unlock()
 	st, err := l.load(m)
-	if err != nil || len(st.openReviews()) > 0 {
+	if err != nil {
 		return err
 	}
 	// A policy that was taken back since is not gone by again. The new one has the commit reviewed anyway.
 	policy, err := l.policy(m)
-	if err != nil || !strings.Contains(commit, "@"+policy.Hash+"@") {
+	if err != nil || policyOf(commit) != policy.Hash {
 		return err
 	}
 	last, asked := "", 0
@@ -352,6 +363,9 @@ func (l *Loop) askAgain(m ledger.Matter, approval, commit string, holds ...strin
 		return err
 	}
 	for _, f := range requests {
+		if !st.has(f.ID+".result") && policyOf(f.Commit) == policy.Hash { // one under a policy taken back is being stopped
+			return nil
+		}
 		if f.Commit == commit {
 			asked++
 		}
@@ -376,8 +390,9 @@ func (l *Loop) lookAgain(m ledger.Matter, review, commit string, o *codexrpc.Opi
 		}
 		return l.askAgain(m, review, commit, slices.Collect(maps.Keys(held))...) // one look is enough for all of them
 	}
-	if !slices.ContainsFunc(o.Findings, isBlocking) {
-		return nil
+	policies, err := l.Review.Policies()
+	if err != nil || takenBack(policies, policyOf(commit)) || !slices.ContainsFunc(o.Findings, isBlocking) {
+		return err
 	}
 	others, err := l.lastReviews(m)
 	if err != nil {
@@ -593,16 +608,6 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if err != nil {
 		return err
 	}
-	policy, err := l.policy(m)
-	if err != nil {
-		return err
-	}
-	if l.outside(m, req.BaseRef) || head+"@"+policy.Hash+"@"+req.BaseRef != asked.Commit {
-		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	held, err := l.held(m, asked.Commit)
 	if err != nil {
 		return err
@@ -618,14 +623,25 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if req.Again && req.Elsewhere == "" {
 		return result(kindReviewFailed, "nothing new is left to check: the other pull request is no longer held, or a review knew of it")
 	}
-	ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.run%d", asked.ID, paid+1), Kind: kindReviewRun, Commit: asked.Commit, Text: strings.Join(append([]string{"holds elsewhere that it knows of:"}, slices.Sorted(maps.Keys(held))...), " ")}) // read by knew
+	policy, err := l.policy(m) // last, because comparing commits takes a while
+	if err != nil {
+		return err
+	}
+	if l.outside(m, req.BaseRef) || head+"@"+policy.Hash+"@"+req.BaseRef != asked.Commit {
+		return result(kindReviewFailed, "the review policy or the target branch changed before the review started")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	run := fmt.Sprintf("%s.run%d", asked.ID, paid+1)
+	ok, err := l.payFor(m, ledger.Fact{ID: run, Kind: kindReviewRun, Commit: asked.Commit, Text: strings.Join(append([]string{"holds elsewhere that it knows of:"}, slices.Sorted(maps.Keys(held))...), " ")}) // read by knew
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errNoCalls
 	}
-	opinion, tokens, err := l.Review.run(ctx, req, policy.Dir)
+	opinion, tokens, err := l.Review.run(codexrpc.Traced(ctx, l.Ledger.Trace(m, run)), req, policy.Dir)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}

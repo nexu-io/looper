@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"restate-looper/internal/codexrpc"
 	"restate-looper/internal/ledger"
 )
 
@@ -72,7 +73,7 @@ func (l *Loop) patrol(repo ledger.Matter, st *state) error {
 	if ok, err := l.payFor(repo, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
 		return err
 	}
-	notes, tokens, err := l.Patrol(l.ctx, repo, fmt.Sprintf("It is %s.\n\n# What each concluded last\n\n%s\n# What you already said\n\n%s", now.UTC().Format(time.RFC3339), &list, &said))
+	notes, tokens, err := l.Patrol(codexrpc.Traced(l.ctx, l.Ledger.Trace(repo, id)), repo, fmt.Sprintf("It is %s.\n\n# What each concluded last\n\n%s\n# What you already said\n\n%s", now.UTC().Format(time.RFC3339), &list, &said))
 	if err != nil {
 		return fmt.Errorf("patrol: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"restate-looper/internal/codexrpc"
 	ghclient "restate-looper/internal/github"
 	"restate-looper/internal/ledger"
 )
@@ -266,7 +267,7 @@ func (l *Loop) fix(m ledger.Matter, id string, now State, step Step) (ledger.Fac
 	if err != nil {
 		return ledger.Fact{}, err
 	}
-	done, result, err := l.Fix(l.ctx, m, now, step.Text, review.Text)
+	done, result, err := l.Fix(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, now, step.Text, review.Text)
 	switch {
 	case l.ctx.Err() != nil:
 		return ledger.Fact{}, l.ctx.Err()

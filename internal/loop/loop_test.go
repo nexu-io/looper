@@ -175,7 +175,11 @@ func (f *fake) loop() *Loop {
 			j, err := f.judge(m, n, prompt)
 			return j, 1, err
 		},
-		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Shares: func(context.Context, string, int, string, string) (bool, error) { return f.shares, nil }, Policies: func() ([]Policy, error) { return append([]Policy{{Hash: "p" + f.policy}}, f.trials...), nil }, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
+		Review: Reviewer{Observer: f, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Shares: func(context.Context, string, int, string, string) (bool, error) { return f.shares, nil }, Policies: func() ([]Policy, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return append([]Policy{{Hash: "p" + f.policy}}, f.trials...), nil
+		}, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
 			if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
 				f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
 			}
