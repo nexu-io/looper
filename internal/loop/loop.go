@@ -245,7 +245,7 @@ func (l *Loop) Go(f func()) bool {
 
 // Now is how the matter is on GitHub.
 func (l *Loop) Now(ctx context.Context, m ledger.Matter) (ghclient.Status, error) {
-	now, err := l.World.State(ctx, m)
+	now, err := try(l, func() (State, error) { return l.World.State(ctx, m) })
 	return now.Status, err
 }
 

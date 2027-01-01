@@ -62,6 +62,8 @@ type fake struct {
 	during         func() // while the pull request is being read
 	approve        func() // while a merge approves, before it is submitted
 	down           bool   // GitHub does not answer
+	plugins        []string
+	shares         bool // all pull requests have a new commit in common
 	policy         string
 	trials         []review.Policy
 	read           []string // the policy of each review that was run
@@ -194,8 +196,14 @@ func (f *fake) loop() *Loop {
 		},
 	}
 	l.Reviews = &review.Reviews{Loop: l, Ledger: f.l, Report: func(err error) { l.Report(err) }, Observer: f, Agreed: f.Agreed, Checkout: f.checkout, ForPeople: func(context.Context, string, int, string) ([]string, error) { return f.forPeople, nil }, Policies: func() ([]review.Policy, error) {
-		return append([]review.Policy{{Hash: "p" + f.policy}}, f.trials...), nil
-	}, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		all := append([]review.Policy{{Hash: "p" + f.policy}}, f.trials...)
+		for i := range all {
+			all[i].Plugins = f.plugins
+		}
+		return all, nil
+	}, Plugins: map[string]review.Plugin{"elsewhere": review.Elsewhere{Shares: func(context.Context, string, int, string, string) (bool, error) { return f.shares, nil }}}, Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
 		if req.Diff != "changes of "+req.HeadSHA || req.AskedFor != "why "+req.HeadSHA {
 			f.t.Errorf("%q, %q for %s", req.Diff, req.AskedFor, req.HeadSHA)
 		}

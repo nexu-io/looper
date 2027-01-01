@@ -214,6 +214,7 @@ func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts
 	l.Reviews = &review.Reviews{
 		Loop: l, Ledger: facts, Report: func(err error) { l.Report(err) }, Observer: w, Agreed: w.Agreed,
 		Checkout: checkouts.Checkout, ForPeople: checkouts.ForPeople, Policies: func() ([]review.Policy, error) { return reviewPolicies(policiesDir) },
+		Plugins: map[string]review.Plugin{elsewhere: review.Elsewhere{Shares: checkouts.Shares}},
 		Run: func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (*codexrpc.Opinion, int64, error) {
 			owner, repo, _ := strings.Cut(req.Repo, "/")
 			// On an error the role stays empty and the reviewer treats the author as unknown.

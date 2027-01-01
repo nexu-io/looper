@@ -82,6 +82,26 @@ func (c *Checkouts) ForPeople(ctx context.Context, slug string, number int, sha 
 	return touched, nil
 }
 
+// Shares says whether a commit that was checked out for a pull request and another commit have history
+// in common that the target branch does not have.
+func (c *Checkouts) Shares(ctx context.Context, slug string, number int, sha, other string) (bool, error) {
+	defer c.lock(slug)()
+	bare, err := c.bare(ctx, slug)
+	if err != nil {
+		return false, err
+	}
+	common, err := git(ctx, "--git-dir", bare, "merge-base", "--all", sha, other)
+	if failed(err) {
+		return false, err
+	}
+	if common == "" {
+		return false, nil
+	}
+	args := append([]string{"--git-dir", bare, "rev-list", "--max-count=1"}, strings.Fields(common)...)
+	out, err := git(ctx, append(args, "--not", fmt.Sprintf("refs/looper/base/%d", number))...)
+	return out != "", err
+}
+
 // Branch puts the latest commit of a branch into a new folder, to be changed there.
 func (c *Checkouts) Branch(ctx context.Context, slug, branch string) (dir, sha string, remove func(), err error) {
 	if !plainSlug.MatchString(slug) {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -307,6 +308,32 @@ func TestAReviewSeesWhatWasAskedFor(t *testing.T) {
 	}
 }
 
+// What others were held for is shown only after the reviewer has looked for itself. A commit that it
+// has reviewed is settled again in one go.
+func TestWhatOthersWereHeldFor(t *testing.T) {
+	for name, tc := range map[string]struct {
+		req  ReviewRequest
+		told []bool // in each turn
+	}{
+		"nothing": {ReviewRequest{}, []bool{false}},
+		"new":     {ReviewRequest{Evidence: "#8 leaks"}, []bool{false, true}},
+		"again":   {ReviewRequest{Evidence: "#8 leaks", Again: true}, []bool{true}},
+	} {
+		var told []bool
+		_, c := newCodex(t, func(x *codex, thread, prompt string) {
+			told = append(told, strings.Contains(prompt, "#8 leaks"))
+			x.says(thread, `{"verdict":"approve_advisory","findings":[]}`)
+			x.ends(thread, "completed", "")
+		})
+		tc.req.WorktreePath = "/w"
+		_, _, err := c.Review(t.Context(), tc.req, "../../policies", "")
+		_ = c.Close()
+		if err != nil || !slices.Equal(told, tc.told) {
+			t.Errorf("%s: %v %v", name, told, err)
+		}
+	}
+}
+
 // The beginning of a large diff says little about the rest.
 func TestALargeChangeIsDivided(t *testing.T) {
 	small := "1\t0\ta\n\ndiff --git a/a b/a\n+x"
@@ -314,6 +341,9 @@ func TestALargeChangeIsDivided(t *testing.T) {
 		got := reviewPrompt(ReviewRequest{Diff: diff})
 		if !strings.Contains(got, "1\t0\ta") || strings.Contains(got, "sub-agents") != divided || strings.Contains(got, "+x") == divided {
 			t.Errorf("%d bytes: %.400s", len(diff), got)
+		}
+		if got := reviewPrompt(ReviewRequest{Diff: diff, Again: true}); strings.Contains(got, "sub-agents") {
+			t.Errorf("%d bytes are divided for a second look", len(diff))
 		}
 	}
 }
