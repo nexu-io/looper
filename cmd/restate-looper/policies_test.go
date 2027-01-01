@@ -27,7 +27,7 @@ func TestReviewPolicies(t *testing.T) {
 		t.Fatal(all, err)
 	}
 	before, err := policyHash(dir)
-	if err != nil || before != "5bd892302e4f7226" { // another one would have every open pull request reviewed again
+	if err != nil || before != "5bd892302e4f7226" { // with another one the reviews so far would no longer count
 		t.Fatal(before, err)
 	}
 	write("plugins", elsewhere+"\n")
