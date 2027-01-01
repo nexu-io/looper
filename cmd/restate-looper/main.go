@@ -87,6 +87,15 @@ func runServe(args []string) (err error) {
 	sentry := fs.String("sentry", "", "Read production errors for owner/repo=org/projectID/environment/releasePrefix")
 	token := fs.String("sentry-token", "", "File with a read-only Sentry token")
 	model := fs.String("model", "", "Optional Codex model override")
+	schemaInPrompt := fs.Bool("schema-in-prompt", false, "Ask for the shape of answers in words and check them here, for model servers that cannot combine tools with an enforced schema")
+	var codexConfig []string
+	fs.Func("codex-config", "One more setting for Codex, as key=value, for example where a local model is; can be repeated", func(s string) error {
+		if key, _, ok := strings.Cut(s, "="); !ok || key == "" {
+			return errors.New("must be key=value")
+		}
+		codexConfig = append(codexConfig, s)
+		return nil
+	})
 	codexBin := fs.String("codex-bin", codexrpc.DefaultCodexBinary(), "Path to codex binary")
 	callsPerHour := fs.Int("calls-per-hour", 2000, "Model calls allowed per hour for all repositories together; a review or a fix counts three times")
 
@@ -186,11 +195,12 @@ func runServe(args []string) (err error) {
 		return err
 	}
 	_ = os.RemoveAll(filepath.Join(folder, "worktrees")) // what a crash left behind
-	codex, err := codexrpc.Start(ctx, *codexBin)
+	codex, err := codexrpc.Start(ctx, *codexBin, codexConfig...)
 	if err != nil {
 		return fmt.Errorf("start codex app-server: %w", err)
 	}
 	defer codex.Close()
+	codex.SchemaInPrompt = *schemaInPrompt
 
 	ch.self = client.Login()
 	ch.base = func(repo string, number int) (string, error) {

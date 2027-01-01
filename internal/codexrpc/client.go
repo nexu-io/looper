@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,10 @@ type turn struct {
 type Client struct {
 	Version string // how codex names itself
 
+	// SchemaInPrompt asks for the shape of an answer in words and checks it here. Some model servers
+	// that are made to keep to a schema never answer while there are tools: they only call tools.
+	SchemaInPrompt bool
+
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	writing sync.Mutex
@@ -106,10 +111,11 @@ func DefaultCodexBinary() string { return cmp.Or(os.Getenv("CODEX_BINARY"), "cod
 // Gone is closed when codex has ended. Nothing can be asked any more.
 func (c *Client) Gone() <-chan struct{} { return c.gone }
 
-// Start runs codex in its own process group.
-func Start(ctx context.Context, binary string) (*Client, error) {
+// Start runs codex in its own process group. config is more settings for it, as key=value, such as
+// where the model is; those that keep a session in its folder come last, so they win.
+func Start(ctx context.Context, binary string, config ...string) (*Client, error) {
 	var args []string
-	for _, s := range settings {
+	for _, s := range slices.Concat(config, settings) {
 		args = append(args, "-c", s)
 	}
 	cmd := exec.Command(binary, append(args, "app-server")...)
@@ -439,6 +445,35 @@ func (s *session) close() {
 // ask puts one question, decodes the answer, which has the shape of schema, into out, and returns
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
+	if !s.SchemaInPrompt {
+		text, tokens, err := s.turn(ctx, prompt, schema)
+		if err != nil {
+			return tokens, err
+		}
+		if err := json.Unmarshal([]byte(text), out); err != nil {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+		}
+		return tokens, nil
+	}
+	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema, and nothing else:\n" + string(schema)
+	for try := 1; ; try++ {
+		text, tokens, err := s.turn(ctx, prompt, nil)
+		if err != nil {
+			return tokens, err
+		}
+		answer, err := answerIn(text, schema)
+		if err == nil {
+			return tokens, json.Unmarshal(answer, out)
+		}
+		if try == 3 {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+		}
+		prompt = fmt.Sprintf("That answer cannot be used: %v. Give it again as one JSON value of this JSON Schema, and nothing else:\n%s", err, schema)
+	}
+}
+
+// turn is one message to the model and the last one it answers with.
+func (s *session) turn(ctx context.Context, prompt string, schema json.RawMessage) (string, int64, error) {
 	t := &turn{done: make(chan struct{})}
 	if s.run != nil && s.runs > 0 {
 		left := atomic.Int32{}
@@ -464,24 +499,21 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 		"cwd": s.dir, "model": orNull(s.model), "permissions": s.may, "approvalPolicy": "never", "approvalsReviewer": "user",
 	}, &got)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if _, err := wait(ctx, s.Client, t.done); err != nil {
 		if ctx.Err() == nil {
-			return 0, err
+			return "", 0, err
 		}
 		stop, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.call(stop, "turn/interrupt", map[string]any{"threadId": s.id, "turnId": got.Turn.ID}, nil)
-		return 0, ctx.Err()
+		return "", 0, ctx.Err()
 	}
 	if t.status != "completed" {
-		return s.tokens(), fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
+		return "", s.tokens(), fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
 	}
-	if err := json.Unmarshal([]byte(t.text), out); err != nil {
-		return s.tokens(), fmt.Errorf("the model's answer is not the requested JSON: %w", err)
-	}
-	return s.tokens(), nil
+	return t.text, s.tokens(), nil
 }
 
 // Question is a single one, with an answer in the shape of Schema.

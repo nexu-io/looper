@@ -64,6 +64,17 @@ go run ./cmd/restate-looper serve --repos nexu-io/looper
 
 `--repos` accepts a comma-separated list such as `nexu-io/opentv,nexu-io/open-design:next`. List each repository once, optionally with `:branch` to watch only pull requests targeting that branch and its pushes and checks, excluding issues.
 
+**With a local model**, name a server that speaks the Responses API. The key stays in the environment, where the model's commands do not see it:
+
+```bash
+go run ./cmd/restate-looper serve --repos owner/repo --at-once 1 --calls-per-hour 60 \
+  --model my-model --schema-in-prompt \
+  --codex-config 'model_provider="local"' --codex-config 'model_context_window=262144' \
+  --codex-config 'model_providers.local={name="local",base_url="http://127.0.0.1:8080/v1",env_key="LOCAL_API_KEY",wire_api="responses"}'
+```
+
+`--schema-in-prompt` is for servers that cannot combine tools with an enforced schema: there the model calls tools forever and never answers. Looper then checks each answer itself and asks again at most twice.
+
 **How good are its decisions?** `cmd/restate-looper/testdata/bench` has one file for each situation where Looper really got something wrong, or easily could: the ledger at that moment, and what a good outcome is. `LOOPER_BENCH=3 go test ./cmd/restate-looper -run TestBench -count=1 -v` asks the model about each three times and has the answers graded, which takes about three minutes and spends model calls. Before changing a text that a model is given, ask with the old and the new one five times each on the same cases (`LOOPER_BENCH_POLICY` names another `looper.md`; for the code, use two checkouts) and put both results for every situation into the pull request. The same text asked twice already differs by one or two in a situation, so ask five more times only where the new one has two or more fewer. If it then has four or more fewer out of ten, ask 20 more times with both and count only these: four or more fewer among them is worse. Without that last step, an estimated one harmless change in nine would look worse by chance. It measures judgment only: whether a step then works, or a review is good, it does not show. When Looper gets something wrong, add a file, judged by what could be known then and without anything private.
 
 **Would a review change?** Before editing `charter.md`, `review.md` or `settle.md`, put one `<PR number> <review fact ID>` per line in `ids.txt`. Compare the two policies on the same historical diffs and inspect the changes yourself.
