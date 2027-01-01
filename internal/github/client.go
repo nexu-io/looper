@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -51,6 +52,7 @@ type Client struct {
 	eventsGH       *gh.Client // gh for the App's events, so that running out of calls to repositories does not stop them
 	writeGH        *gh.Client // no cache, and lets only what a rule allows through
 	slug           string
+	app            *appLogin // nil without a GitHub App
 	bases          map[string]string
 	actIn          []string
 	commentIn      []string
@@ -194,9 +196,10 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	login := http.DefaultTransport
 	if cfg.App != nil {
 		c.slug = cfg.App.Slug
-		if login, err = newAppLogin(cfg.App, base); err != nil {
+		if c.app, err = newAppLogin(cfg.App, base); err != nil {
 			return nil, err
 		}
+		login = c.app
 	}
 	if len(c.actIn)+len(c.commentIn) > 0 && c.slug == "" {
 		return nil, errors.New("ActIn and CommentIn need GitHub App credentials with a slug")
@@ -210,6 +213,14 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	c.eventsGH = client(readOnly(login)) // each event is read once, so there is nothing to keep
 	c.writeGH = client(&actGuardTransport{repos: c.actIn, comment: c.commentIn, approve: c.approveInto, merge: c.mergeInto, runIn: c.runIn, next: login})
 	return c, nil
+}
+
+// ReadToken lets git read the code of one repository, for an hour at most.
+func (c *Client) ReadToken(ctx context.Context, slug string) (string, error) {
+	if c.app == nil {
+		return "", errors.New("no GitHub App to sign in as")
+	}
+	return c.app.readToken(ctx, slug)
 }
 
 // Login is the account Looper's comments appear under, or "" without a GitHub App.

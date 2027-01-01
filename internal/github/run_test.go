@@ -19,6 +19,14 @@ func TestRunCode(t *testing.T) {
 	asked, looks := "", 0
 	hub = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch strings.TrimPrefix(r.URL.Path, "/repos/o/r/actions/") {
+		case "/repos/x/y":
+			_, _ = io.WriteString(w, `{"private":false}`)
+		case "/repos/x/private":
+			_, _ = io.WriteString(w, `{"private":true}`)
+		case "/repos/x/unknown":
+			_, _ = io.WriteString(w, `{}`)
+		case "/repos/x/gone":
+			http.NotFound(w, r)
 		case "workflows/run-code.yml/dispatches":
 			raw, _ := io.ReadAll(r.Body)
 			asked = string(raw)
@@ -49,6 +57,14 @@ func TestRunCode(t *testing.T) {
 	for _, part := range []string{`"ref":"run-code"`, `"repository":"x/y"`, `"commit":"abc"`, `"base":"main"`, `"script":"echo hi\nexit 1"`} {
 		if !strings.Contains(asked, part) {
 			t.Errorf("no %s in %s", part, asked)
+		}
+	}
+
+	// The logs may be public, and a fix is part of its script.
+	for _, slug := range []string{"x/private", "x/unknown", "x/gone"} {
+		asked = ""
+		if _, err := c.RunCode(t.Context(), slug, 42, "abc", "main", "echo secret"); err == nil || asked != "" {
+			t.Errorf("%s was sent elsewhere: %q %v", slug, asked, err)
 		}
 	}
 
@@ -106,6 +122,8 @@ func TestRunCodeWait(t *testing.T) {
 					path := strings.TrimPrefix(r.URL.Path, "/repos/o/r/actions/")
 					reads[path]++
 					switch path {
+					case "/repos/x/y":
+						fmt.Fprint(w, `{"private":false}`)
 					case "workflows/run-code.yml/dispatches":
 						dispatched++
 						sent = time.Now()

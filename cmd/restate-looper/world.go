@@ -199,7 +199,7 @@ func instructed(policiesDir string, tell bool) (string, json.RawMessage, error) 
 
 func newLoop(ch *channel, client *ghclient.Client, codex *codexrpc.Client, facts *ledger.Ledger, policiesDir, model, workDir string, runCode bool, fixIn map[string]string, fixer *ghclient.Fixer, people []string) *loop.Loop {
 	w := world{client, workDir, ch, fixIn, fixer}
-	checkouts := &ghclient.Checkouts{Dir: workDir, People: people}
+	checkouts := &ghclient.Checkouts{Dir: workDir, People: people, Login: client.ReadToken}
 	var l *loop.Loop
 	l = &loop.Loop{
 		Ledger: facts, World: w, Bases: ch.repos,

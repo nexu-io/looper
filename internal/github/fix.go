@@ -3,7 +3,6 @@ package github
 import (
 	"cmp"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,9 +269,7 @@ func (f *Fixer) Push(ctx context.Context, slug, from, dir, message string, m *Me
 		return "", err
 	}
 	fork, branch, _ := strings.Cut(from, ":")
-	// In the environment, where it shows in no list of processes and no error.
-	_, err = gitWith(ctx, []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
-		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))},
+	_, err = gitWith(ctx, signedIn(token),
 		"--git-dir", m.bare, "push", "--force-with-lease=refs/heads/"+branch+":"+m.Head, cmp.Or(m.remote, "https://github.com/"+fork+".git"), made+":refs/heads/"+branch)
 	if err != nil && strings.Contains(err.Error(), "`workflows` permission") {
 		return "", errWorkflow

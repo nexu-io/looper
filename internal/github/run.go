@@ -37,7 +37,16 @@ func (c *Client) RunCode(ctx context.Context, slug string, number int, commit, b
 	if c.runIn == "" {
 		return "", errors.New("no repository to run code in")
 	}
-	owner, repo, _ := strings.Cut(c.runIn, "/")
+	// The script goes to another repository, and a fix is part of it. Not knowing counts as private.
+	owner, repo, _ := strings.Cut(slug, "/")
+	about, _, err := c.gh.Repositories.Get(ctx, owner, repo)
+	if err != nil {
+		return "", fmt.Errorf("look whether %s is public: %w", slug, err)
+	}
+	if about.Private == nil || about.GetPrivate() {
+		return "", errors.New("this repository is private, so its code is never run elsewhere. Answer from what you can read")
+	}
+	owner, repo, _ = strings.Cut(c.runIn, "/")
 	for attempt := 1; attempt <= 2; attempt++ {
 		req, err := c.writeGH.NewRequest(http.MethodPost, fmt.Sprintf("repos/%s/%s", c.runIn, runCodePath), map[string]any{
 			"ref": RunCode, "return_run_details": true,
