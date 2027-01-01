@@ -445,8 +445,9 @@ func (s *session) close() {
 // ask puts one question, decodes the answer, which has the shape of schema, into out, and returns
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
+	run := s.limited(ctx)
 	if !s.SchemaInPrompt {
-		text, tokens, err := s.turn(ctx, prompt, schema)
+		text, tokens, err := s.turn(ctx, prompt, schema, run)
 		if err != nil {
 			return tokens, err
 		}
@@ -461,7 +462,7 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 	}
 	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema, and nothing else:\n" + string(schema)
 	for try := 1; ; try++ {
-		text, tokens, err := s.turn(ctx, prompt, nil)
+		text, tokens, err := s.turn(ctx, prompt, nil, run)
 		if err != nil {
 			return tokens, err
 		}
@@ -479,19 +480,24 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 	}
 }
 
-// turn is one message to the model and the last one it answers with.
-func (s *session) turn(ctx context.Context, prompt string, schema json.RawMessage) (string, int64, error) {
-	t := &turn{done: make(chan struct{})}
-	if s.run != nil && s.runs > 0 {
-		left := atomic.Int32{}
-		left.Store(s.runs)
-		t.run = func(script string) (string, error) {
-			if left.Add(-1) < 0 {
-				return "", errors.New("no runs left, answer with what you have")
-			}
-			return s.run(ctx, script)
-		}
+// limited is run for one question, however often it has to be asked, or nil if nothing may run.
+func (s *session) limited(ctx context.Context) func(script string) (string, error) {
+	if s.run == nil || s.runs <= 0 {
+		return nil
 	}
+	left := atomic.Int32{}
+	left.Store(s.runs)
+	return func(script string) (string, error) {
+		if left.Add(-1) < 0 {
+			return "", errors.New("no runs left, answer with what you have")
+		}
+		return s.run(ctx, script)
+	}
+}
+
+// turn is one message to the model and the last one it answers with.
+func (s *session) turn(ctx context.Context, prompt string, schema json.RawMessage, run func(script string) (string, error)) (string, int64, error) {
+	t := &turn{done: make(chan struct{}), run: run}
 	s.mu.Lock()
 	s.turns[s.id] = t
 	s.mu.Unlock()

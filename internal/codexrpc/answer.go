@@ -7,52 +7,52 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 )
 
-// answerIn finds the one JSON object in what the model said that fits the schema, for when the model
-// server does not check that. Models like to put a fence or a sentence around it, and may quote other
-// JSON. Two that fit are refused: nobody can tell which one is the answer.
+// placeholder is a name in braces, as in the path /repos/{owner}, which nobody takes for an answer.
+var placeholder = regexp.MustCompile(`^\{[\w.-]+\}`)
+
+// answerIn finds the one JSON object in what the model said and checks it against the schema, for when
+// the model server does not. Models like to put a fence or a sentence around it. With any other object
+// there, even a broken one, it is refused: the model may quote what a stranger wrote to look like an
+// answer, and that must not count when its own is the one that is wrong.
 func answerIn(text string, shape map[string]any) (json.RawMessage, error) {
 	var found json.RawMessage
-	var broken, misfit error
 	for at := 0; ; {
 		next := strings.Index(text[at:], "{")
 		if next < 0 {
 			break
 		}
 		at += next
+		if name := placeholder.FindString(text[at:]); name != "" {
+			at += len(name)
+			continue
+		}
 		var raw json.RawMessage
 		from := json.NewDecoder(strings.NewReader(text[at:]))
 		if err := from.Decode(&raw); err != nil {
-			if broken == nil {
-				broken = err
-			}
-			at++
-			continue
-		}
-		at += int(from.InputOffset())
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return nil, err
-		}
-		if err := fits(value, shape, "answer"); err != nil {
-			misfit = err
-			continue
+			return nil, fmt.Errorf("a { in it does not begin a JSON object: %w", err)
 		}
 		if found != nil {
-			return nil, errors.New("there is more than one answer in it")
+			return nil, errors.New("there is more than one JSON object in it")
 		}
 		found = raw
+		at += int(from.InputOffset())
 	}
-	if found != nil {
-		return found, nil
-	}
-	if broken == nil && misfit == nil {
+	if found == nil {
 		return nil, errors.New("there is no JSON object in it")
 	}
-	return nil, errors.Join(broken, misfit)
+	var value any
+	if err := json.Unmarshal(found, &value); err != nil {
+		return nil, err
+	}
+	if err := fits(value, shape, "answer"); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 // readSchema refuses a schema with anything that fits does not check, so that nobody relies on such
