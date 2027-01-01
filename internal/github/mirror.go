@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +21,8 @@ import (
 type Checkouts struct {
 	Dir    string // absolute; keeps a copy of each repository, and the folders
 	Remote string // instead of GitHub, for tests
+	// Login gives a token that can read a repository, which a private one needs. Without it nobody signs in.
+	Login func(ctx context.Context, slug string) (token string, err error)
 	// People lists owner/repo:path of files and folders that only a person may agree to change.
 	People []string
 
@@ -42,7 +45,7 @@ func (c *Checkouts) Checkout(ctx context.Context, slug string, number int, sha, 
 	if err != nil {
 		return "", nil, err
 	}
-	if err := fetch(ctx, bare, fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number), fmt.Sprintf("+refs/heads/%s:refs/looper/base/%d", base, number)); err != nil {
+	if err := c.fetch(ctx, slug, bare, fmt.Sprintf("+refs/pull/%d/head:refs/looper/pr/%d", number, number), fmt.Sprintf("+refs/heads/%s:refs/looper/base/%d", base, number)); err != nil {
 		return "", nil, err
 	}
 	dir, gone, err := c.folder(ctx, bare, slug, fmt.Sprintf("pr-%d-", number), sha)
@@ -93,7 +96,7 @@ func (c *Checkouts) Branch(ctx context.Context, slug, branch string) (dir, sha s
 		return "", "", nil, err
 	}
 	ref := "refs/looper/branch/" + branch
-	if err := fetch(ctx, bare, "+refs/heads/"+branch+":"+ref); err != nil {
+	if err := c.fetch(ctx, slug, bare, "+refs/heads/"+branch+":"+ref); err != nil {
 		return "", "", nil, err
 	}
 	if sha, err = git(ctx, "--git-dir", bare, "rev-parse", "--verify", ref); err != nil {
@@ -148,7 +151,11 @@ func (c *Checkouts) Merge(ctx context.Context, slug, from, dir string, number in
 		return nil, fmt.Errorf("%w: the conflict in %s is for a person", ErrRefused, m.Conflicts[i])
 	}
 	if fork, _, _ := strings.Cut(from, ":"); !strings.EqualFold(fork, slug) {
-		if err := m.bringsWorkflow(ctx, list[0], cmp.Or(c.Remote, "https://github.com/"+fork+".git")); err != nil {
+		login, err := c.login(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		if err := m.bringsWorkflow(ctx, login, list[0], cmp.Or(c.Remote, "https://github.com/"+fork+".git")); err != nil {
 			return nil, err
 		}
 	}
@@ -161,8 +168,8 @@ func (c *Checkouts) Merge(ctx context.Context, slug, from, dir string, number in
 var errWorkflow = fmt.Errorf("%w: GitHub lets no App bring a workflow file into a fork that has it on no branch. Once its author has pressed \"Sync fork\" on the page of the fork, this can be asked for again", ErrRefused)
 
 // bringsWorkflow is errWorkflow if the tree has a workflow file that is on no branch of the fork.
-func (m *Merge) bringsWorkflow(ctx context.Context, tree, fork string) error {
-	if _, err := git(ctx, "--git-dir", m.bare, "fetch", "--no-tags", "--prune", fork, "+refs/heads/*:refs/looper/fork/*"); err != nil {
+func (m *Merge) bringsWorkflow(ctx context.Context, login []string, tree, fork string) error {
+	if _, err := gitWith(ctx, login, "--git-dir", m.bare, "fetch", "--no-tags", "--prune", fork, "+refs/heads/*:refs/looper/fork/*"); err != nil {
 		return err
 	}
 	refs, err := git(ctx, "--git-dir", m.bare, "for-each-ref", "--format=%(objectname)", "refs/looper/fork/")
@@ -250,9 +257,32 @@ func (m *Merge) commit(ctx context.Context, tree, author, message string) (strin
 	return strings.TrimSpace(sha), err
 }
 
-func fetch(ctx context.Context, bare string, refs ...string) (err error) {
+// signedIn has git sign in to GitHub with a token. In the environment it shows in no list of processes,
+// no error and no configuration file, so a checkout does not hold it either.
+func signedIn(token string) []string {
+	return []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.https://github.com/.extraheader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))}
+}
+
+// login is the environment with which git may read the repository.
+func (c *Checkouts) login(ctx context.Context, slug string) ([]string, error) {
+	if c.Login == nil {
+		return nil, nil
+	}
+	token, err := c.Login(ctx, slug)
+	if err != nil {
+		return nil, fmt.Errorf("sign in to read %s: %w", slug, err)
+	}
+	return signedIn(token), nil
+}
+
+func (c *Checkouts) fetch(ctx context.Context, slug, bare string, refs ...string) error {
+	login, err := c.login(ctx, slug)
+	if err != nil {
+		return err
+	}
 	for try := 1; ; try++ {
-		if _, err = git(ctx, append([]string{"--git-dir", bare, "fetch", "--no-tags", "origin"}, refs...)...); err == nil || try == 3 || ctx.Err() != nil {
+		if _, err = gitWith(ctx, login, append([]string{"--git-dir", bare, "fetch", "--no-tags", "origin"}, refs...)...); err == nil || try == 3 || ctx.Err() != nil {
 			return err
 		}
 	}
@@ -303,7 +333,11 @@ func (c *Checkouts) bare(ctx context.Context, slug string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	_, err := git(ctx, "clone", "--bare", remote, path)
+	login, err := c.login(ctx, slug)
+	if err != nil {
+		return "", err
+	}
+	_, err = gitWith(ctx, login, "clone", "--bare", remote, path)
 	if err == nil {
 		_, err = git(ctx, "--git-dir", path, "remote", "set-url", "--push", "origin", "no_push")
 	}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	gh "github.com/google/go-github/v68/github"
+	tokens "github.com/google/go-github/v88/github" // ghinstallation takes its options
 )
 
 // App is Looper's identity on GitHub, as far as the program uses it.
@@ -87,6 +88,8 @@ type appLogin struct {
 
 	mu     sync.Mutex
 	tokens map[string]*ghinstallation.Transport // lowercase owner/repo
+	// readers are for git, which needs to read one repository and nothing more.
+	readers map[string]*ghinstallation.Transport
 }
 
 func newAppLogin(app *App, base *url.URL) (*appLogin, error) {
@@ -97,7 +100,7 @@ func newAppLogin(app *App, base *url.URL) (*appLogin, error) {
 	key.BaseURL = strings.TrimRight(base.String(), "/")
 	find := gh.NewClient(&http.Client{Timeout: 15 * time.Second, Transport: key})
 	find.BaseURL = base
-	return &appLogin{app: app, key: key, find: find, tokens: map[string]*ghinstallation.Transport{}}, nil
+	return &appLogin{app: app, key: key, find: find, tokens: map[string]*ghinstallation.Transport{}, readers: map[string]*ghinstallation.Transport{}}, nil
 }
 
 var repoPath = regexp.MustCompile(`^/repos/([^/]+/[^/]+)`)
@@ -135,4 +138,30 @@ func (l *appLogin) token(ctx context.Context, slug string) (*ghinstallation.Tran
 		l.tokens[slug] = ghinstallation.NewFromAppsTransport(l.key, in.GetID())
 	}
 	return l.tokens[slug], nil
+}
+
+// readToken can read the code of one repository and nothing else, whatever the App may do there.
+func (l *appLogin) readToken(ctx context.Context, slug string) (string, error) {
+	slug = strings.ToLower(slug)
+	l.mu.Lock()
+	t := l.readers[slug]
+	l.mu.Unlock()
+	if t == nil {
+		all, err := l.token(ctx, slug)
+		if err != nil {
+			return "", err
+		}
+		_, repo, _ := strings.Cut(slug, "/")
+		t = ghinstallation.NewFromAppsTransport(l.key, all.InstallationID())
+		t.InstallationTokenOptions = &tokens.InstallationTokenOptions{
+			Repositories: []string{repo}, Permissions: &tokens.InstallationPermissions{Contents: gh.Ptr("read")},
+		}
+		l.mu.Lock()
+		if l.readers[slug] == nil {
+			l.readers[slug] = t
+		}
+		t = l.readers[slug]
+		l.mu.Unlock()
+	}
+	return t.Token(ctx)
 }
