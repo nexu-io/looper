@@ -35,7 +35,7 @@ const (
 )
 
 var settings = []string{
-	checkoutOnlyConfig, checkoutWriteConfig, `default_permissions="` + checkoutOnly + `"`,
+	`default_permissions="` + checkoutOnly + `"`,
 	// Variables of the service, which may hold secrets, stay away from commands.
 	`shell_environment_policy.inherit="core"`,
 	// Files in a checkout, such as AGENTS.md, are never instructions.
@@ -112,6 +112,8 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 	for _, s := range settings {
 		args = append(args, "-c", s)
 	}
+	own := program(binary)
+	args = append(args, "-c", readable(checkoutOnlyConfig, own), "-c", readable(checkoutWriteConfig, own))
 	cmd := exec.Command(binary, append(args, "app-server")...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()

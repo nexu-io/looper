@@ -15,8 +15,8 @@ import (
 
 // Whatever a model tries, this is the boundary that must hold.
 func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("checked on macOS, where Looper runs")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("checked on macOS and Linux, where Looper runs")
 	}
 	bin, err := exec.LookPath(DefaultCodexBinary())
 	if err != nil {
@@ -54,7 +54,7 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "a.go"), []byte("package a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	config, profile := checkoutOnlyConfig, checkoutOnly
+	config, profile := readable(checkoutOnlyConfig, program(bin)), checkoutOnly
 	run := func(command string) string {
 		cmd := exec.Command(bin, "sandbox", "-c", config, "-P", profile, "--", "/bin/sh", "-c", command)
 		cmd.Dir = checkout
@@ -79,7 +79,7 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 		t.Error("the sandbox allowed a write")
 	}
 	// Whoever writes a fix may change the checkout, and still nothing else.
-	config, profile = checkoutWriteConfig, checkoutWrite
+	config, profile = readable(checkoutWriteConfig, program(bin)), checkoutWrite
 	if run("echo x > b"); !exists(filepath.Join(checkout, "b")) {
 		t.Error("a fix cannot be written")
 	}
