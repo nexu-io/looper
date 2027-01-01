@@ -6,42 +6,138 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 )
 
-// answerIn finds the JSON in what the model said and checks it against the schema, for when the
-// model server does not. Models like to put a fence or a sentence around it.
-func answerIn(text string, schema json.RawMessage) (json.RawMessage, error) {
-	from, to := strings.Index(text, "{"), strings.LastIndex(text, "}")
-	if from < 0 || to < from {
+// answerIn finds the one JSON object in what the model said that fits the schema, for when the model
+// server does not check that. Models like to put a fence or a sentence around it, and may quote other
+// JSON. Two that fit are refused: nobody can tell which one is the answer.
+func answerIn(text string, shape map[string]any) (json.RawMessage, error) {
+	var found json.RawMessage
+	var broken, misfit error
+	for at := 0; ; {
+		next := strings.Index(text[at:], "{")
+		if next < 0 {
+			break
+		}
+		at += next
+		var raw json.RawMessage
+		from := json.NewDecoder(strings.NewReader(text[at:]))
+		if err := from.Decode(&raw); err != nil {
+			if broken == nil {
+				broken = err
+			}
+			at++
+			continue
+		}
+		at += int(from.InputOffset())
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		if err := fits(value, shape, "answer"); err != nil {
+			misfit = err
+			continue
+		}
+		if found != nil {
+			return nil, errors.New("there is more than one answer in it")
+		}
+		found = raw
+	}
+	if found != nil {
+		return found, nil
+	}
+	if broken == nil && misfit == nil {
 		return nil, errors.New("there is no JSON object in it")
 	}
-	raw := json.RawMessage(text[from : to+1])
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return nil, err
-	}
+	return nil, errors.Join(broken, misfit)
+}
+
+// readSchema refuses a schema with anything that fits does not check, so that nobody relies on such
+// a rule. The model cannot make up for a wrong schema, so this comes before it is asked.
+func readSchema(schema json.RawMessage) (map[string]any, error) {
 	var shape map[string]any
 	if err := json.Unmarshal(schema, &shape); err != nil {
 		return nil, fmt.Errorf("the schema: %w", err)
 	}
-	return raw, fits(value, shape, "answer")
+	if err := checkable(shape, "answer"); err != nil {
+		return nil, fmt.Errorf("the schema: %w", err)
+	}
+	return shape, nil
 }
 
-// fits knows the part of JSON Schema that our own schemas use. Anything else in one is an error, so
-// that nobody relies on a rule that is not checked.
-func fits(value any, shape map[string]any, at string) error {
-	for rule := range shape {
-		if !slices.Contains([]string{"type", "enum", "anyOf", "items", "properties", "required", "additionalProperties", "description"}, rule) {
-			return fmt.Errorf("%s: the schema rule %q is not supported", at, rule)
+func checkable(schema any, at string) error {
+	shape, ok := schema.(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s has no schema", at)
+	}
+	rules := []string{"description", "type", "enum"}
+	if either, there := shape["anyOf"]; there {
+		rules = []string{"description", "anyOf"}
+		all, _ := either.([]any)
+		if len(all) == 0 {
+			return fmt.Errorf("%s: anyOf must be a list of schemas", at)
+		}
+		for _, one := range all {
+			if err := checkable(one, at); err != nil {
+				return err
+			}
+		}
+	} else {
+		switch shape["type"] {
+		case "null", "boolean", "string", "number", "integer":
+		case "array":
+			rules = append(rules, "items")
+			if err := checkable(shape["items"], at+"[]"); err != nil {
+				return err
+			}
+		case "object":
+			rules = append(rules, "properties", "required", "additionalProperties")
+			props, ok := shape["properties"].(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s: properties must be an object", at)
+			}
+			for _, name := range slices.Sorted(maps.Keys(props)) {
+				if err := checkable(props[name], at+"."+name); err != nil {
+					return err
+				}
+			}
+			if required, there := shape["required"]; there {
+				names, ok := required.([]any)
+				if !ok || slices.ContainsFunc(names, func(name any) bool { _, ok := name.(string); return !ok }) {
+					return fmt.Errorf("%s: required must be a list of names", at)
+				}
+			}
+			if more, there := shape["additionalProperties"]; there && more != true && more != false {
+				return fmt.Errorf("%s: additionalProperties must be true or false", at)
+			}
+		default:
+			return fmt.Errorf("%s: the type %v is not supported", at, shape["type"])
 		}
 	}
+	if enum, there := shape["enum"]; there {
+		values, ok := enum.([]any)
+		if !ok || slices.ContainsFunc(values, func(v any) bool { return v != nil && !reflect.TypeOf(v).Comparable() }) {
+			return fmt.Errorf("%s: enum must be a list of plain values", at)
+		}
+	}
+	for _, rule := range slices.Sorted(maps.Keys(shape)) {
+		if !slices.Contains(rules, rule) {
+			return fmt.Errorf("%s: the rule %q is not supported here", at, rule)
+		}
+	}
+	return nil
+}
+
+// fits checks a value against a schema that readSchema accepted. A property that the schema does not
+// name is refused unless additionalProperties is true.
+func fits(value any, shape map[string]any, at string) error {
 	if either, ok := shape["anyOf"].([]any); ok {
 		var errs []error
 		for _, one := range either {
-			one, _ := one.(map[string]any)
-			err := fits(value, one, at)
+			err := fits(value, one.(map[string]any), at)
 			if err == nil {
 				return nil
 			}
@@ -80,6 +176,9 @@ func fits(value any, shape map[string]any, at string) error {
 			}
 			for _, name := range slices.Sorted(maps.Keys(v)) {
 				prop, known := props[name].(map[string]any)
+				if !known && shape["additionalProperties"] == true {
+					continue
+				}
 				if !known {
 					return fmt.Errorf("%s.%s is not in the schema", at, name)
 				}

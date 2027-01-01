@@ -6,10 +6,21 @@ import (
 	"testing"
 )
 
+func shapeOf(t *testing.T, schema string) map[string]any {
+	t.Helper()
+	shape, err := readSchema(json.RawMessage(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return shape
+}
+
 func TestAnswerIn(t *testing.T) {
+	review := shapeOf(t, string(reviewSchema))
 	good := `{"summary":"s","findings":[{"severity":"low","blocking":false,"file":"a","line":3,"title":"t","detail":"d","suggestion":"s"}],"verdict":"comment","enough":true,"enoughWhy":"","decider":"looper","deciderWhy":"","safeToRun":false,"safeToRunWhy":""}`
-	for _, text := range []string{good, "```json\n" + good + "\n```", "Here it is:\n" + good + "\nDone."} {
-		if raw, err := answerIn(text, reviewSchema); err != nil || string(raw) != good {
+	for _, text := range []string{good, "```json\n" + good + "\n```", "Here it is:\n" + good + "\nDone.",
+		"The {name} in `{\"a\":{}}` is fine.\n" + good + "\nI left {this} alone."} {
+		if raw, err := answerIn(text, review); err != nil || string(raw) != good {
 			t.Errorf("%q: %s %v", text, raw, err)
 		}
 	}
@@ -22,20 +33,50 @@ func TestAnswerIn(t *testing.T) {
 		{`"line":3`, `"line":null`}:              "answer.findings[0].line must be of type integer",
 		{`"enough":true`, `"x":1,"enough":true`}: "answer.x is not in the schema",
 		{good, "I approve."}:                     "no JSON object",
-		{good, good + good}:                      "invalid character",
+		{good, good + good}:                      "more than one answer",
+		{good, good + " not " + strings.Replace(good, `"comment"`, `"approve_advisory"`, 1)}: "more than one answer",
+		{`"enough":true`, `"enough":true"`}:                                                  "invalid character",
 	} {
-		if _, err := answerIn(strings.Replace(good, change[0], change[1], 1), reviewSchema); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := answerIn(strings.Replace(good, change[0], change[1], 1), review); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q instead of %q: %v", change[1], change[0], err)
 		}
 	}
-	either := json.RawMessage(`{"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"anyOf":[{"type":"null"},{"type":"object","properties":{"m":{"type":"string"}},"required":["m"],"additionalProperties":false}]}}}`)
+	either := shapeOf(t, `{"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"anyOf":[{"type":"null"},{"type":"object","properties":{"m":{"type":"string"}},"required":["m"],"additionalProperties":false}]}}}`)
 	for text, ok := range map[string]bool{`{"r":null}`: true, `{"r":{"m":"GET"}}`: true, `{"r":{}}`: false, `{"r":1}`: false} {
 		if _, err := answerIn(text, either); (err == nil) != ok {
 			t.Errorf("%s: %v", text, err)
 		}
 	}
-	if _, err := answerIn(`{}`, json.RawMessage(`{"type":"object","minProperties":1}`)); err == nil {
-		t.Error("a rule that is not checked went unnoticed")
+	for schema, ok := range map[string]bool{
+		`{"type":"object","properties":{},"additionalProperties":true}`:  true,
+		`{"type":"object","properties":{},"additionalProperties":false}`: false,
+		`{"type":"object","properties":{}}`:                              false,
+	} {
+		if _, err := answerIn(`{"more":1}`, shapeOf(t, schema)); (err == nil) != ok {
+			t.Errorf("%s: %v", schema, err)
+		}
+	}
+}
+
+func TestReadSchema(t *testing.T) {
+	for schema, want := range map[string]string{
+		`[]`:                                     "cannot unmarshal",
+		`{}`:                                     "the type <nil> is not supported",
+		`{"type":"object"}`:                      "properties must be an object",
+		`{"type":"array"}`:                       "answer[] has no schema",
+		`{"type":["string","null"]}`:             "is not supported",
+		`{"type":"string","enum":"a"}`:           "enum must be a list",
+		`{"type":"string","enum":[["a"]]}`:       "enum must be a list",
+		`{"anyOf":[]}`:                           "anyOf must be a list",
+		`{"anyOf":[{"type":"null"}],"enum":[1]}`: `the rule "enum" is not supported`,
+		`{"type":"object","properties":{"a":1}}`: "answer.a has no schema",
+		`{"type":"object","properties":{},"required":[1]}`:            "required must be a list of names",
+		`{"type":"object","properties":{},"minProperties":1}`:         `the rule "minProperties" is not supported`,
+		`{"type":"object","properties":{},"additionalProperties":{}}`: "additionalProperties must be true or false",
+	} {
+		if _, err := readSchema(json.RawMessage(schema)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", schema, err)
+		}
 	}
 }
 
@@ -72,4 +113,23 @@ func TestSchemaInPrompt(t *testing.T) {
 			t.Errorf("%s: it was not asked again in the same session", name)
 		}
 	}
+}
+
+// The model cannot repair a wrong schema or a wrong target, so neither is asked for again.
+func TestSchemaInPromptMistakes(t *testing.T) {
+	asked := 0
+	_, c := newCodex(t, func(x *codex, thread, _ string) {
+		asked++
+		x.says(thread, `{"output":"yes"}`)
+		x.ends(thread, "completed", "")
+	})
+	c.SchemaInPrompt = true
+	var got struct{ Output int }
+	if _, err := c.Ask(t.Context(), Question{Prompt: "Well?", Schema: json.RawMessage(`{"type":"object"}`)}, &got); err == nil || asked != 0 {
+		t.Errorf("a wrong schema: asked %d times, %v", asked, err)
+	}
+	if _, err := c.Ask(t.Context(), Question{Prompt: "Well?", Schema: output}, &got); err == nil || !strings.Contains(err.Error(), "the model's answer is not") || asked != 1 {
+		t.Errorf("a wrong target: asked %d times, %v", asked, err)
+	}
+	_ = c.Close()
 }

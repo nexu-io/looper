@@ -455,15 +455,22 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 		}
 		return tokens, nil
 	}
+	shape, err := readSchema(schema)
+	if err != nil {
+		return 0, err
+	}
 	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema, and nothing else:\n" + string(schema)
 	for try := 1; ; try++ {
 		text, tokens, err := s.turn(ctx, prompt, nil)
 		if err != nil {
 			return tokens, err
 		}
-		answer, err := answerIn(text, schema)
+		answer, err := answerIn(text, shape)
 		if err == nil {
-			return tokens, json.Unmarshal(answer, out)
+			if err := json.Unmarshal(answer, out); err != nil {
+				return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+			}
+			return tokens, nil
 		}
 		if try == 3 {
 			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
