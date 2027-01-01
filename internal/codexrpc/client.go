@@ -86,7 +86,7 @@ type Client struct {
 	Version string // how codex names itself
 
 	// SchemaInPrompt asks for the shape of an answer in words and checks it here. Some model servers
-	// that are made to keep to a schema never answer while there are tools: they only call tools.
+	// that are made to keep to a schema often give no answer while there are tools: they go on calling them.
 	SchemaInPrompt bool
 
 	cmd     *exec.Cmd

@@ -87,7 +87,7 @@ func runServe(args []string) (err error) {
 	sentry := fs.String("sentry", "", "Read production errors for owner/repo=org/projectID/environment/releasePrefix")
 	token := fs.String("sentry-token", "", "File with a read-only Sentry token")
 	model := fs.String("model", "", "Optional Codex model override")
-	schemaInPrompt := fs.Bool("schema-in-prompt", false, "Ask for the shape of answers in words and check them here, for model servers that cannot combine tools with an enforced schema")
+	schemaInPrompt := fs.Bool("schema-in-prompt", false, "Ask for the shape of answers in words and check them here, for model servers that do not combine tools with an enforced schema well")
 	var codexConfig []string
 	fs.Func("codex-config", "One more setting for Codex, as key=value, for example where a local model is; can be repeated", func(s string) error {
 		if key, _, ok := strings.Cut(s, "="); !ok || key == "" {
