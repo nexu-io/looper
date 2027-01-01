@@ -58,7 +58,9 @@ type Reviews struct {
 	ForPeople func(ctx context.Context, slug string, number int, sha string) (paths []string, err error) // where a checked-out commit changes what only a person may agree to
 	Run       func(ctx context.Context, req codexrpc.ReviewRequest, policy string) (o *codexrpc.Opinion, tokens int64, err error)
 	Policies  func() ([]Policy, error) // the ordinary one first, then those on trial
+	Plugins   map[string]Plugin        // by the name that a policy uses
 
+	asking  sync.Mutex // finding that there is no request and recording one are one step
 	mu      sync.Mutex
 	running map[string]context.CancelFunc // by matter and the ID of the fact that asked
 }
@@ -74,6 +76,8 @@ type Policy struct {
 	Dir   string
 	Hash  string // a new one makes old commits reviewable again
 	Share int    // on trial: percent of the new pull requests that get it; 0 takes it back from those that have it
+
+	Plugins []string // part of the hash
 }
 
 // MaxAttempts bounds the reviews of one commit that may fail, paid or not.
@@ -101,15 +105,25 @@ func (r *Reviews) policy(m ledger.Matter) (Policy, error) {
 	return all[0], nil
 }
 
+// takenBack says whether a policy was on trial and is no longer wanted.
+func takenBack(all []Policy, hash string) bool {
+	return hash != all[0].Hash && slices.ContainsFunc(all[1:], func(p Policy) bool { return p.Hash == hash && p.Share == 0 })
+}
+
+// policyOf is the hash in what a review was about.
+func policyOf(commit string) string {
+	_, rest, _ := strings.Cut(commit, "@")
+	hash, _, _ := strings.Cut(rest, "@")
+	return hash
+}
+
 // lastPolicy is the hash that the latest review of a pull request was asked for with, if any was.
 func (r *Reviews) lastPolicy(m ledger.Matter) (string, error) {
 	asked, err := r.Ledger.Facts(m, Asked)
 	if err != nil || len(asked) == 0 {
 		return "", err
 	}
-	_, rest, _ := strings.Cut(asked[len(asked)-1].Commit, "@")
-	hash, _, _ := strings.Cut(rest, "@")
-	return hash, nil
+	return policyOf(asked[len(asked)-1].Commit), nil
 }
 
 // covers names what a review was about: a commit and the branch it goes into, which together make
@@ -125,13 +139,7 @@ func (r *Reviews) TakeBack(ctx context.Context, repos []string) error {
 	if err != nil {
 		return err
 	}
-	stopped := map[string]bool{}
-	for _, p := range all[1:] {
-		if p.Share == 0 && p.Hash != all[0].Hash {
-			stopped[p.Hash] = true
-		}
-	}
-	if len(stopped) == 0 {
+	if !slices.ContainsFunc(all[1:], func(p Policy) bool { return takenBack(all, p.Hash) }) {
 		return nil
 	}
 	for _, repo := range repos {
@@ -141,7 +149,7 @@ func (r *Reviews) TakeBack(ctx context.Context, repos []string) error {
 		}
 		for _, m := range matters {
 			last, err := r.lastPolicy(m)
-			if err == nil && stopped[last] {
+			if err == nil && takenBack(all, last) {
 				free, ok := r.Loop.Hold(ctx, m) // a look can ask for the same review
 				if !ok {
 					return ctx.Err()
@@ -236,6 +244,10 @@ func (r *Reviews) SafeToRun(m ledger.Matter, now ghclient.Status) (bool, error) 
 
 // Missing says what the independent review of this commit lacks for approving or merging it.
 func (r *Reviews) Missing(ctx context.Context, m ledger.Matter, now ghclient.Status) (string, error) {
+	entries, err := r.Ledger.Entries(m) // before the review is read, or a second look could end in between
+	if err != nil {
+		return "", err
+	}
 	f, o, err := r.of(m, now)
 	if err != nil {
 		return "", err
@@ -243,8 +255,11 @@ func (r *Reviews) Missing(ctx context.Context, m ledger.Matter, now ghclient.Sta
 	if o == nil {
 		return "this commit has no independent review yet", nil
 	}
-	if o.Verdict != "approve_advisory" || slices.ContainsFunc(o.Findings, func(f codexrpc.ReviewFinding) bool { return f.Blocking }) {
+	if !approves(o) {
 		return "the independent review does not approve this commit", nil
+	}
+	if slices.ContainsFunc(open(entries), func(e ledger.Entry) bool { return strings.Contains(e.ID, again) }) {
+		return "this commit is being looked at again, because there is new evidence about it", nil
 	}
 	if o.Decider != "looper" {
 		if ok, err := r.Agreed(ctx, m, now.Head, f.At); err != nil || !ok {
@@ -266,22 +281,30 @@ func (r *Reviews) Now(ctx context.Context, m ledger.Matter) error {
 	if err != nil || !now.Open || !now.Pull || now.Draft || r.Loop.Outside(m, now.Base) {
 		return err
 	}
-	f, err := r.Ask(m, now)
-	if err != nil || f.Kind != Asked {
+	if asked, err := r.askNow(m, now); err != nil || !asked {
 		return err
 	}
 	entries, err := r.Ledger.Entries(m)
 	if err != nil {
 		return err
 	}
-	f.ID, f.Quiet = fmt.Sprintf("%d-new-code-%d", m.Number, len(entries)), true
-	if err := r.Ledger.Record(m, f); err != nil {
-		return err
-	}
-	if entries, err = r.Ledger.Entries(m); err != nil {
-		return err
-	}
 	return r.Resume(ctx, m, entries)
+}
+
+// askNow does not overlap with lookAgain, which could otherwise have the last word under a policy just taken back.
+func (r *Reviews) askNow(m ledger.Matter, now ghclient.Status) (bool, error) {
+	r.asking.Lock()
+	defer r.asking.Unlock()
+	f, err := r.Ask(m, now)
+	if err != nil || f.Kind != Asked {
+		return false, err
+	}
+	entries, err := r.Ledger.Entries(m)
+	if err != nil {
+		return false, err
+	}
+	f.ID, f.Quiet = fmt.Sprintf("%d-new-code-%d", m.Number, len(entries)), true
+	return true, r.Ledger.Record(m, f)
 }
 
 // Resume starts the reviews that were asked for and stops those of code that was replaced.
@@ -337,7 +360,7 @@ func (r *Reviews) start(all context.Context, m ledger.Matter, asked ledger.Entry
 	}
 	if !r.Loop.Go(func() {
 		defer stop()
-		err := r.review(ctx, m, asked)
+		err := r.review(ctx, all, m, asked)
 		if err != nil && ctx.Err() == nil {
 			r.Report(fmt.Errorf("review of %s: %w", m, err))
 			r.Loop.Pause(ctx) // the request is still open
@@ -363,8 +386,8 @@ func (r *Reviews) start(all context.Context, m ledger.Matter, asked ledger.Entry
 }
 
 // review runs one requested review and records the result, whatever it is. An error means there
-// is no result yet and it is tried again later.
-func (r *Reviews) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) error {
+// is no result yet and it is tried again later. ctx ends when the code is replaced, all at shutdown.
+func (r *Reviews) review(ctx, all context.Context, m ledger.Matter, entry ledger.Entry) error {
 	if done, err := r.Ledger.Has(m, entry.ID+".result"); err != nil || done {
 		return err // finished since Wake read the ledger
 	}
@@ -424,7 +447,15 @@ func (r *Reviews) review(ctx context.Context, m ledger.Matter, entry ledger.Entr
 	if err != nil {
 		return err
 	}
-	policy, err := r.policy(m)
+	req.Again = strings.Contains(asked.ID, again)
+	evidence, ids, err := r.evidence(ctx, m, asked.Commit, req.Again)
+	if err != nil {
+		return err
+	}
+	if req.Evidence = evidence; req.Again && evidence == "" {
+		return result(Failed, "nothing new is left to check: the evidence is gone, or a review knew of it")
+	}
+	policy, err := r.policy(m) // last, because finding evidence takes a while
 	if err != nil {
 		return err
 	}
@@ -435,7 +466,7 @@ func (r *Reviews) review(ctx context.Context, m ledger.Matter, entry ledger.Entr
 		return ctx.Err()
 	}
 	run := fmt.Sprintf("%s.run%d", asked.ID, paid+1)
-	ok, err = r.Loop.Pay(m, ledger.Fact{ID: run, Kind: Paid, Commit: asked.Commit})
+	ok, err = r.Loop.Pay(m, ledger.Fact{ID: run, Kind: Paid, Commit: asked.Commit, Text: strings.Join(ids, " ")}) // read by knew
 	if err != nil {
 		return err
 	}
@@ -445,6 +476,9 @@ func (r *Reviews) review(ctx context.Context, m ledger.Matter, entry ledger.Entr
 	opinion, tokens, err := r.run(codexrpc.Traced(ctx, r.Ledger.Trace(m, run)), req, policy.Dir)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
+	}
+	if req.Again {
+		keepDoubts(req.Previous, opinion)
 	}
 	if len(forPeople) > 0 { // whatever the reviewer thinks
 		why := "The operator keeps changes to these files for a person to agree to, however good they are: " + strings.Join(forPeople, ", ")
@@ -458,7 +492,13 @@ func (r *Reviews) review(ctx context.Context, m ledger.Matter, entry ledger.Entr
 		return err
 	}
 	fmt.Printf("[loop] %s: reviewed %s, %d tokens\n", m, head, tokens)
-	return result(Done, string(raw))
+	if err := result(Done, string(raw)); err != nil {
+		return err
+	}
+	if err := r.Follow(all, m, asked.Commit, opinion); err != nil {
+		r.Report(fmt.Errorf("after the review of %s: %w", m, err)) // the review itself is done
+	}
+	return nil
 }
 
 var errNoCalls = errors.New("no model calls left this hour")

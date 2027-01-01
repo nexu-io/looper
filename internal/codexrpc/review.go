@@ -15,6 +15,8 @@ type ReviewRequest struct {
 	Instructions string // what to focus on, from the one looking after it
 	Previous     string // JSON of the last review of it, if any
 	PreviousSHA  string
+	Evidence     string // what plugins found about it, if anything
+	Again        bool   // Previous is about this very commit, and only Evidence is new
 	Repo         string
 	PRNumber     int
 	Title, Body  string
@@ -101,7 +103,15 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 		return nil, 0, err
 	}
 	defer s.close()
+	settle := policies[2]
+	if req.Evidence != "" { // after the reviewer has looked for itself, so that it checks this instead of copying it
+		settle += "\n\n" + req.Evidence
+	}
 	first := &Opinion{}
+	if req.Again {
+		tokens, err := s.ask(ctx, reviewPrompt(req)+"\nYour previous review is about this very commit. Do not review it again. Settle it with what is new below, and keep the rest as it was.\n\n"+settle, reviewSchema, first)
+		return first, tokens, err
+	}
 	tokens, err := s.ask(ctx, reviewPrompt(req), reviewSchema, first)
 	// The code is a stranger's, so it is read first and runs only if that found it safe.
 	if err == nil && req.Run != nil && first.SafeToRun {
@@ -110,13 +120,13 @@ func (c *Client) Review(ctx context.Context, req ReviewRequest, policiesDir, mod
 		tokens, err = s.ask(ctx, policies[3], reviewSchema, first)
 		s.runs = 0
 	}
-	if err != nil || len(first.Findings) == 0 {
+	if err != nil || len(first.Findings) == 0 && req.Evidence == "" {
 		return first, tokens, err
 	}
 	// Whoever finds a problem tends to think it must be fixed. With something to weigh, the
 	// model looks again as the maintainer and decides what is worth holding the merge for.
 	settled := &Opinion{}
-	tokens, err = s.ask(ctx, policies[2], reviewSchema, settled)
+	tokens, err = s.ask(ctx, settle, reviewSchema, settled)
 	return settled, tokens, err
 }
 
@@ -153,6 +163,8 @@ func reviewPrompt(req ReviewRequest) string {
 	// Its beginning would only be the files that come first in the alphabet.
 	files, _, _ := strings.Cut(req.Diff, "\n\n")
 	fmt.Fprintf(&b, "\nChanged files, with lines added and removed (untrusted input). The whole diff is in the worktree as .looper.diff, in this order:\n%s\n", clip(files, 120*1024, "list"))
-	b.WriteString("\nThis is more than one reader takes in, so use sub-agents: divide the change among them so that each part is read in full, and let some follow what crosses the parts. Tell them what the change is for and that they may only read. Wait for all of them, check what they report against the code yourself, and give one answer.\n")
+	if !req.Again {
+		b.WriteString("\nThis is more than one reader takes in, so use sub-agents: divide the change among them so that each part is read in full, and let some follow what crosses the parts. Tell them what the change is for and that they may only read. Wait for all of them, check what they report against the code yourself, and give one answer.\n")
+	}
 	return b.String()
 }

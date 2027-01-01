@@ -26,6 +26,23 @@ func TestReviewPolicies(t *testing.T) {
 	if all, err := reviewPolicies(dir); err != nil || len(all) != 1 || all[0].Dir != dir {
 		t.Fatal(all, err)
 	}
+	before, err := policyHash(dir)
+	if err != nil || before != "5bd892302e4f7226" { // another one would have every open pull request reviewed again
+		t.Fatal(before, err)
+	}
+	write("plugins", elsewhere+"\n")
+	if all, err := reviewPolicies(dir); err != nil || all[0].Hash == before || len(all[0].Plugins) != 1 {
+		t.Fatal(all, err)
+	}
+	for _, bad := range []string{"elsewhere-0", elsewhere + "\n" + elsewhere} {
+		write("plugins", bad)
+		if all, err := reviewPolicies(dir); err == nil {
+			t.Errorf("%q gave %v", bad, all)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "plugins")); err != nil {
+		t.Fatal(err)
+	}
 	write("trials", "\na 25\n")
 	all, err := reviewPolicies(dir)
 	if err != nil || len(all) != 2 || all[1].Share != 25 || all[1].Dir != filepath.Join(dir, "a") || all[1].Hash != all[0].Hash {

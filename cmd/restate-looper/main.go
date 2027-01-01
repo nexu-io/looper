@@ -308,6 +308,10 @@ func tellLark(owner string) func(context.Context, string, string) error {
 	}
 }
 
+// elsewhere is what a policy's file "plugins", one name a line, calls review.Elsewhere. Code that changes
+// what it tells a review gets a new name, and with it the policy a new hash.
+const elsewhere = "elsewhere-1"
+
 // reviewPolicies reads the policy that reviews go by, and those on trial beside it: the file "trials"
 // in the same folder has a line "<folder> <percent>" for each.
 func reviewPolicies(dir string) ([]review.Policy, error) {
@@ -338,6 +342,16 @@ func reviewPolicies(dir string) ([]review.Policy, error) {
 		if all[i].Hash, err = policyHash(all[i].Dir); err != nil {
 			return nil, err
 		}
+		names, err := os.ReadFile(filepath.Join(all[i].Dir, "plugins"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		for _, name := range strings.Fields(string(names)) {
+			if name != elsewhere || slices.Contains(all[i].Plugins, name) {
+				return nil, fmt.Errorf("plugins: %q is unknown or named twice", name)
+			}
+			all[i].Plugins = append(all[i].Plugins, name)
+		}
 		if i == 0 {
 			continue
 		}
@@ -353,9 +367,9 @@ func reviewPolicies(dir string) ([]review.Policy, error) {
 
 func policyHash(dir string) (string, error) {
 	h := sha256.New()
-	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md"} {
+	for _, name := range []string{"charter.md", "review.md", "settle.md", "run.md", "plugins"} {
 		data, err := os.ReadFile(filepath.Join(dir, name))
-		if name == "run.md" && errors.Is(err, os.ErrNotExist) { // only needed with --run-in
+		if (name == "run.md" || name == "plugins") && errors.Is(err, os.ErrNotExist) { // run.md is only needed with --run-in
 			continue
 		}
 		if err != nil {
