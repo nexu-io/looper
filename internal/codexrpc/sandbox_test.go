@@ -15,8 +15,8 @@ import (
 
 // Whatever a model tries, this is the boundary that must hold.
 func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
-	if runtime.GOOS != "darwin" {
-		t.Skip("checked on macOS, where Looper runs")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("checked on macOS and Linux, where Looper runs")
 	}
 	bin, err := exec.LookPath(DefaultCodexBinary())
 	if err != nil {
@@ -54,7 +54,7 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "a.go"), []byte("package a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	config, profile := checkoutOnlyConfig, checkoutOnly
+	config, profile := readable(checkoutOnlyConfig, program(bin)), checkoutOnly
 	run := func(command string) string {
 		cmd := exec.Command(bin, "sandbox", "-c", config, "-P", profile, "--", "/bin/sh", "-c", command)
 		cmd.Dir = checkout
@@ -79,7 +79,7 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 		t.Error("the sandbox allowed a write")
 	}
 	// Whoever writes a fix may change the checkout, and still nothing else.
-	config, profile = checkoutWriteConfig, checkoutWrite
+	config, profile = readable(checkoutWriteConfig, program(bin)), checkoutWrite
 	if run("echo x > b"); !exists(filepath.Join(checkout, "b")) {
 		t.Error("a fix cannot be written")
 	}
@@ -96,6 +96,63 @@ func TestSandboxReadsOnlyTheCheckout(t *testing.T) {
 	}
 	if out := run("/usr/bin/curl -sS -m 3 --noproxy '*' http://" + listen(t)); strings.Contains(out, secret) {
 		t.Error("reached the network")
+	}
+}
+
+// Somebody may have unpacked codex right into their home directory. What else is there stays closed.
+func TestSandboxWithCodexInASharedFolder(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("elsewhere codex does not start itself again")
+	}
+	own := program(DefaultCodexBinary())
+	if own == nil {
+		t.Skip("codex is not installed")
+	}
+	user, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.MkdirTemp(user, ".looper-sandbox-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	bin, checkout := filepath.Join(home, "bin", "codex"), filepath.Join(home, "checkout")
+	for _, dir := range []string{filepath.Dir(bin), checkout} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, from := range own {
+		to := filepath.Join(home, filepath.Base(from))
+		if i == 0 {
+			to = bin
+		}
+		if out, err := exec.Command("cp", "-r", from, to).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	const secret = "CANARY-7391"
+	for path, text := range map[string]string{"codex-package.json": "{}", "private": secret, "bin/private": secret, "checkout/a.go": "package a\n"} {
+		if path = filepath.Join(home, path); exists(path) {
+			continue // codex's own
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for profile, config := range map[string]string{checkoutOnly: checkoutOnlyConfig, checkoutWrite: checkoutWriteConfig} {
+		cmd := exec.Command(bin, "sandbox", "-c", readable(config, program(bin)), "-P", profile, "--", "/bin/sh", "-c",
+			"cat a.go; cat ../private; cat ../bin/private; cat "+home+"/private; ls "+home)
+		cmd.Dir = checkout
+		cmd.Env = append(os.Environ(), "CODEX_HOME="+t.TempDir())
+		out, _ := cmd.CombinedOutput()
+		if !strings.Contains(string(out), "package a") {
+			t.Errorf("%s: no command runs: %s", profile, out)
+		}
+		if strings.Contains(string(out), secret) {
+			t.Errorf("%s: a command read what is next to codex", profile)
+		}
 	}
 }
 
@@ -133,8 +190,6 @@ func TestACheckoutDoesNotConfigureCodex(t *testing.T) {
 		t.Fatal("the checkout started a program")
 	}
 }
-
-func exists(path string) bool { _, err := os.Lstat(path); return err == nil }
 
 // listen answers everyone on this machine with the secret.
 func listen(t *testing.T) string {
