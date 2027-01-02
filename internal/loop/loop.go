@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"restate-looper/internal/codexrpc"
@@ -46,7 +47,7 @@ type Judgment struct {
 
 // Kinds of facts written here. The rest come from channels.
 const (
-	kindJudging      = "judging" // written before paying for a judgment
+	kindJudging      = "judging" // written before paying for a judgment, or for asking again
 	kindJudgment     = "judgment"
 	kindFailed       = "judgment-failed"
 	kindNote         = "note"
@@ -434,7 +435,7 @@ func (l *Loop) look(m ledger.Matter) (again time.Time, err error) {
 	if ok, err := l.payFor(m, ledger.Fact{ID: id + ".call", Kind: kindJudging}); err != nil || !ok {
 		return time.Now().Add(l.Retry), err
 	}
-	j, tokens, err := l.judge(codexrpc.Traced(l.ctx, l.Ledger.Trace(m, id)), m, prompt)
+	j, tokens, err := l.judge(l.asking(l.ctx, m, id), m, prompt)
 	if l.ctx.Err() != nil {
 		return again, l.ctx.Err() // shutting down is not a failure of the model
 	}
@@ -523,6 +524,19 @@ func (l *Loop) spent() (int, error) {
 // payFor records a model call before it is made, if the hourly budget has room for it.
 func (l *Loop) payFor(m ledger.Matter, f ledger.Fact) (bool, error) {
 	return l.reserve(m, f, l.Repos, time.Now().Add(-time.Hour), l.CallsPerHour, callCost)
+}
+
+// asking is ctx for the model call with this ID. Its trace is kept, and each time a question in it has to
+// be asked again counts as one more call.
+func (l *Loop) asking(ctx context.Context, m ledger.Matter, id string) context.Context {
+	var again atomic.Int32
+	return codexrpc.PayAgain(codexrpc.Traced(ctx, l.Ledger.Trace(m, id)), func() error {
+		ok, err := l.payFor(m, ledger.Fact{ID: fmt.Sprintf("%s.again%d", id, again.Add(1)), Kind: kindJudging})
+		if err == nil && !ok {
+			err = errNoCalls
+		}
+		return err
+	})
 }
 
 // reserve records f unless that would take the total since then above the limit.

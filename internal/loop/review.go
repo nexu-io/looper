@@ -422,7 +422,7 @@ func (l *Loop) review(ctx context.Context, m ledger.Matter, entry ledger.Entry) 
 	if !ok {
 		return errNoCalls
 	}
-	opinion, tokens, err := l.Review.run(codexrpc.Traced(ctx, l.Ledger.Trace(m, run)), req, policy.Dir)
+	opinion, tokens, err := l.Review.run(l.asking(ctx, m, run), req, policy.Dir)
 	if err != nil {
 		return err // like a failed judgment, tried again after a while
 	}

@@ -442,6 +442,22 @@ func (s *session) close() {
 	_ = s.call(ctx, "thread/unsubscribe", map[string]any{"threadId": s.id}, nil)
 }
 
+type againKey struct{}
+
+// PayAgain has pay called before a question is asked again because its answer could not be used. If that
+// returns an error, it is not asked.
+func PayAgain(ctx context.Context, pay func() error) context.Context {
+	return context.WithValue(ctx, againKey{}, pay)
+}
+
+// Again pays for asking once more, if anybody wants it paid.
+func Again(ctx context.Context) error {
+	if pay, ok := ctx.Value(againKey{}).(func() error); ok {
+		return pay()
+	}
+	return nil
+}
+
 // ask puts one question, decodes the answer, which has the shape of schema, into out, and returns
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
@@ -460,7 +476,7 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 	if err != nil {
 		return 0, err
 	}
-	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema, and nothing else:\n" + string(schema)
+	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema. Write no word before or after it, or it does not count:\n" + string(schema)
 	for try := 1; ; try++ {
 		text, tokens, err := s.turn(ctx, prompt, nil, run)
 		if err != nil {
@@ -476,7 +492,10 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 		if try == 3 {
 			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
 		}
-		prompt = fmt.Sprintf("That answer cannot be used: %v. Give it again as one JSON value of this JSON Schema, and nothing else:\n%s", err, schema)
+		if unpaid := Again(ctx); unpaid != nil {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w; not asked again: %w", err, unpaid)
+		}
+		prompt = fmt.Sprintf("That answer cannot be used: %v. Give it again as one JSON value of this JSON Schema. Write no word before or after it:\n%s", err, schema)
 	}
 }
 

@@ -5,54 +5,38 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
-// placeholder is a name in braces, as in the path /repos/{owner}, which nobody takes for an answer.
-var placeholder = regexp.MustCompile(`^\{[\w.-]+\}`)
+// fence is what models like to put around an answer. Nothing else may be there.
+var fence = regexp.MustCompile("(?s)^```(?i:json)?[ \t]*\r?\n(.*)```$")
 
-// answerIn finds the one JSON object in what the model said and checks it against the schema, for when
-// the model server does not. Models like to put a fence or a sentence around it. With any other object
-// there, even a broken one, it is refused: the model may quote what a stranger wrote to look like an
-// answer, and that must not count when its own is the one that is wrong.
+// answerIn checks what the model said against the schema, for when the model server does not. All of it
+// has to be the answer: with a word before or after, it may be a quote of what a stranger wrote to look
+// like an answer, which the model goes on to disagree with.
 func answerIn(text string, shape map[string]any) (json.RawMessage, error) {
-	var found json.RawMessage
-	for at := 0; ; {
-		next := strings.Index(text[at:], "{")
-		if next < 0 {
-			break
-		}
-		at += next
-		if name := placeholder.FindString(text[at:]); name != "" {
-			at += len(name)
-			continue
-		}
-		var raw json.RawMessage
-		from := json.NewDecoder(strings.NewReader(text[at:]))
-		if err := from.Decode(&raw); err != nil {
-			return nil, fmt.Errorf("a { in it does not begin a JSON object: %w", err)
-		}
-		if found != nil {
-			return nil, errors.New("there is more than one JSON object in it")
-		}
-		found = raw
-		at += int(from.InputOffset())
+	text = strings.TrimSpace(text)
+	if inside := fence.FindStringSubmatch(text); inside != nil {
+		text = strings.TrimSpace(inside[1])
 	}
-	if found == nil {
-		return nil, errors.New("there is no JSON object in it")
+	var all json.RawMessage
+	if err := json.Unmarshal([]byte(text), &all); err != nil {
+		return nil, fmt.Errorf("all of it must be one JSON value: %w", err)
 	}
 	var value any
-	if err := json.Unmarshal(found, &value); err != nil {
+	exact := json.NewDecoder(strings.NewReader(text))
+	exact.UseNumber() // as a float64, a number too large or not quite whole may look fine
+	if err := exact.Decode(&value); err != nil {
 		return nil, err
 	}
 	if err := fits(value, shape, "answer"); err != nil {
 		return nil, err
 	}
-	return found, nil
+	return all, nil
 }
 
 // readSchema refuses a schema with anything that fits does not check, so that nobody relies on such
@@ -154,8 +138,15 @@ func fits(value any, shape map[string]any, at string) error {
 		ok = want == "boolean"
 	case string:
 		ok = want == "string"
-	case float64:
-		ok = want == "number" || want == "integer" && v == math.Trunc(v)
+	case json.Number:
+		number, err := strconv.ParseFloat(v.String(), 64)
+		value = number         // as in the enum
+		if want == "integer" { // written so that it can be read into an int: 3.0 and 2e1 cannot
+			_, err = strconv.Atoi(v.String())
+		}
+		if ok = want == "number" || want == "integer"; ok && err != nil {
+			return fmt.Errorf("%s must be of type %s, in plain digits and not too large", at, want)
+		}
 	case []any:
 		if ok = want == "array"; ok {
 			items, _ := shape["items"].(map[string]any)
