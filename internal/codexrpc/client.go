@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,6 +85,10 @@ type turn struct {
 type Client struct {
 	Version string // how codex names itself
 
+	// SchemaInPrompt asks for the shape of an answer in words and checks it here. Some model servers
+	// that are made to keep to a schema often give no answer while there are tools: they go on calling them.
+	SchemaInPrompt bool
+
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
 	writing sync.Mutex
@@ -106,10 +111,11 @@ func DefaultCodexBinary() string { return cmp.Or(os.Getenv("CODEX_BINARY"), "cod
 // Gone is closed when codex has ended. Nothing can be asked any more.
 func (c *Client) Gone() <-chan struct{} { return c.gone }
 
-// Start runs codex in its own process group.
-func Start(ctx context.Context, binary string) (*Client, error) {
+// Start runs codex in its own process group. config is more settings for it, as key=value, such as
+// where the model is; those that keep a session in its folder come last, so they win.
+func Start(ctx context.Context, binary string, config ...string) (*Client, error) {
 	var args []string
-	for _, s := range settings {
+	for _, s := range slices.Concat(config, settings) {
 		args = append(args, "-c", s)
 	}
 	cmd := exec.Command(binary, append(args, "app-server")...)
@@ -436,20 +442,81 @@ func (s *session) close() {
 	_ = s.call(ctx, "thread/unsubscribe", map[string]any{"threadId": s.id}, nil)
 }
 
+type againKey struct{}
+
+// PayAgain has pay called before a question is asked again because its answer could not be used. If that
+// returns an error, it is not asked.
+func PayAgain(ctx context.Context, pay func() error) context.Context {
+	return context.WithValue(ctx, againKey{}, pay)
+}
+
+// Again pays for asking once more, if anybody wants it paid.
+func Again(ctx context.Context) error {
+	if pay, ok := ctx.Value(againKey{}).(func() error); ok {
+		return pay()
+	}
+	return nil
+}
+
 // ask puts one question, decodes the answer, which has the shape of schema, into out, and returns
 // the tokens the session has used so far.
 func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage, out any) (int64, error) {
-	t := &turn{done: make(chan struct{})}
-	if s.run != nil && s.runs > 0 {
-		left := atomic.Int32{}
-		left.Store(s.runs)
-		t.run = func(script string) (string, error) {
-			if left.Add(-1) < 0 {
-				return "", errors.New("no runs left, answer with what you have")
-			}
-			return s.run(ctx, script)
+	run := s.limited(ctx)
+	if !s.SchemaInPrompt {
+		text, tokens, err := s.turn(ctx, prompt, schema, run)
+		if err != nil {
+			return tokens, err
 		}
+		if err := json.Unmarshal([]byte(text), out); err != nil {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+		}
+		return tokens, nil
 	}
+	shape, err := readSchema(schema)
+	if err != nil {
+		return 0, err
+	}
+	prompt += "\n\nWhen you are done, your last message must be one JSON value of this JSON Schema. Write no word before or after it, or it does not count:\n" + string(schema)
+	for try := 1; ; try++ {
+		text, tokens, err := s.turn(ctx, prompt, nil, run)
+		if err != nil {
+			return tokens, err
+		}
+		answer, err := answerIn(text, shape)
+		if err == nil {
+			if err := json.Unmarshal(answer, out); err != nil {
+				return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+			}
+			return tokens, nil
+		}
+		if try == 3 {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w", err)
+		}
+		if unpaid := Again(ctx); unpaid != nil {
+			return tokens, fmt.Errorf("the model's answer is not the requested JSON: %w; not asked again: %w", err, unpaid)
+		}
+		prompt = fmt.Sprintf("That answer cannot be used: %v. Give it again as one JSON value of this JSON Schema. Write no word before or after it:\n%s", err, schema)
+	}
+}
+
+// limited is run for one question, however often it has to be asked, or nil if nothing may run.
+func (s *session) limited(ctx context.Context) func(script string) (string, error) {
+	if s.run == nil || s.runs <= 0 {
+		return nil
+	}
+	left := atomic.Int32{}
+	left.Store(s.runs)
+	return func(script string) (string, error) {
+		if left.Add(-1) < 0 {
+			return "", errors.New("no runs left, answer with what you have")
+		}
+		return s.run(ctx, script)
+	}
+}
+
+// turn is one message to the model and the last one it answers with.
+func (s *session) turn(ctx context.Context, prompt string, schema json.RawMessage, run func(script string) (string, error)) (string, int64, error) {
+	t := &turn{done: make(chan struct{}), run: run}
 	s.mu.Lock()
 	s.turns[s.id] = t
 	s.mu.Unlock()
@@ -464,24 +531,21 @@ func (s *session) ask(ctx context.Context, prompt string, schema json.RawMessage
 		"cwd": s.dir, "model": orNull(s.model), "permissions": s.may, "approvalPolicy": "never", "approvalsReviewer": "user",
 	}, &got)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if _, err := wait(ctx, s.Client, t.done); err != nil {
 		if ctx.Err() == nil {
-			return 0, err
+			return "", 0, err
 		}
 		stop, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = s.call(stop, "turn/interrupt", map[string]any{"threadId": s.id, "turnId": got.Turn.ID}, nil)
-		return 0, ctx.Err()
+		return "", 0, ctx.Err()
 	}
 	if t.status != "completed" {
-		return s.tokens(), fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
+		return "", s.tokens(), fmt.Errorf("the model's turn ended as %s: %s", t.status, t.failure)
 	}
-	if err := json.Unmarshal([]byte(t.text), out); err != nil {
-		return s.tokens(), fmt.Errorf("the model's answer is not the requested JSON: %w", err)
-	}
-	return s.tokens(), nil
+	return t.text, s.tokens(), nil
 }
 
 // Question is a single one, with an answer in the shape of Schema.

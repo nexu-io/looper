@@ -902,6 +902,54 @@ func TestModelCallsPerHour(t *testing.T) {
 	})
 }
 
+// A model that never gives a usable answer is asked again, and that counts: with room for three calls
+// in an hour, no more than three start, for however many matters.
+func TestAskingAgainCountsAsCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFake(t)
+		quietRepo(f)
+		l := f.loop()
+		l.CallsPerHour = 3
+		var mu sync.Mutex
+		var turns []time.Time
+		ask := func(ctx context.Context) error { // as codexrpc does with an answer in the wrong shape
+			for try := 1; ; try++ {
+				mu.Lock()
+				turns = append(turns, time.Now())
+				mu.Unlock()
+				time.Sleep(time.Second)
+				if try == 3 {
+					return errors.New("wrong shape")
+				}
+				if err := codexrpc.Again(ctx); err != nil {
+					return err
+				}
+			}
+		}
+		l.Judge = func(ctx context.Context, _ ledger.Matter, _ string) (Judgment, int64, error) {
+			return Judgment{}, 0, ask(ctx)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := l.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for n := range 4 {
+			f.add(l, ledger.Matter{Repo: "o/r", Number: n + 1}, "c", "comment", "")
+		}
+		pass(5 * time.Hour)
+		cancel()
+		l.Wait()
+		for i := range turns {
+			if i >= 3 && turns[i].Sub(turns[i-3]) < time.Hour {
+				t.Fatalf("four turns within an hour: %v", turns[i-3:i+1])
+			}
+		}
+		if len(turns) < 12 {
+			t.Fatalf("only %d turns in five hours", len(turns))
+		}
+	})
+}
+
 // Two pull requests can be judged in the same second and look exactly alike.
 func TestTwinsDoNotShareAnything(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
